@@ -11,6 +11,7 @@ import numpy as np
 from .calibration import Calibration
 from .meniscus import detect_meniscus
 from .result import Reading
+from .tick_scale import measure_ticks
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ def _ink_image(image):
     return cv2.GaussianBlur(gray, (0, 0), 2.5) - gray
 
 
-def _find_mark(frame, reference, cal, ml):
+def _find_mark(frame, reference, cal, ml, *, bounds=None, scales=(1.0, 0.95, 1.05, 0.90, 1.10)):
     x, y, w, h = cal.templates[ml]
     patch = reference[y:y+h, x:x+w]
     # Wrist returns are expected near the calibrated pose. A local search also
@@ -37,10 +38,17 @@ def _find_mark(frame, reference, cal, ml):
     height, width = frame.shape
     mx, my = max(12, width // 8), max(12, height // 8)
     left, top = max(0, x - mx), max(0, y - my)
-    search = frame[top:min(height, y+h+my), left:min(width, x+w+mx)]
+    right, bottom = min(width, x+w+mx), min(height, y+h+my)
+    if bounds is not None:
+        left, top, right, bottom = bounds
+    if bottom <= top or right <= left:
+        return None
+    search = frame[top:bottom, left:right]
+    if not search.size:
+        return None
     energy = cv2.integral(search * search)
     best = None
-    for scale in (1.0, 0.95, 1.05, 0.90, 1.10):
+    for scale in scales:
         tw, th = round(w * scale), round(h * scale)
         if min(tw, th) < 3 or tw > search.shape[1] or th > search.shape[0]:
             continue
@@ -67,12 +75,56 @@ def _find_mark(frame, reference, cal, ml):
     return best
 
 
+def _locate_print(image, cal, *, target_mask=None, blue=False):
+    """Locate the printed scale throughout the photo using local stroke features."""
+    mask = np.zeros(cal.reference.shape[:2], np.uint8)
+    for x, y, w, h in cal.templates.values():
+        mask[y:y+h, x:x+w] = 255
+    sift = cv2.SIFT_create(contrastThreshold=0.012) if blue else cv2.SIFT_create()
+    def features(photo, region=None):
+        gray = cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY)
+        if blue:
+            gray = cv2.createCLAHE(3.0, (24, 24)).apply(gray)
+        return sift.detectAndCompute(gray, region)
+
+    source, descriptors = features(cal.reference, mask)
+    target, observed = features(image, target_mask)
+    if descriptors is None or observed is None or len(target) < 2:
+        return []
+    pairs = cv2.BFMatcher().knnMatch(descriptors, observed, k=2)
+    good = [a for a, b in pairs if a.distance < 0.75 * b.distance]
+    if len(good) < 8:
+        return []
+    src = np.float32([source[m.queryIdx].pt for m in good])
+    dst = np.float32([target[m.trainIdx].pt for m in good])
+    transform, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 4)
+    if transform is None or inliers is None or inliers.sum() < 8:
+        return []
+    supported = src[inliers.ravel().astype(bool)]
+    matches = []
+    for ml, (x, y, w, h) in cal.templates.items():
+        inside = ((supported[:, 0] >= x) & (supported[:, 0] < x+w)
+                  & (supported[:, 1] >= y) & (supported[:, 1] < y+h))
+        if inside.sum() < 2:
+            continue
+        cx, cy = x+w/2, cal.anchors[ml]
+        pts = np.float32([[[cx, cy], [cx, cy+h]]])
+        center, below = cv2.perspectiveTransform(pts, transform)[0]
+        scale = float((below[1]-center[1])/h)
+        if 0.5 <= scale <= 2:
+            matches.append(_Match(ml, float(center[1]), float(center[0]), scale, int(inside.sum())))
+    matches.sort(key=lambda mark: mark.ml)
+    if len(matches) < 2 or any(a.y <= b.y for a, b in zip(matches, matches[1:])):
+        return []
+    return matches
+
+
 def _reference_x(cal, ml):
     x, _, w, _ = cal.templates[ml]
     return x + w / 2
 
 
-def _register(cal, matches):
+def _register(cal, matches, scale_limits=(0.82, 1.20)):
     """Choose labels consistent with the same approximate scale and translation."""
     if len(matches) == 1:
         anchor = matches[0]
@@ -82,7 +134,7 @@ def _register(cal, matches):
     pitch = (cal.anchors[5] - cal.anchors[50]) / 45
     for a, b in combinations(matches, 2):
         scale = (a.y - b.y) / (cal.anchors[a.ml] - cal.anchors[b.ml])
-        if not 0.82 <= scale <= 1.20:
+        if not scale_limits[0] <= scale <= scale_limits[1]:
             continue
         inliers = []
         for mark in matches:
@@ -163,25 +215,117 @@ def _interpolate(method, y, anchors):
     return Reading(method, "unreadable", reason="missing_bracketing_marks")
 
 
+def _blue_column(image, cal, diagnostics):
+    """Locate a connected, saturated blue fluid body at cylinder scale."""
+    h, w = image.shape[:2]
+    small = cv2.resize(image, (max(1, w//4), max(1, h//4)), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (93, 70, 25), (135, 255, 255))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    width = np.median([box[2] for box in cal.templates.values()])
+    candidates = []
+    for x, y, bw, bh, area in stats[1:]:
+        if not (0.55*width <= 4*bw <= 3*width and bh >= 0.10*bw and area >= 0.30*bw*bh):
+            continue
+        if diagnostics.get("reading_point"):
+            px, py = diagnostics["reading_point"]
+            if not (4*x <= px < 4*(x+bw) and 4*y-bw <= py < 4*(y+bh)+bw):
+                continue
+        candidates.append((area, 4*x, 4*y, 4*bw))
+    return max(candidates)[1:] if candidates else None
+
+
+def _blue_marks(image, cal, existing, scale, diagnostics):
+    column = _blue_column(image, cal, diagnostics)
+    if column is None:
+        return [], scale
+    x, surface, width = column
+    ref = cal.blue
+    h, w = image.shape[:2]
+    left, right = max(0, x-width//3), min(w, x+width+width//3)
+    mask = np.zeros((h, w), np.uint8)
+    mask[:, left:right] = 255
+    # SIFT can recover the cylinder pose even when all original labels failed.
+    features = _locate_print(image, ref, target_mask=mask, blue=True)
+    found = {m.ml: m for m in features if x <= m.x <= x+width}
+    known = {m.ml for m in existing}
+    point = diagnostics.get("reading_point")
+    surface = point[1] if point is not None else surface
+    pitch = (cal.anchors[5]-cal.anchors[50])/45
+    frame, reference = _ink_image(image), _ink_image(ref.reference)
+    for ml in ref.templates.keys() - known - found.keys():
+        # With a known pose, search where this label belongs. Otherwise use
+        # the blue body's upper edge to search both sides of the liquid level.
+        if existing:
+            near = min(existing, key=lambda m: abs(m.ml-ml))
+            expected = near.y + scale*(cal.anchors[ml]-cal.anchors[near.ml])
+            radius = 2.5*pitch*scale + ref.templates[ml][3]*scale/ref.scale
+            scales = (scale/ref.scale)*np.array([0.90, 0.95, 1.0, 1.05, 1.10])
+        else:
+            expected, radius = surface, 15*pitch*ref.scale
+            scales = (0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2)
+        bounds = left, max(0, int(expected-radius)), right, min(h, int(expected+radius))
+        m = _find_mark(frame, reference, ref, ml, bounds=bounds, scales=scales)
+        if m and x <= m.x <= x+width:
+            found[ml] = m
+
+    added = []
+    for ml, m in found.items():
+        if ml in known:
+            continue
+        m = _Match(ml, m.y, m.x, m.scale*ref.scale, m.score)
+        if existing:
+            near = min(existing, key=lambda a: abs(a.ml-ml))
+            expected_y = near.y + scale*(cal.anchors[ml]-cal.anchors[near.ml])
+            expected_x = near.x + scale*(_reference_x(cal, ml)-_reference_x(cal, near.ml))
+            if (abs(m.y-expected_y) > pitch*scale*0.85
+                    or abs(m.x-expected_x) > width*0.22
+                    or abs(m.scale-scale) > 0.24*scale):
+                continue
+        added.append(m)
+    if existing:
+        return (existing+added if added else []), scale
+    # A single digit with no previous pose cannot establish a reliable scale.
+    marks, registered_scale = _register(cal, added, (0.5, 2.0))
+    return (marks if len(marks) >= 2 else []), registered_scale
+
+
 def read_local(image: np.ndarray, method: str, calibration: Calibration):
     if method not in ("fixed", "template"):
         raise ValueError(f"Unknown local reader: {method}")
     if image.shape[1::-1] != tuple(calibration.size):
         return Reading(method, "unreadable", reason="calibration_size_mismatch"), {}
 
-    roi = calibration.liquid_roi
-    anchors = calibration.anchors
+    matches, scale = [], 1.0
     if method == "template":
         frame, reference = _ink_image(image), _ink_image(calibration.reference)
-        matches = []
         for ml in calibration.templates:
             mark = _find_mark(frame, reference, calibration, ml)
             if mark:
                 matches.append(mark)
         matches, scale = _register(calibration, matches)
         if not matches:
+            matches = _locate_print(image, calibration)
+            if matches:
+                scale = max(matches, key=lambda m: m.score).scale
+    result, diagnostics = _read_scale(image, method, calibration, matches, scale)
+    if (method == "template" and calibration.blue is not None and
+            result.reason in ("no_consistent_scale_marks", "missing_bracketing_marks")):
+        recovered, new_scale = _blue_marks(image, calibration, matches, scale, diagnostics)
+        if recovered:
+            # With an existing pose, only change scale evidence. Keep the
+            # original meniscus and strip coordinates when adding new labels.
+            return _read_scale(image, method, calibration, recovered, new_scale, diagnostics)
+    return result, diagnostics
+
+
+def _read_scale(image, method, calibration, matches, scale, previous=None):
+    roi = calibration.liquid_roi
+    anchors = calibration.anchors
+    if method == "template":
+        if not matches:
             return Reading(method, "unreadable", reason="no_consistent_scale_marks"), {}
-        anchor = max(matches, key=lambda m: m.score)
+        anchor = (previous or {}).get("pose_anchor") or max(matches, key=lambda m: m.score)
         roi = _move_roi(roi, calibration, anchor, scale)
         anchors = {mark.ml: mark.y for mark in matches}
         ten = next((m for m in matches if m.ml == 10), None)
@@ -190,16 +334,43 @@ def read_local(image: np.ndarray, method: str, calibration: Calibration):
             if five is not None:
                 anchors[5] = five
 
-    y, points = detect_meniscus(image, roi)
-    diagnostics = {"liquid_roi": roi, "anchors": anchors, "meniscus_y": y, "contour": points}
+    if previous and previous.get("reading_point") is not None:
+        point = previous["reading_point"]
+        y = point[1]
+        diagnostics = dict(previous, anchors=anchors)
+    else:
+        side_pairs = []
+        pitch = (calibration.anchors[5] - calibration.anchors[50]) / 45
+        point, points, candidates, extension_rois = detect_meniscus(
+            image, roi, tick_pitch=pitch * scale if method == "template" else None,
+            side_debug=side_pairs)
+        y = point[1] if point is not None else None
+        diagnostics = {"liquid_roi": roi, "anchors": anchors, "meniscus_y": y, "contour": points,
+                       "side_pairs": side_pairs, "candidates": candidates, "reading_point": point, "extension_rois": extension_rois}
+    if method == "template":
+        diagnostics["pose_anchor"] = anchor
+    if previous is not None:
+        diagnostics["blue_labels"] = sorted(set(anchors) - set(previous.get("anchors", {})) - {5})
     if y is None:
         return Reading(method, "unreadable", reason="meniscus_not_visible"), diagnostics
+    if method == "template":
+        strip = _move_roi(calibration.low_ticks_roi, calibration, anchor, scale)
+        measured = measure_ticks(image, point, {m.ml: m.y for m in matches}, calibration, scale, strip)
+        if measured is not None:
+            column, pair, path = measured
+            diagnostics["counted_ticks"] = (column, pair, path)
+            return _interpolate(method, y, pair), diagnostics
     return _interpolate(method, y, anchors), diagnostics
 
 
 def draw_debug(image, reading, diagnostics):
     """Overlay the actual coordinates used by the reader on a copy of the frame."""
     canvas = image.copy()
+    for x, y, w, h in diagnostics.get("extension_rois", ()):
+        color = (0, 150, 255)
+        cv2.rectangle(canvas, (x, y), (x+w-1, y+h-1), color, 4)
+        cv2.putText(canvas, "EXT", (x+4, max(25, y-8)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8, color, 2, cv2.LINE_AA)
     if "liquid_roi" in diagnostics:
         x, y, w, h = diagnostics["liquid_roi"]
         cv2.rectangle(canvas, (x, y), (x+w-1, y+h-1), (205, 160, 35), 1)
@@ -208,14 +379,40 @@ def draw_debug(image, reading, diagnostics):
             cv2.line(canvas, (x-5, py), (x+4, py), (80, 210, 80), 1)
             cv2.putText(canvas, str(ml), (max(0, x-28), py+3),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, (80, 210, 80), 1)
-        for px, py in diagnostics["contour"]:
-            cv2.circle(canvas, (px, round(py)), 2, (200, 50, 220), -1)
+        if "counted_ticks" in diagnostics:
+            column, pair, path = diagnostics["counted_ticks"]
+            for ml, row in path.items():
+                py = round(row)
+                color = (255, 255, 0) if ml in pair else (200, 200, 130)
+                cv2.line(canvas, (column-12, py), (column+12, py), color, 2)
+                cv2.putText(canvas, str(ml), (column+16, py-3),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1, cv2.LINE_AA)
+        for curve in diagnostics["candidates"]:
+            cv2.polylines(canvas, [np.rint(curve).astype(np.int32)], False, (255, 160, 0), 2)
+        if diagnostics["contour"]:
+            curve = np.rint(diagnostics["contour"]).astype(np.int32)
+            cv2.polylines(canvas, [curve], False, (200, 50, 220), 3)
+        junctions = []
+        for pair in diagnostics["side_pairs"]:
+            for branch in (pair.upper, pair.lower):
+                cv2.polylines(canvas, [np.rint(branch).astype(np.int32)], False, (0, 240, 140), 3)
+            junction = tuple(np.rint(pair.junction).astype(int))
+            cv2.circle(canvas, junction, 6, (255, 255, 255), -1)
+            junctions.append(junction)
+        if len(junctions) == 2:
+            cv2.line(canvas, *junctions, (255, 255, 255), 2)
         if diagnostics["meniscus_y"] is not None:
             py = round(diagnostics["meniscus_y"])
             cv2.line(canvas, (x, py), (x+w-1, py), (0, 210, 255), 1)
+            px, _ = diagnostics["reading_point"]
+            cv2.circle(canvas, (px, py), 5, (0, 0, 255), -1)
+    if diagnostics.get("blue_labels"):
+        labels = ", ".join(map(str, diagnostics["blue_labels"]))
+        cv2.putText(canvas, f"Blue templates: {labels} mL", (5, 42),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 190, 0), 2, cv2.LINE_AA)
     label = reading.reason or reading.status
     if reading.volume_ml is not None:
-        label = f"{reading.volume_ml:.2f} mL"
+        label = f"{reading.reported_volume_ml:.1f} mL"
     cv2.putText(canvas, f"{reading.method}: {label}", (5, 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 230), 1, cv2.LINE_AA)
     return canvas

@@ -6,33 +6,39 @@
 python -m pip install -r perception/volume/requirements.txt
 ```
 
-## 标定腕部相机
+## 标定相机
 
 批量实拍照片、视频和临时评测输出可以放在已被 Git 忽略的 `perception/volume/local-data/` 中。需要共享的大型数据集按仓库约定上传网盘，并在仓库记录下载位置。
 
 选一张量筒直立、刻度面朝向镜头的清晰原图。尽量平视工作液位，留出刻度上下的成像空间。标定和读数使用相同尺寸和方向的图像。
 
 ```bash
-python -m perception.volume calibrate reference.jpg --output calibration/calibration.json
+python -m perception.volume calibrate reference.HEIC --output calibration/calibration.json
 ```
 
 在桌面窗口中，沿刻线同一侧从 5 到 50 mL 每隔 5 mL 点击一次线中心。再框出筒内中央的液面搜索区域、穿过 5～10 mL 所有小刻线的窄竖条，以及五个带数字的主刻度模板。液面区域要覆盖预期水位，上下留出能看到空气和有色液体的余量，避开印字和筒壁。窄竖条应穿过每条线的墨迹并避开数字。每个模板同时包含数字和对应长刻线。
 
-每次选择后按 Enter 或空格确认，Esc 取消。完成后，配置和配套参考 PNG 保存在同一目录，移动时请一起复制。
+手机的 `.HEIC` 照片可直接用于标定和读数。解码时应用照片的方向信息，保持原分辨率。固定映射请使用同一拍摄设置采集标定图和读数图。
+
+框选时可按住左键从一个角拖到对角，也可以分别单击两个对角。黄框出现后按 Enter 或空格确认。确认前可重画，Esc 取消本次标定。完成后，配置和配套参考 PNG 保存在同一目录，移动时请一起复制。
 
 ## 读取一张照片
 
 ```bash
-python -m perception.volume read sample.jpg --method fixed --calibration calibration/calibration.json --debug-image fixed.png
-python -m perception.volume read sample.jpg --method template --calibration calibration/calibration.json --debug-image template.png
-python -m perception.volume read sample.jpg --method gpt
+python -m perception.volume read sample.HEIC --method fixed --calibration calibration/calibration.json --debug-image fixed.png
+python -m perception.volume read sample.HEIC --method template --calibration calibration/calibration.json --debug-image template.png
+python -m perception.volume read sample.HEIC --method gpt
 ```
 
-`fixed` 在参考图的刻线间插值。`template` 在当前图中匹配刻线，低液位时通过 10 mL 以下五个分格定位 5 mL。两者都在染色水与空气的交界附近寻找凹液面中央的最低处。`--debug-image` 用来复核所选液面和刻线，可以省略。
+`fixed` 在参考图的刻线间插值。`template` 从新图已匹配的主刻度逐条数到液面，用相邻两条 1 mL 实际刻线插值。优先在读数点所在列定位墨迹，读数点与刻线区分开时使用标定的刻线窄条。短线缺失或编号冲突时停止使用这条计数路径；无法确定相邻刻线时，尝试用已匹配且夹住液面的刻度插值。调试图中淡青色短横标出计数路径，亮青色短横和数字标出参与读数的两条线。
 
-`gpt` 向 `gpt-6.2-sol` 发送你提供的 JPEG、PNG 或 WebP 文件原始字节。提示词为英文。终端会单独提示输入已授权的 ChatGPT 订阅额度令牌并隐藏输入。脚本调用可用 `--token-stdin` 从调用方显式提供的标准输入读取令牌。额度、网络和超时错误会体现在返回结果中。[OpenAI 订阅额度调用说明](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+两者都根据颜色和亮度变化追踪候选液面轮廓。能看到椭圆时，优先使用前弧中央的低点；液面接近平直时，取中央区域的中位高度。用 `--debug-image` 可查看候选轮廓（蓝色）、选中的轮廓（紫色）、最终读数点（红点）及其高度（黄线）。
 
-命令在标准输出返回 JSON。上层控制应先检查 `status`。只有 `ok` 带数值。可见液面超出量程时返回 `below_range` 或 `above_range`，缺少液面或刻度信息返回 `unreadable`，远程请求失败返回 `api_error`。这些状态的 `volume_ml` 均为 `null`。
+当 `template` 找到多个候选液面时，会在液柱两侧的空白区域拟合上下弧。调试图用浅绿色画拟合的弧段，白点标记估计的汇合位置。两个白点之间的白线给出红点所在列的参考高度；中央前弧还需与侧面下弧接得上。只有一侧可用时仅作辅助。橙框表示侧面搜索区域。
+
+`gpt` 使用 `gpt-6.2-sol`，接受 JPEG、PNG、WebP 和 HEIC。HEIC 在内存中转成高质量 JPEG 后发送，其他三种格式直接发送原始字节。提示词为英文。终端会单独提示输入已授权的 ChatGPT 订阅额度令牌并隐藏输入。脚本调用可用 `--token-stdin` 从调用方显式提供的标准输入读取令牌。额度、网络和超时错误会体现在返回结果中。[OpenAI 订阅额度调用说明](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+
+终端、调试图和评测记录中的体积保留一位小数，恰好在中点时舍入到偶数。误差统计使用舍入前的读数。命令在标准输出返回 JSON。上层控制应先检查 `status`。只有 `ok` 带数值。可见液面超出量程时返回 `below_range` 或 `above_range`，缺少液面或刻度信息返回 `unreadable`，远程请求失败返回 `api_error`。这些状态的 `volume_ml` 均为 `null`。
 
 Python 调用可以直接传入图片文件路径或编码后的图片字节。循环读取时可以复用标定对象。
 
@@ -41,7 +47,7 @@ from perception.volume import read_volume
 from perception.volume.calibration import load_calibration
 
 calibration = load_calibration("calibration/calibration.json")
-reading = read_volume("sample.jpg", "template", calibration=calibration)
+reading = read_volume("sample.HEIC", "template", calibration=calibration)
 if reading.status == "ok":
     print(reading.volume_ml)
 ```
@@ -66,3 +72,19 @@ python -m perception.volume evaluate samples.csv --calibration calibration/calib
 报告包含逐图结果、各方法总计和按颜色及机位分组的指标。可读率的分母是量程内的参考样本数。绝对误差和最大低估量只统计成功读出的量程内样本，两者结合可读率一起看。报告还记录平均耗时和各种返回状态的次数。
 
 从仓库根目录运行 `python -m unittest discover -s perception/volume/tests -v` 可执行回归测试。测试用合成照片检查回位偏移、5 mL 刻线遮挡和量程边界，用模拟响应检查 GPT 请求的原图字节和流式完成状态。
+
+### 蓝色液体的备用主刻度模板
+
+在仓库根目录选一张蓝色液体照片，尽量让液面以下的数字清晰可见。用原标定生成一份组合标定：
+
+```bash
+D=perception/volume/local-data
+python -m perception.volume calibrate-blue "$D/volume_data/IMG_3293.HEIC" \
+    --calibration "$D/calibration.json" --output "$D/calibration_blue.json"
+python -m perception.volume read "$D/volume_data/IMG_3294.HEIC" --method template \
+    --calibration "$D/calibration_blue.json" --debug-image "$D/blue_3294.png"
+```
+
+依次标 10、20、30、40、50 mL。每个刻度先点长线中央的线心并确认，再框住完整数字和对应长线并确认。沿用原标定的筒身区域和 1 mL 规则。组合 JSON 通过相对路径引用原标定的参考 PNG 和蓝色原图，移动时要保持这两个引用有效。Python 接口和批量评测同样通过 `calibration` 使用组合标定。
+
+常规模板报 `no_consistent_scale_marks` 或 `missing_bracketing_marks` 时，程序检查蓝色液柱，在其所在列匹配主刻度。已有液面时保留原读数点，用已有刻度约束补匹配；没有起点时要求至少两个主刻度的位置和比例一致。新刻度可作为 1 mL 数线起点，短线不足时再检查主刻度能否夹住液面。调试图左上角的 `Blue templates` 列出本次补入的刻度。

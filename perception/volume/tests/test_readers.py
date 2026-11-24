@@ -7,7 +7,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -64,7 +64,57 @@ class ReaderTests(unittest.TestCase):
                 self.assertAlmostEqual(self.read(volume, "fixed", shift=8).volume_ml, volume-1, delta=0.25)
                 self.assertAlmostEqual(self.read(volume, "template", shift=8).volume_ml, volume, delta=0.25)
         result = self.read(7.5, "template", hide_five=True)
-        self.assertEqual((result.status, result.volume_ml), ("unreadable", None))
+        # Counting from 10 reaches 8 and 7 without relying on the 5 mL limit.
+        self.assertAlmostEqual(result.volume_ml, 7.5, delta=0.25)
+        self.assertEqual(self.read(4.5, "template", hide_five=True).status, "unreadable")
+
+    def test_count_cannot_cross_an_erased_tick(self):
+        from perception.volume.local_readers import read_local
+
+        frame = cylinder(7.5)
+        frame[440-8*9, 70:87] = 240
+        result, debug = read_local(frame, "template", self.calibration)
+        self.assertEqual(result.reason, "missing_bracketing_marks")
+        self.assertNotIn("counted_ticks", debug)
+
+    def test_count_uses_actual_adjacent_rows(self):
+        from perception.volume.local_readers import read_local
+
+        frame = cylinder(23.5)
+        # Move just the two bounding ink strokes down two pixels. The printed
+        # tens and the liquid surface stay put, so a coarse reading cannot pass.
+        for ml in (23, 24):
+            row = 440 - 8*ml
+            frame[row+2, 70:87] = frame[row, 70:87]
+            frame[row, 70:87] = 240
+        result, debug = read_local(frame, "template", self.calibration)
+        _, pair, _ = debug["counted_ticks"]
+        self.assertEqual(set(pair), {23, 24})
+        self.assertAlmostEqual(result.volume_ml, 23.75, delta=0.10)
+
+    def test_template_reads_fainter_front_arc_and_flat_surface(self):
+        from perception.volume.local_readers import read_local
+
+        for elliptical in (True, False):
+            with self.subTest(elliptical=elliptical):
+                photo = cylinder()
+                for col in range(160, 216):
+                    offset = (col - 188) / 28
+                    front = 360
+                    if elliptical:
+                        rear = round(337 + 10 * offset**2)
+                        front = round(360 - 10 * offset**2)
+                        photo[rear:front, col] = (210, 115, 70)
+                    # Both dyed regions have identical chroma; the transition
+                    # at the front arc is visible only through brightness.
+                    photo[front:465, col] = (185, 90, 45)
+                cv2.line(photo, (188, 315), (188, 375), (30, 30, 30), 1)
+                result, debug = read_local(photo, "template", self.calibration)
+                self.assertEqual(result.status, "ok")
+                self.assertAlmostEqual(result.volume_ml, 10, delta=0.2)
+                self.assertAlmostEqual(debug["reading_point"][1], 360, delta=1.5)
+                if elliptical:
+                    self.assertGreaterEqual(len(debug["candidates"]), 2)
 
     def test_bounds_and_absent_meniscus(self):
         for method in ("fixed", "template"):
@@ -74,6 +124,46 @@ class ReaderTests(unittest.TestCase):
                     self.assertEqual((reading.status, reading.volume_ml), (status, None))
             for volume in (5.0, 50.0):
                 self.assertAlmostEqual(self.read(volume, method).volume_ml, volume, delta=0.25)
+
+    def test_blue_calibration_round_trip(self):
+        from perception.volume.calibration import calibrate_blue
+
+        target = self.folder / "combined.json"
+        selections = []
+        for ml, box in self.calibration.templates.items():
+            selections.extend((self.calibration.anchors[ml], box))
+        with patch("perception.volume.calibration_window.CalibrationWindow") as window:
+            window.return_value.select.side_effect = selections
+            calibrate_blue(self.folder / "ref.png", self.config, target)
+        loaded = load_calibration(target)
+        self.assertEqual(loaded.blue.templates, self.calibration.templates)
+        self.assertAlmostEqual(loaded.blue.scale, 1)
+        self.assertIsNone(load_calibration(self.config).blue)
+
+    def test_blue_partial_recovery_keeps_point_and_counts(self):
+        from perception.volume.calibration import BlueReference
+        from perception.volume import local_readers as local
+
+        cal = self.calibration
+        ref = cylinder()
+        cal.blue = BlueReference(ref, cal.anchors, cal.templates, 1.0)
+        frame = cylinder(12.5)
+        # An unreadable band between 20 and the surface blocks counting from 20.
+        frame[440-8*17, 70:87] = 240
+        # Extend the blue body around the scale so colour gating sees it.
+        body = frame[350:455, 65:215]
+        body[(body == 240).all(axis=2)] = (195, 95, 45)
+        def mark(ml):
+            return local._Match(ml, cal.anchors[ml], local._reference_x(cal, ml), 1.0, 1)
+        with patch.object(local, "_find_mark", side_effect=lambda a,b,c,ml,**kw:
+                          mark(20) if c is cal and ml == 20 else None), \
+             patch.object(local, "_locate_print", return_value=[mark(10)]):
+            result, debug = local.read_local(frame, "template", cal)
+        self.assertEqual(debug["blue_labels"], [10])
+        self.assertEqual(set(debug["counted_ticks"][1]), {12, 13})
+        self.assertAlmostEqual(result.volume_ml, 12.5, delta=0.25)
+        self.assertIsNone(local._blue_column(cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                                                         cv2.COLOR_GRAY2BGR), cal, {}))
 
     def test_evaluate_and_debug_output(self):
         path = self.folder / "sample.png"
@@ -102,6 +192,7 @@ class ReaderTests(unittest.TestCase):
         prompt, image = request["input"][0]["content"]
         self.assertTrue(prompt["text"].isascii())
         self.assertEqual(base64.b64decode(image["image_url"].split(",", 1)[1]), original)
+        self.assertEqual(request["reasoning"], {"effort": "medium"})
         self.assertTrue(request["stream"])
         self.assertFalse(request["store"])
         client.responses.create.return_value = nullcontext([delta])

@@ -36,8 +36,8 @@ def read_volume(
         return read_gpt(data, client)
 
     import cv2
-    import numpy as np
-    from .calibration import IMAGE_FLAGS, load_calibration
+    from .calibration import load_calibration
+    from .image_input import decode_photo
     from .local_readers import draw_debug, read_local
 
     if calibration is None:
@@ -45,7 +45,7 @@ def read_volume(
     if isinstance(calibration, (str, Path)):
         calibration = load_calibration(calibration)
     # Decode exactly the same pixel grid as the calibration tool.
-    frame = cv2.imdecode(np.frombuffer(data, np.uint8), IMAGE_FLAGS) if data else None
+    frame = decode_photo(data)
     if frame is None:
         return Reading(method, "unreadable", reason="invalid_image")
     result, diagnostics = read_local(frame, method, calibration)

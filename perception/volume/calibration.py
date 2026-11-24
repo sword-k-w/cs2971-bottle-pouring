@@ -12,11 +12,20 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .image_input import decode_photo
+
 
 FIXED_MARKS = tuple(range(5, 51, 5))
 PRINTED_MARKS = (10, 20, 30, 40, 50)
-IMAGE_FLAGS = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
 Rect = tuple[int, int, int, int]
+
+
+@dataclass
+class BlueReference:
+    reference: np.ndarray
+    anchors: dict[int, float]
+    templates: dict[int, Rect]
+    scale: float  # Blue reference pixels per original calibration pixel.
 
 
 @dataclass
@@ -27,6 +36,7 @@ class Calibration:
     anchors: dict[int, float]
     templates: dict[int, Rect]
     reference: np.ndarray
+    blue: BlueReference | None = None
 
 
 def _rect(value, size: tuple[int, int]) -> Rect:
@@ -87,10 +97,15 @@ def load_calibration(path: str | Path) -> Calibration:
         if not isinstance(data, dict) or not isinstance(data.get("reference"), str):
             raise ValueError("Expected a calibration object with a reference image filename.")
         reference_path = path.parent / data["reference"]
-        reference = cv2.imread(str(reference_path), IMAGE_FLAGS)
+        reference = decode_photo(reference_path.read_bytes())
         if reference is None:
             raise ValueError(f"Cannot decode reference image {reference_path}.")
-        return _parse(data, reference)
+        cal = _parse(data, reference)
+        if "blue" in data:
+            spec = data["blue"]
+            photo = decode_photo((path.parent / spec["reference"]).read_bytes())
+            cal.blue = _blue_reference(cal, spec, photo)
+        return cal
     except (KeyError, ValueError, OSError) as exc:
         raise ValueError(f"Cannot load calibration {path}: {exc}") from exc
 
@@ -126,84 +141,30 @@ def _save(path: Path, data: dict, reference: np.ndarray) -> None:
     _atomic_write(path, (json.dumps(data, indent=2, allow_nan=False) + "\n").encode())
 
 
-def _select(window, image, title, *, box):
-    """Click a point or drag a rectangle. Enter accepts, Esc cancels the session."""
-    top = 34
-    height, width = image.shape[:2]
-    start = end = None
-    supports_visibility = None
-
-    def mouse(event, x, y, flags, _):
-        nonlocal start, end
-        if event == cv2.EVENT_LBUTTONDOWN and y >= top:
-            start = end = (x, min(y - top, height - 1))
-        elif box and start is not None and (
-            flags & cv2.EVENT_FLAG_LBUTTON or event == cv2.EVENT_LBUTTONUP
-        ):
-            end = (max(0, min(x, width - 1)), max(0, min(y - top, height - 1)))
-
-    cv2.setMouseCallback(window, mouse)
-    while True:
-        frame = image.copy()
-        if start is not None:
-            if box:
-                cv2.rectangle(frame, start, end, (0, 230, 255), 1)
-            else:
-                cv2.drawMarker(frame, start, (0, 230, 255), cv2.MARKER_CROSS, 11, 1)
-        display = cv2.copyMakeBorder(frame, top, 0, 0, 0, cv2.BORDER_CONSTANT)
-        cv2.putText(display, title, (5, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-        cv2.imshow(window, display)
-        if supports_visibility is None:
-            # Some HighGUI backends do not expose window properties.
-            try:
-                supports_visibility = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) >= 0
-            except cv2.error:
-                supports_visibility = False
-        key = cv2.waitKey(40) & 0xFF
-        if key == 27:
-            raise ValueError("Calibration cancelled.")
-        if supports_visibility:
-            try:
-                visible = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE)
-            except cv2.error:  # Qt can discard the native window on close.
-                visible = 0
-            if visible < 1:
-                raise ValueError("Calibration window closed.")
-        if key in (10, 13, 32) and start is not None:
-            if not box:
-                return start[1]
-            x, y = min(start[0], end[0]), min(start[1], end[1])
-            w, h = abs(end[0] - start[0]) + 1, abs(end[1] - start[1]) + 1
-            if w >= 2 and h >= 2:
-                return (x, y, w, h)
-
-
 def calibrate(image_path: str | Path, output_json: str | Path) -> None:
     """Interactively annotate one original upright photo; commit after all selections."""
     path = Path(output_json)
     if path.resolve() == Path(image_path).resolve():
         raise ValueError("Choose a calibration output path different from the input photo.")
-    image = cv2.imread(str(image_path), IMAGE_FLAGS)
+    image = decode_photo(Path(image_path).read_bytes())
     if image is None:
         raise ValueError(f"Cannot decode {image_path}.")
     if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         raise RuntimeError("Interactive calibration requires a graphical desktop.")
-    window = "Cylinder calibration"
+    try:
+        from .calibration_window import CalibrationWindow
+    except ImportError as exc:
+        raise RuntimeError("Interactive calibration requires Python with Tk support.") from exc
+    window = CalibrationWindow(image)
     height, width = image.shape[:2]
     try:
-        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    except cv2.error as exc:
-        raise RuntimeError("Interactive calibration requires an OpenCV build with GUI support.") from exc
-    try:
-        scale = min(1.0, 1150 / width, 800 / (height + 34))
-        cv2.resizeWindow(window, int(width * scale), int((height + 34) * scale))
-        print("点横线中心或拖选矩形，按 Enter/空格确认，可重选后确认。Esc 取消本次标定。")
+        print("点横线中心；框选可拖动或分别点击两个对角，按 Enter/空格确认，可重选后确认。Esc 取消本次标定。")
         print("沿刻度面同一侧逐条点线，5 mL 是最低一条真刻线。")
         anchors = {}
         previous = height
         for volume in FIXED_MARKS:
             while True:
-                row = _select(window, image, f"Click tick center: {volume} mL", box=False)
+                row = window.select(f"Click tick center: {volume} mL", box=False)
                 if row < previous:
                     break
                 print(f"{volume} mL 应在前一条刻线上方，请重选。")
@@ -211,13 +172,13 @@ def calibrate(image_path: str | Path, output_json: str | Path) -> None:
             previous = row
         print("框选筒身中央的液体区域，避开数字、筒壁，覆盖 5 到 50 mL，上下留余量。")
         while True:
-            liquid = _select(window, image, "Drag liquid search region", box=True)
+            liquid = window.select("Select liquid region (5 to 50 mL)", box=True)
             if _covers_liquid_range(liquid, anchors["50"], anchors["5"]):
                 break
             print("请框选覆盖 5 到 50 mL 的中央液面区域，宽度至少为 5 个像素。")
         print("框选所有 5 到 10 mL 横线都经过的窄竖带，上下略留空，避开数字和筒壁。")
         while True:
-            low = _select(window, image, "Drag narrow 5-10 mL tick strip", box=True)
+            low = window.select("Select narrow 5-10 mL tick strip", box=True)
             if all(_contains_row(low, anchors[str(v)]) for v in (5, 10)):
                 break
             print("窄竖带需要同时包含 5 和 10 mL 的刻线。")
@@ -225,18 +186,71 @@ def calibrate(image_path: str | Path, output_json: str | Path) -> None:
         templates = {}
         for volume in PRINTED_MARKS:
             while True:
-                rect = _select(window, image, f"Drag number and tick: {volume} mL", box=True)
+                rect = window.select(f"Select number and tick: {volume} mL", box=True)
                 if _contains_row(rect, anchors[str(volume)]):
                     break
                 print(f"模板需要包含已标注的 {volume} mL 刻线。")
             templates[str(volume)] = rect
     finally:
-        try:
-            cv2.destroyWindow(window)
-        except cv2.error:
-            pass  # Closing the native window already released it.
+        window.root.destroy()
     data = dict(
         version=1, size=[width, height], liquid_roi=liquid, low_ticks_roi=low,
         anchors=anchors, templates=templates,
     )
     _save(path, data, image)
+
+def _blue_reference(cal, spec, photo):
+    if photo is None:
+        raise ValueError("Invalid blue reference photo.")
+    boxes = {int(k): _rect(v, photo.shape[1::-1]) for k, v in spec["templates"].items()}
+    rows = {int(k): float(v) for k, v in spec["anchors"].items()}
+    if set(rows) != set(PRINTED_MARKS) or set(boxes) != set(rows):
+        raise ValueError("Expected five labelled blue templates.")
+    if not all(_contains_row(boxes[k], rows[k]) for k in rows):
+        raise ValueError("Each blue template must include its tick.")
+    spacings = np.diff([rows[k] for k in PRINTED_MARKS])
+    if not np.all(spacings < 0):
+        raise ValueError("Blue tick rows must decrease from 10 to 50 mL.")
+    scale = np.median(spacings / np.diff([cal.anchors[k] for k in PRINTED_MARKS]))
+    return BlueReference(photo, rows, boxes, float(scale))
+
+
+def calibrate_blue(image_path, base_path, output):
+    """Add five numbered blue reference patches to a copy of a calibration."""
+    from .calibration_window import CalibrationWindow
+
+    cal = load_calibration(base_path)
+    image = decode_photo(image_path.read_bytes())
+    if image is None:
+        raise ValueError("Cannot decode blue reference.")
+    if output.resolve() in (image_path.resolve(), base_path.resolve()) or output.suffix.lower() != ".json":
+        raise ValueError("Choose a separate output JSON for the combined calibration.")
+    window = CalibrationWindow(image)
+    rows, boxes = {}, {}
+    try:
+        for ml in PRINTED_MARKS:
+            while True:
+                row = window.select(f"Click centre of long tick: {ml} mL", box=False)
+                if not rows or row < min(rows.values()):
+                    break
+                print("该刻线应在上一条主刻线上方，请重选。")
+            while True:
+                box = window.select(f"Box the digit and its long tick: {ml} mL", box=True)
+                if _contains_row(box, row):
+                    break
+                print("框内需要包含所点的长刻线。")
+            rows[ml], boxes[ml] = row, box
+    finally:
+        window.root.destroy()
+    _save_blue(output, base_path, image_path, cal, image, rows, boxes)
+
+
+def _save_blue(output, base_path, image_path, cal, image, rows, boxes):
+    spec = {"anchors": rows, "templates": boxes}
+    _blue_reference(cal, spec, image)
+    data = json.loads(base_path.read_text(encoding="utf-8"))
+    data["reference"] = os.path.relpath((base_path.parent / data["reference"]).resolve(), output.parent)
+    spec["reference"] = os.path.relpath(image_path.resolve(), output.parent)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    data["blue"] = spec
+    _atomic_write(output, json.dumps(data, indent=2).encode())

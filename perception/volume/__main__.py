@@ -1,7 +1,6 @@
 import argparse
 import json
 import sys
-from dataclasses import asdict
 from getpass import getpass
 from pathlib import Path
 
@@ -29,6 +28,11 @@ def main(argv=None):
     calibrator.add_argument("image", type=Path)
     calibrator.add_argument("--output", type=Path, required=True, metavar="JSON")
 
+    blue = commands.add_parser("calibrate-blue", help="Add five blue-liquid mark templates.")
+    blue.add_argument("image", type=Path)
+    blue.add_argument("--calibration", type=Path, required=True)
+    blue.add_argument("--output", type=Path, required=True)
+
     reader = commands.add_parser("read", help="Read one photo.")
     reader.add_argument("image", type=Path)
     reader.add_argument("--method", choices=METHODS, required=True)
@@ -42,6 +46,12 @@ def main(argv=None):
                              help="Read the explicitly supplied GPT token from stdin.")
     args = parser.parse_args(argv)
     try:
+        if args.command == "calibrate-blue":
+            from .calibration import calibrate_blue
+
+            calibrate_blue(args.image, args.calibration, args.output)
+            print(f"Saved {args.output}")
+            return 0
         if args.command == "calibrate":
             from .calibration import calibrate
 
@@ -57,7 +67,7 @@ def main(argv=None):
         if args.command == "read":
             result = read_volume(args.image, args.method, calibration=args.calibration,
                                  client=client, debug_image=args.debug_image)
-            output = asdict(result)
+            output = result.as_record()
         else:
             from .evaluate import evaluate
 

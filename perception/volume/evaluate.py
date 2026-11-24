@@ -3,7 +3,7 @@
 import csv
 import math
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -90,7 +90,7 @@ def evaluate(manifest: Path, methods, *, calibration=None, client=None) -> dict:
             if reading.status == "ok" and sample.reference_status == "ok":
                 error = reading.volume_ml - sample.reference_ml
             records.append({
-                **asdict(reading), "image": str(sample.path),
+                **reading.as_record(), "image": str(sample.path),
                 "color": sample.color, "pose": sample.pose,
                 "reference_status": sample.reference_status, "reference_ml": sample.reference_ml,
                 "error_ml": error, "latency_ms": duration,
