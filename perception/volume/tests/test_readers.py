@@ -92,6 +92,88 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(set(pair), {23, 24})
         self.assertAlmostEqual(result.volume_ml, 23.75, delta=0.10)
 
+    def test_numberless_scale_at_frame_edge_uses_measured_pair(self):
+        from perception.volume.calibration import BlueReference, CylinderReference
+        from perception.volume.cylinder_scale import prepare_strips
+        from perception.volume import local_readers as local
+        from perception.volume.local_readers import read_local
+
+        frame = cylinder(23.5)
+        # The numbers lie outside the frame. Move the 23/24 mL ink without
+        # moving the surface; a reading based on a projected ruler would be 23.5.
+        for ml in (23, 24):
+            row = 440 - 8*ml
+            frame[row+2, 70:87] = frame[row, 70:87]
+            frame[row, 70:87] = 240
+        # Put the liquid on the visible side of the ruler for this view.
+        self.calibration.liquid_roi = (10, 12, 56, 430)
+        strips = {"center": (72, 28, 12, 385), "left": (69, 28, 10, 385),
+                  "right": (84, 28, 32, 385)}
+        ink, rows, col, long_marks = prepare_strips(self.calibration.reference, strips)
+        self.calibration.cylinder = CylinderReference(
+            self.calibration.size, strips, ink, rows, col, self.calibration.liquid_roi, tuple(long_marks))
+        frame[:, 10:66] = frame[:, 160:216]
+        frame = cv2.warpAffine(frame, np.float32([[1, 0, 250], [0, 1, 0]]),
+                               self.calibration.size, borderValue=(240, 240, 240))
+        cal = self.calibration
+        for blue in (None, BlueReference(cal.reference, cal.anchors, cal.templates, 1.0)):
+            cal.blue = blue
+            with patch.object(local, "_blue_marks", wraps=local._blue_marks) as retry_blue:
+                result, debug = read_local(frame, "template", cal)
+            self.assertEqual(retry_blue.call_count, int(blue is not None))
+            self.assertTrue(debug["cylinder_scale"])
+            _, pair, path = debug["counted_ticks"]
+            self.assertEqual(set(path), set(range(5, 51)))
+            self.assertEqual(set(pair), {23, 24})
+            self.assertAlmostEqual(result.volume_ml, 23.75, delta=0.1)
+
+    def test_cylinder_calibration_saves_reviewed_full_height_strips(self):
+        from perception.volume.calibration import calibrate_cylinder
+
+        source = self.folder / "empty.png"
+        cv2.imwrite(str(source), cylinder())
+        combined = self.folder / "calibrations" / "combined.json"
+        with patch("perception.volume.calibration_window.CalibrationWindow") as window:
+            window.return_value.select.side_effect = [
+                (72, 28, 12, 385), (69, 28, 10, 385), (84, 28, 32, 385), self.calibration.liquid_roi]
+            calibrate_cylinder(source, self.config, combined)
+            window.return_value.review.assert_called_once()
+        source.unlink()  # Saved strips are independent of the added source photograph.
+        cal = load_calibration(combined)
+        self.assertEqual(tuple(cal.cylinder.templates), ("center", "left", "right"))
+        self.assertEqual(len(cal.cylinder.rows), 46)
+        for volume, dy in ((15.5, -150), (38.5, 130)):
+            frame = cylinder(volume)
+            frame[:, 118:155] = 240
+            frame = cv2.warpAffine(frame, np.float32([[1, 0, 100], [0, 1, dy]]),
+                                   cal.size, borderValue=(240, 240, 240))
+            reading = read_volume(cv2.imencode(".png", frame)[1].tobytes(), "template", calibration=cal)
+            self.assertEqual((reading.status, reading.volume_ml), ("unreadable", None))
+
+    def test_uniform_stripes_and_broken_numberless_scale(self):
+        from perception.volume.calibration import CylinderReference
+        from perception.volume.cylinder_scale import prepare_strips
+        from perception.volume.local_readers import read_local
+
+        cal = self.calibration
+        strips = {"center": (72, 28, 12, 385), "left": (69, 28, 10, 385),
+                  "right": (84, 28, 32, 385)}
+        ink, rows, column, long_marks = prepare_strips(cal.reference, strips)
+        cal.cylinder = CylinderReference(cal.size, strips, ink, rows, column, cal.liquid_roi, tuple(long_marks))
+        for uniform in (False, True):
+            with self.subTest(uniform=uniform):
+                frame = cylinder(23.5)
+                frame[:, :157] = 240
+                for ml in range(5, 51):
+                    if not uniform and ml == 18:
+                        continue
+                    length = 17 if uniform or ml % 10 else 46
+                    frame[440-ml*8, 238:238+length] = 30
+                reading, debug = read_local(frame, "template", self.calibration)
+                self.assertEqual(reading.status, "unreadable")
+                self.assertNotIn("cylinder_scale", debug)
+                self.assertNotIn("counted_ticks", debug)
+
     def test_template_reads_fainter_front_arc_and_flat_surface(self):
         from perception.volume.local_readers import read_local
 
@@ -160,6 +242,7 @@ class ReaderTests(unittest.TestCase):
              patch.object(local, "_locate_print", return_value=[mark(10)]):
             result, debug = local.read_local(frame, "template", cal)
         self.assertEqual(debug["blue_labels"], [10])
+        self.assertNotIn("cylinder_scale", debug)
         self.assertEqual(set(debug["counted_ticks"][1]), {12, 13})
         self.assertAlmostEqual(result.volume_ml, 12.5, delta=0.25)
         self.assertIsNone(local._blue_column(cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),

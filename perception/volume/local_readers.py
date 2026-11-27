@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from .calibration import Calibration
+from .cylinder_scale import find_scale_run
 from .meniscus import detect_meniscus
 from .result import Reading
 from .tick_scale import measure_ticks
@@ -309,14 +310,50 @@ def read_local(image: np.ndarray, method: str, calibration: Calibration):
             if matches:
                 scale = max(matches, key=lambda m: m.score).scale
     result, diagnostics = _read_scale(image, method, calibration, matches, scale)
-    if (method == "template" and calibration.blue is not None and
-            result.reason in ("no_consistent_scale_marks", "missing_bracketing_marks")):
+    scale_failures = ("no_consistent_scale_marks", "missing_bracketing_marks")
+    if method == "template" and calibration.blue is not None and result.reason in scale_failures:
         recovered, new_scale = _blue_marks(image, calibration, matches, scale, diagnostics)
         if recovered:
             # With an existing pose, only change scale evidence. Keep the
             # original meniscus and strip coordinates when adding new labels.
-            return _read_scale(image, method, calibration, recovered, new_scale, diagnostics)
+            result, diagnostics = _read_scale(image, method, calibration, recovered, new_scale, diagnostics)
+    if method == "template" and result.reason == "no_consistent_scale_marks":
+        fallback = _read_cylinder_scale(image, calibration)
+        if fallback is not None:
+            return fallback
     return result, diagnostics
+
+
+def _liquid_diagnostics(image, roi, anchors, pitch):
+    sides = []
+    point, contour, candidates, boxes = detect_meniscus(image, roi, tick_pitch=pitch, side_debug=sides)
+    return {"liquid_roi": roi, "anchors": anchors, "meniscus_y": point[1] if point else None,
+            "contour": contour, "side_pairs": sides, "candidates": candidates,
+            "reading_point": point, "extension_rois": boxes}
+
+
+def _read_cylinder_scale(image, calibration):
+    run = find_scale_run(image, calibration)
+    if run is None:
+        return None
+    diagnostics = _liquid_diagnostics(image, run.liquid_roi, {}, run.pitch)
+    diagnostics["cylinder_scale"] = run.template_name
+    diagnostics["tick_columns"] = run.columns
+    diagnostics["counted_ticks"] = (run.column, {}, run.rows)
+    y = diagnostics["meniscus_y"]
+    if y is None:
+        return Reading("template", "unreadable", reason="meniscus_not_visible"), diagnostics
+    # All 46 entries are consecutive observed strokes; interpolation uses adjacent rows.
+    reading = _interpolate("template", y, run.rows)
+    if reading.status == "unreadable":
+        return reading, diagnostics
+    if reading.volume_ml is None:
+        lower = 5 if reading.status == "below_range" else 49
+    else:
+        lower = min(49, max(5, int(reading.volume_ml)))
+    pair = {ml: run.rows[ml] for ml in (lower, lower+1)}
+    diagnostics["counted_ticks"] = (run.column, pair, run.rows)
+    return reading, diagnostics
 
 
 def _read_scale(image, method, calibration, matches, scale, previous=None):
@@ -339,14 +376,9 @@ def _read_scale(image, method, calibration, matches, scale, previous=None):
         y = point[1]
         diagnostics = dict(previous, anchors=anchors)
     else:
-        side_pairs = []
         pitch = (calibration.anchors[5] - calibration.anchors[50]) / 45
-        point, points, candidates, extension_rois = detect_meniscus(
-            image, roi, tick_pitch=pitch * scale if method == "template" else None,
-            side_debug=side_pairs)
-        y = point[1] if point is not None else None
-        diagnostics = {"liquid_roi": roi, "anchors": anchors, "meniscus_y": y, "contour": points,
-                       "side_pairs": side_pairs, "candidates": candidates, "reading_point": point, "extension_rois": extension_rois}
+        diagnostics = _liquid_diagnostics(image, roi, anchors, pitch * scale if method == "template" else None)
+        point, y = diagnostics["reading_point"], diagnostics["meniscus_y"]
     if method == "template":
         diagnostics["pose_anchor"] = anchor
     if previous is not None:
@@ -383,9 +415,10 @@ def draw_debug(image, reading, diagnostics):
             column, pair, path = diagnostics["counted_ticks"]
             for ml, row in path.items():
                 py = round(row)
+                tick_x = round(diagnostics.get("tick_columns", {}).get(ml, column))
                 color = (255, 255, 0) if ml in pair else (200, 200, 130)
-                cv2.line(canvas, (column-12, py), (column+12, py), color, 2)
-                cv2.putText(canvas, str(ml), (column+16, py-3),
+                cv2.line(canvas, (tick_x-12, py), (tick_x+12, py), color, 2)
+                cv2.putText(canvas, str(ml), (tick_x+16, py-3),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1, cv2.LINE_AA)
         for curve in diagnostics["candidates"]:
             cv2.polylines(canvas, [np.rint(curve).astype(np.int32)], False, (255, 160, 0), 2)
@@ -410,6 +443,10 @@ def draw_debug(image, reading, diagnostics):
         labels = ", ".join(map(str, diagnostics["blue_labels"]))
         cv2.putText(canvas, f"Blue templates: {labels} mL", (5, 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 190, 0), 2, cv2.LINE_AA)
+    if diagnostics.get("cylinder_scale"):
+        name = diagnostics["cylinder_scale"]
+        cv2.putText(canvas, f"Cylinder strip: {name}", (5, 66),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2, cv2.LINE_AA)
     label = reading.reason or reading.status
     if reading.volume_ml is not None:
         label = f"{reading.reported_volume_ml:.1f} mL"

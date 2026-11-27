@@ -66,6 +66,22 @@ class CalibrationWindow:
         return (left + round(x * (width-1) / max(1, self.w-1)),
                 top + round(y * (height-1) / max(1, self.h-1)))
 
+    def review(self, title, image):
+        """Let the operator inspect prepared templates and accept or cancel publication."""
+        self.image = image
+        self.viewport = (0, 0, self.width, self.height)
+        self.box = False
+        self.start = self.end = None
+        self.complete = True
+        self.canvas.delete("mark")
+        self.title.config(text=title)
+        self.help.config(text="Wheel: zoom   Enter: save confirmed calibration   Esc: cancel")
+        self.refresh()
+        self.canvas.focus_set()
+        self.root.wait_variable(self.action)
+        if self.action.get() == "cancel":
+            raise ValueError("Calibration cancelled.")
+
     def refresh(self):
         x, y, w, h = self.viewport
         crop = self.image[y:y+h, x:x+w]

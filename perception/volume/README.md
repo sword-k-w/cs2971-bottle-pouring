@@ -88,3 +88,33 @@ python -m perception.volume read "$D/volume_data/IMG_3294.HEIC" --method templat
 依次标 10、20、30、40、50 mL。每个刻度先点长线中央的线心并确认，再框住完整数字和对应长线并确认。沿用原标定的筒身区域和 1 mL 规则。组合 JSON 通过相对路径引用原标定的参考 PNG 和蓝色原图，移动时要保持这两个引用有效。Python 接口和批量评测同样通过 `calibration` 使用组合标定。
 
 常规模板报 `no_consistent_scale_marks` 或 `missing_bracketing_marks` 时，程序检查蓝色液柱，在其所在列匹配主刻度。已有液面时保留原读数点，用已有刻度约束补匹配；没有起点时要求至少两个主刻度的位置和比例一致。新刻度可作为 1 mL 数线起点，短线不足时再检查主刻度能否夹住液面。调试图左上角的 `Blue templates` 列出本次补入的刻度。
+
+### 数字缺失时用刻线定位量筒
+
+拍摄时须完整覆盖 5～50 mL 共 46 条刻线，上下留出约一格余量，数字可以在画面外。普通主刻度匹配（含全图 SIFT）及已配置的蓝色补救结束后，若仍返回 `no_consistent_scale_marks`，且已添加三竖条标定，`template` 启动第一层回退。
+
+选择同一量筒的清晰正面照片，用 `calibrate-cylinder` 在原标定或蓝色组合标定上追加模板。
+
+```bash
+python -m perception.volume calibrate-cylinder cylinder.png \
+    --calibration calibration/calibration_blue.json --output calibration/combined.json
+python -m perception.volume read sample.HEIC --method template \
+    --calibration calibration/combined.json --debug-image result.png
+```
+
+由操作者依次框选四个区域。
+
+1. **中央竖条**的中线穿过全部 46 条刻线，覆盖整个量程，上下各留约一格空白。中央竖条宽度至少 7 像素，参考照片每 1 mL 至少 4 像素。每条竖条的宽度至少为平均刻线间距的一半，以保留缩小搜索后的横向结构。
+2. **左侧竖条**覆盖整个量程，保留刻线左侧形状并避开数字、筒壁和强反光。
+3. **右侧竖条**同样覆盖整个量程，保留刻线右侧形状。左右竖条可以与中央竖条重叠，也可以只包含长刻线伸出的部分。
+4. **液面搜索区**框在筒内中央，覆盖量程并留出上下余量。
+
+工具提取框内的墨线结构，识别中央列的 46 条线，并展示三个模板及 50～5 mL 编号。操作者可滚轮放大检查，确认每条真实刻线恰好对应一个编号后按 Enter 保存。发现错误时按 Esc 取消后重新框选。标定过程通过框选和最后确认完成。
+
+新标定采用 `cylinder.version = 2`，三条模板以 PNG 数据嵌入组合 JSON，同时保存参考坐标、编号和液面区域。该回退读取保存好的模板。普通和蓝色方法仍使用组合 JSON 引用的原参考照片，部署时将这些文件一起复制。旧的 `strip/landmarks` 量筒标定可继续加载普通和蓝色配置，启用新回退需重新执行 `calibrate-cylinder`。
+
+运行顺序为中央、左侧、右侧。每条竖条在全图进行多比例匹配，并尝试小幅横向缩放和倾斜。匹配得到候选位置后，程序映射到中央刻线区，在目标图中实际检测并连续计数，核对完整 46 条、间距和标定中可辨认的长短排列。只有验证通过才结束定位并停止后续模板尝试。
+
+定位成功后，换算液面搜索区，调用原有液面识别及相邻两条实测 1 mL 刻线插值。此时液面识别失败会返回 `meniscus_not_visible`。三个模板均未通过定位验证时，保留原来的不可读结果。第二层全图直接刻线搜索尚待实现。
+
+调试图左上角的 `Cylinder strip: center`、`left` 或 `right` 表示成功使用的竖条。图中标出实际计数的刻线位置，参与插值的两条线用亮青色表示。

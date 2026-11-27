@@ -29,9 +29,11 @@ def main(argv=None):
     calibrator.add_argument("--output", type=Path, required=True, metavar="JSON")
 
     blue = commands.add_parser("calibrate-blue", help="Add five blue-liquid mark templates.")
-    blue.add_argument("image", type=Path)
-    blue.add_argument("--calibration", type=Path, required=True)
-    blue.add_argument("--output", type=Path, required=True)
+    cylinder = commands.add_parser("calibrate-cylinder", help="Calibrate center, left and right full-height tick templates.")
+    for command in (blue, cylinder):
+        command.add_argument("image", type=Path)
+        command.add_argument("--calibration", type=Path, required=True)
+        command.add_argument("--output", type=Path, required=True)
 
     reader = commands.add_parser("read", help="Read one photo.")
     reader.add_argument("image", type=Path)
@@ -46,10 +48,11 @@ def main(argv=None):
                              help="Read the explicitly supplied GPT token from stdin.")
     args = parser.parse_args(argv)
     try:
-        if args.command == "calibrate-blue":
-            from .calibration import calibrate_blue
+        if args.command in ("calibrate-blue", "calibrate-cylinder"):
+            from .calibration import calibrate_blue, calibrate_cylinder
 
-            calibrate_blue(args.image, args.calibration, args.output)
+            add_reference = calibrate_blue if args.command == "calibrate-blue" else calibrate_cylinder
+            add_reference(args.image, args.calibration, args.output)
             print(f"Saved {args.output}")
             return 0
         if args.command == "calibrate":
