@@ -14,6 +14,7 @@ import numpy as np
 
 from perception.volume import read_volume
 from perception.volume.calibration import load_calibration
+from perception.volume.detect_ticks import TickDetection
 from perception.volume.evaluate import evaluate
 
 
@@ -38,6 +39,13 @@ def cylinder(volume=None, shift=0, hide_five=False):
 
 class ReaderTests(unittest.TestCase):
     def setUp(self):
+        # These legacy fixtures put the liquid beside the printed scale.
+        # Keep their checks focused on the calibrated template fallback;
+        # direct-curve integration is exercised explicitly below.
+        direct = patch("perception.volume.local_readers.detect_ticks",
+                       return_value=TickDetection("error", "no_scale_found", []))
+        direct.start()
+        self.addCleanup(direct.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -91,6 +99,69 @@ class ReaderTests(unittest.TestCase):
         _, pair, _ = debug["counted_ticks"]
         self.assertEqual(set(pair), {23, 24})
         self.assertAlmostEqual(result.volume_ml, 23.75, delta=0.10)
+
+    def test_direct_ticks_interpolate_curves_at_liquid_x_and_short_circuit(self):
+        from perception.volume import local_readers as local
+
+        # Sloping ink: using heights from the ROI midpoint or an endpoint
+        # instead of the liquid's x would change the interpolated reading.
+        xs = np.array([160., 180., 215.])
+        curves = [np.column_stack((xs, 440-8*ml+0.1*(xs-160)))
+                  for ml in range(50, 4, -1)]
+        liquid_point = (180, 440-8*23.5+2)
+        with patch.object(local, "detect_ticks", return_value=TickDetection("ok", None, curves)), \
+             patch.object(local, "detect_meniscus", return_value=(liquid_point, [], [], [])), \
+             patch.object(local, "_find_mark") as templates, \
+             patch.object(local, "_blue_marks") as blue, \
+             patch.object(local, "find_scale_run") as strips:
+            reading, debug = local.read_local(cylinder(), "template", self.calibration)
+        self.assertAlmostEqual(reading.volume_ml, 23.5)
+        self.assertEqual(debug["strategy"], "ticks")
+        self.assertEqual(debug["interpolation_interval_ml"], 1)
+        column, pair, path = debug["counted_ticks"]
+        self.assertEqual(column, 180)
+        self.assertEqual(set(pair), {23, 24})
+        self.assertEqual(len(path), 46)
+        self.assertAlmostEqual(pair[24], 250)
+        templates.assert_not_called()
+        blue.assert_not_called()
+        strips.assert_not_called()
+
+    def test_direct_scale_with_no_liquid_does_not_retry_localization(self):
+        from perception.volume import local_readers as local
+
+        xs = np.array([160., 215.])
+        curves = [np.column_stack((xs, np.full(2, 440-8*ml))) for ml in range(50, 4, -1)]
+        with patch.object(local, "detect_ticks", return_value=TickDetection("ok", None, curves)), \
+             patch.object(local, "detect_meniscus", return_value=(None, [], [], [])), \
+             patch.object(local, "_find_mark") as templates, \
+             patch.object(local, "_blue_marks") as blue, \
+             patch.object(local, "find_scale_run") as strips:
+            reading, debug = local.read_local(cylinder(), "template", self.calibration)
+        self.assertEqual(reading.reason, "meniscus_not_visible")
+        self.assertEqual(debug["strategy"], "ticks")
+        templates.assert_not_called()
+        blue.assert_not_called()
+        strips.assert_not_called()
+
+    def test_template_without_small_ticks_uses_labelled_volume_interval(self):
+        from perception.volume import local_readers as local
+
+        def mark(_frame, _reference, cal, ml):
+            if ml in (20, 30):
+                return local._Match(ml, cal.anchors[ml], local._reference_x(cal, ml), 1.0, 1)
+
+        with patch.object(local, "_find_mark", side_effect=mark), \
+             patch.object(local, "detect_meniscus", return_value=((188, 252.), [], [], [])), \
+             patch.object(local, "measure_ticks", return_value=None), \
+             patch.object(local, "find_scale_run") as strips:
+            reading, debug = local.read_local(cylinder(), "template", self.calibration)
+        self.assertAlmostEqual(reading.volume_ml, 23.5)
+        self.assertEqual(debug["strategy"], "major_templates")
+        self.assertEqual(debug["interpolation_interval_ml"], 10)
+        self.assertEqual(set(debug["interpolation_marks"]), {20, 30})
+        self.assertNotIn("counted_ticks", debug)
+        strips.assert_not_called()
 
     def test_numberless_scale_at_frame_edge_uses_measured_pair(self):
         from perception.volume.calibration import BlueReference, CylinderReference
