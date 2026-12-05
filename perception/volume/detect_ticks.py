@@ -23,10 +23,53 @@ import numpy as np
 
 if __package__:
     from .image_input import decode_photo
-    from .tick_scale import _ridge_response, _stroke_rows
 else:
     from image_input import decode_photo
-    from tick_scale import _ridge_response, _stroke_rows
+
+
+def _ridge_response(image, pitch):
+    # A printed stroke is darker than its neighbourhood on BOTH sides. A
+    # brightness step at the liquid surface alone should not look like ink.
+    # Use the best channel locally since the fluid changes the ink contrast.
+    smooth = cv2.GaussianBlur(image.astype(np.float32), (0, 0), max(0.6, pitch * 0.04))
+    offset = max(2, round(pitch * 0.28))
+    response = np.zeros(image.shape[:2], np.float32)
+    if 2 * offset < len(image):
+        middle = smooth[offset:-offset]
+        contrast = np.minimum(smooth[:-2*offset] - middle, smooth[2*offset:] - middle)
+        response[offset:-offset] = np.maximum(0, contrast.max(axis=2))
+    return response
+
+
+def _stroke_rows(response, x, half_width, pitch):
+    """Locate stroke centres at x, corroborated by strips on both sides."""
+    width = max(1, min(half_width, round(pitch * 0.22)))
+    profiles = [response[:, c-width//2:c+(width+1)//2].mean(axis=1)
+                for c in (x-width, x, x+width)]
+    center = profiles[1]
+    # Allow a small slope between the strips while retaining the row at x.
+    kernel = np.ones((2 * max(1, round(width * 0.35)) + 1, 1), np.uint8)
+    score = center.copy()
+    for side in (profiles[0], profiles[2]):
+        score = np.minimum(score, cv2.dilate(side[:, None], kernel).ravel())
+    # Group the pixels of each individual stroke around its local maximum.
+    window = np.ones((2 * max(1, round(pitch * 0.20)) + 1, 1), np.uint8)
+    maxima = (score >= 5) & (score == cv2.dilate(score[:, None], window).ravel())
+    peaks = np.flatnonzero(maxima)
+    rows = []
+    for group in np.split(peaks, np.where(np.diff(peaks) > 1)[0] + 1):
+        if not len(group):
+            continue
+        peak = group[len(group)//2]
+        lo = hi = peak
+        radius = max(1, round(pitch * 0.15))
+        cutoff = score[peak] * 0.55
+        while lo > max(0, peak-radius) and score[lo-1] >= cutoff:
+            lo -= 1
+        while hi < min(len(score)-1, peak+radius) and score[hi+1] >= cutoff:
+            hi += 1
+        rows.append(np.average(np.arange(lo, hi+1), weights=score[lo:hi+1]))
+    return np.array(rows)
 
 
 TICK_COUNT = 46

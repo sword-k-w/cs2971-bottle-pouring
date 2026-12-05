@@ -1,4 +1,4 @@
-"""Decode cylinder photos consistently for calibration and reading."""
+"""Decode cylinder photos consistently for volume reading."""
 
 from io import BytesIO
 
@@ -33,9 +33,8 @@ def decode_photo(data: bytes):
         except (OSError, ValueError, EOFError):
             return None
         return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
-    # Preserve the pixel grid used by existing JPEG/PNG calibrations.
-    flags = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
-    return cv2.imdecode(np.frombuffer(data, np.uint8), flags) if data else None
+    # Respect EXIF orientation so portrait phone JPEGs decode upright.
+    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
 
 
 def convert_heic_for_upload(data: bytes) -> bytes:

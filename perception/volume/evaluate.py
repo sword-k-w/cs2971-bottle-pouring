@@ -64,27 +64,34 @@ def _summary(rows: list[dict]) -> dict:
     }
 
 
-def evaluate(manifest: Path, methods, *, calibration=None, client=None) -> dict:
+def evaluate(
+    manifest: Path,
+    methods,
+    *,
+    client=None,
+    api_client=None,
+    model: str | None = None,
+) -> dict:
     """Report overall and per-condition metrics, plus one record per image and method."""
     methods = tuple(methods)
     if not methods or len(set(methods)) != len(methods) or any(m not in METHODS for m in methods):
-        raise ValueError("Choose distinct methods from fixed, template and gpt.")
+        raise ValueError("Choose distinct methods from cv, gpt and api.")
     if "gpt" in methods and client is None:
         raise ValueError("GPT evaluation requires an authorized client.")
-    if any(m != "gpt" for m in methods):
-        if calibration is None:
-            raise ValueError("Local evaluation requires a calibration.")
-        if isinstance(calibration, (str, Path)):
-            from .calibration import load_calibration
+    if "api" in methods and api_client is None:
+        from .api_reader import create_api_client
 
-            calibration = load_calibration(calibration)
+        api_client = create_api_client()
     samples = load_samples(Path(manifest))
     records = []
     for sample in samples:
         photo = sample.path.read_bytes()
         for method in methods:
             start = perf_counter()
-            reading = read_volume(photo, method, calibration=calibration, client=client)
+            if method == "api":
+                reading = read_volume(photo, method, client=api_client, model=model)
+            else:
+                reading = read_volume(photo, method, client=client)
             duration = (perf_counter() - start) * 1000
             error = None
             if reading.status == "ok" and sample.reference_status == "ok":

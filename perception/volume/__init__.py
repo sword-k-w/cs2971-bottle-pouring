@@ -3,30 +3,27 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from .result import Reading
 
-if TYPE_CHECKING:
-    from .calibration import Calibration
-
-METHODS = ("fixed", "template", "gpt")
-__all__ = ["Reading", "read_volume"]
+METHODS = ("cv", "gpt", "api")
+__all__ = ["METHODS", "Reading", "read_volume"]
 
 
 def read_volume(
     photo: bytes | str | Path,
-    method: str,
+    method: str = "cv",
     *,
-    calibration: Calibration | str | Path | None = None,
     client=None,
     debug_image: str | Path | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
 ) -> Reading:
-    """Read an encoded still image. A loaded calibration can be reused across calls."""
+    """Read an encoded still image using cv, gpt, or api."""
     if method not in METHODS:
         raise ValueError(f"Unknown reading method: {method!r}")
-    if method == "gpt" and debug_image is not None:
-        raise ValueError("Debug overlays are available for fixed and template readings.")
+    if method in ("gpt", "api") and debug_image is not None:
+        raise ValueError("Debug overlays are available for cv readings.")
     data = photo if isinstance(photo, bytes) else Path(photo).read_bytes()
     if method == "gpt":
         if client is None:
@@ -34,24 +31,24 @@ def read_volume(
         from .gpt_reader import read_gpt
 
         return read_gpt(data, client)
+    if method == "api":
+        from .api_reader import create_api_client, read_api
+
+        resolved_client = client if client is not None else create_api_client(base_url=base_url)
+        return read_api(data, resolved_client, model=model)
 
     import cv2
-    from .calibration import load_calibration
+    from .cv_reader import draw_debug as draw_cv_debug
+    from .cv_reader import read_cv
     from .image_input import decode_photo
-    from .local_readers import draw_debug, read_local
 
-    if calibration is None:
-        raise ValueError("A calibration is required for a local reading.")
-    if isinstance(calibration, (str, Path)):
-        calibration = load_calibration(calibration)
-    # Decode exactly the same pixel grid as the calibration tool.
     frame = decode_photo(data)
     if frame is None:
         return Reading(method, "unreadable", reason="invalid_image")
-    result, diagnostics = read_local(frame, method, calibration)
+    result, diagnostics = read_cv(frame)
     if debug_image is not None:
         if not isinstance(photo, bytes) and Path(photo).resolve() == Path(debug_image).resolve():
             raise ValueError("Choose a debug output different from the source image.")
-        if not cv2.imwrite(str(debug_image), draw_debug(frame, result, diagnostics)):
+        if not cv2.imwrite(str(debug_image), draw_cv_debug(frame, result, diagnostics)):
             raise OSError(f"Could not save debug overlay to {debug_image}")
     return result
