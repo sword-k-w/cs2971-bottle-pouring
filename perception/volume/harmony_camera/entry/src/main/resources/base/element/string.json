@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "CylinderCam USB camera bridge module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "USB Camera Kit bridge for graduated cylinder reading"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "CylinderCam"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "Capture graduated cylinder photos for local USB volume reading."
+    }
+  ]
+}

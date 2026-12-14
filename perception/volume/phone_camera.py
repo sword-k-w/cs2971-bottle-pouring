@@ -200,18 +200,59 @@ _HTML_PAGE = """<!DOCTYPE html>
     return { imageWidth: w, imageHeight: h };
   }
 
+  async function stripMetadata(blob) {
+    // Re-encode via canvas so EXIF (phone model, camera params, timestamps) never leaves the phone,
+    // while applying EXIF orientation so the JPEG pixels are stored upright.
+    const canvas = document.createElement("canvas");
+    if (typeof createImageBitmap === "function") {
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      } catch (_) {
+        bitmap = await createImageBitmap(blob);
+      }
+      try {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      } finally {
+        if (bitmap && typeof bitmap.close === "function") bitmap.close();
+      }
+    } else {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error("Image decode failed"));
+          el.src = url;
+        });
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        canvas.getContext("2d").drawImage(img, 0, 0);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob(b => (b ? resolve(b) : reject(new Error("Metadata strip encode failed"))), "image/jpeg", 0.95);
+    });
+  }
+
   async function captureJpegBlob() {
     if (imageCapture) {
       const settings = buildPhotoSettings();
+      let rawBlob = null;
       try {
-        return settings ? await imageCapture.takePhoto(settings) : await imageCapture.takePhoto();
+        rawBlob = settings ? await imageCapture.takePhoto(settings) : await imageCapture.takePhoto();
       } catch (_) {
         try {
-          return await imageCapture.takePhoto();
+          rawBlob = await imageCapture.takePhoto();
         } catch (_) {}
       }
+      if (rawBlob) return await stripMetadata(rawBlob);
     }
-    // Fallback: grab full video frame via canvas at high JPEG quality.
+    // Fallback: grab full video frame via canvas at high JPEG quality (already metadata-free).
     const canvas = document.createElement("canvas");
     canvas.width = video.videoWidth || 1280;
     canvas.height = video.videoHeight || 720;

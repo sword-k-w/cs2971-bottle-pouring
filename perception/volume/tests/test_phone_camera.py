@@ -44,6 +44,7 @@ class PhoneCameraTests(unittest.TestCase):
                 html = resp.read().decode("utf-8")
             self.assertIn("environment", html)
             self.assertIn("ImageCapture", html)
+            self.assertIn("stripMetadata", html)
 
             # 3. Simulated Android Chrome client long-polling /next and POSTing JPEG to /upload.
             def fake_phone():

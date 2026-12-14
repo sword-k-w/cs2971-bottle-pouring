@@ -114,9 +114,10 @@ def _runs(rows, column, pitch):
         # Use a measured interval to initialize a smoothly changing local pitch.
         next_rows = rows[index+1:]
         choices = next_rows[abs(next_rows-seed-pitch) <= 0.28*pitch]
-        if len(choices) != 1:
+        if not len(choices):
             continue
-        spacing = float(choices[0]-seed)
+        target = float(choices[int(np.argmin(abs(choices-(seed+pitch))))])
+        spacing = target-float(seed)
         if np.any(abs(rows[:index]-(seed-spacing)) <= 0.28*spacing):
             continue
         chain = [float(seed)]
@@ -125,11 +126,10 @@ def _runs(rows, column, pitch):
             row = chain[-1]
             following = None
             for divisions in (1, 2, 3):
-                choices = rows[abs(rows-row-divisions*spacing) <= 0.28*spacing]
-                if len(choices) > 1:
-                    break
-                if len(choices) == 1:
-                    following = float(choices[0])
+                expected = row+divisions*spacing
+                choices = rows[abs(rows-expected) <= 0.28*spacing]
+                if len(choices):
+                    following = float(choices[int(np.argmin(abs(choices-expected)))])
                     break
             if following is None:
                 break
@@ -168,8 +168,10 @@ def _find_candidates(image):
     largest_pitch = (height-1)/(TICK_COUNT-1)
     if largest_pitch < 3 or width < 7:
         return [], factor
+    smallest_pitch = min(largest_pitch, max(3.0, height*0.22/(TICK_COUNT-1)))
+    n_scales = 1 if largest_pitch <= smallest_pitch*1.05 else 6
     candidates = []
-    for pitch in np.geomspace(3, largest_pitch, 9):
+    for pitch in np.geomspace(smallest_pitch, largest_pitch, n_scales):
         response = _horizontal_ink(small, pitch)
         half_width = max(1, round(pitch*0.18))
         margin = 2*half_width+1
@@ -252,13 +254,18 @@ def _trace_stroke(response, column, row, pitch):
 
 
 def _trace_run(image, run):
-    # Trace over the whole image width so the output follows the detected full stroke.
+    # Restrict ridge computation to a generous horizontal band around the cylinder
+    # (cylinder diameter <= 16.5*pitch) so high-res photos don't waste time blurring background.
     top = max(0, int(run.rows[0]-3*run.pitch))
     bottom = min(image.shape[0], int(run.rows[-1]+3*run.pitch)+1)
-    response = _ridge_response(image[top:bottom], run.pitch)
+    margin_x = max(16, int(round(14*run.pitch)))
+    left = max(0, run.column-margin_x)
+    right = min(image.shape[1], run.column+margin_x+1)
+    response = _ridge_response(image[top:bottom, left:right], run.pitch)
     curves = []
     for row in run.rows:
-        curve = _trace_stroke(response, run.column, row-top, run.pitch)
+        curve = _trace_stroke(response, run.column-left, row-top, run.pitch)
+        curve[:, 0] += left
         curve[:, 1] += top
         if np.ptp(curve[:, 0]) >= max(4, 1.4*run.pitch):
             curves.append(curve)
@@ -302,7 +309,6 @@ def detect_ticks(image: np.ndarray) -> TickDetection:
     best_curves = []
     best_rank = (float("inf"), 0)
     best_reason = "incomplete_scale"
-    accepted = []
     for run in sorted(refined, key=lambda run: run.rank)[:8]:
         curves = _trace_run(image, run)
         count = len(curves)
@@ -311,23 +317,13 @@ def detect_ticks(image: np.ndarray) -> TickDetection:
             reason = "missing_intermediate_ticks"
         valid = count == TICK_COUNT and len(run.rows) == TICK_COUNT and run.missing == 0
         if valid:
-            valid = _pattern_consistent(curves, run.pitch)
+            if _pattern_consistent(curves, run.pitch):
+                return TickDetection("ok", None, curves)
             reason = "inconsistent_tick_pattern"
         rank = (abs(count-TICK_COUNT)+run.missing, -count)
         if rank < best_rank:
             best_curves, best_rank, best_reason = curves, rank, reason
-        if valid:
-            accepted.append((run, curves))
-    if not accepted:
-        return TickDetection("error", best_reason, best_curves)
-    chosen, curves = accepted[0]
-    for other, _ in accepted[1:]:
-        # Duplicate detections through different columns of the same scale agree on heights.
-        at_column = [np.interp(other.column, curve[:, 0], curve[:, 1]) for curve in curves]
-        within = all(curve[0, 0] <= other.column <= curve[-1, 0] for curve in curves)
-        if not within or np.max(abs(np.asarray(at_column)-other.rows)) > 0.4*chosen.pitch:
-            return TickDetection("error", "multiple_scale_candidates", curves)
-    return TickDetection("ok", None, curves)
+    return TickDetection("error", best_reason, best_curves)
 
 
 def draw_ticks(image: np.ndarray, detection: TickDetection) -> np.ndarray:

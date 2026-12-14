@@ -205,21 +205,28 @@ def _fit_cylinder_model(image: np.ndarray, curves_list: list[np.ndarray]) -> _Cy
 
     y_top = max(0, int(round(y_50 - 2.0 * pitch)))
     y_bot = min(h, int(round(y_5 + 2.0 * pitch)))
-    band = image[y_top:y_bot]
+    x_band_lo = max(0, int(round(tick_left - 10.0 * pitch)))
+    x_band_hi = min(w, int(round(max(tick_left + 22.0 * pitch, tick_right + 12.0 * pitch))))
+    band = image[y_top:y_bot, x_band_lo:x_band_hi]
     smooth = cv2.GaussianBlur(band.astype(np.float32), (0, 0), max(0.8, pitch * 0.05))
     gx = np.abs(cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)).max(axis=2)
     dil_r = max(1, int(round(pitch * 0.06)))
     edge_map = cv2.dilate(gx, np.ones((1, 2 * dil_r + 1), np.uint8))
 
-    left_min = max(1, int(round(tick_left - 4.0 * pitch)))
-    left_max = min(w - 2, int(round(tick_left + 0.6 * pitch)))
-    x_l0, m_l, s_l = _fit_wall_line(edge_map, y_top, y_mid, left_min, left_max, axis_slope)
+    left_min = max(1, int(round(tick_left - 4.0 * pitch)) - x_band_lo)
+    left_max = min(edge_map.shape[1] - 2, int(round(tick_left + 0.6 * pitch)) - x_band_lo)
+    x_l0_local, m_l, s_l = _fit_wall_line(edge_map, y_top, y_mid, left_min, left_max, axis_slope)
+    x_l0 = x_l0_local + x_band_lo
 
-    right_min = max(int(round(tick_right + 0.4 * pitch)), int(round(x_l0 + 7.5 * pitch)))
-    right_max = min(w - 2, int(round(x_l0 + 16.0 * pitch)))
+    right_min = max(
+        int(round(tick_right + 0.4 * pitch)) - x_band_lo,
+        int(round(x_l0 + 7.5 * pitch)) - x_band_lo,
+    )
+    right_max = min(edge_map.shape[1] - 2, int(round(x_l0 + 16.0 * pitch)) - x_band_lo)
     if right_max <= right_min:
         return None
-    x_r0, m_r, s_r = _fit_wall_line(edge_map, y_top, y_mid, right_min, right_max, axis_slope)
+    x_r0_local, m_r, s_r = _fit_wall_line(edge_map, y_top, y_mid, right_min, right_max, axis_slope)
+    x_r0 = x_r0_local + x_band_lo
 
     diameter = x_r0 - x_l0
     if not (7.0 * pitch <= diameter <= 16.5 * pitch) or min(s_l, s_r) < 3.0:
