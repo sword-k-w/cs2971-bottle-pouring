@@ -1,0 +1,29 @@
+# Copy to data/site.yaml. Use current measurements and operator checks only.
+server: null                       # SDK host:port
+table_z_m: null                     # table surface in chassis_base_link
+support_z_m: null                   # first bottle support plane
+verified_bounds_m: null             # [xmin,ymin,zmin,xmax,ymax,zmax] in current odometry
+views_rad: []                       # inspected head scan poses [[yaw,pitch], ...]
+max_age_s: null                     # verified scene validity interval
+margin_m: null                      # total clearance budget in metres
+margin_basis: ""                    # calibration, tracking, stopping and sampling errors
+# self_mask_m: optional measured registration tolerance, default 0.008 m
+# cables: optional measured left/right lists of [x,y,z,radius] in each flange frame
+# cable_measurement: evidence covering the complete wrist cable travel
+# Alternative to cables. Both sides require measured full-travel coverage in flange coordinates.
+# cable_routes:
+#   left:
+#     - points: []  # ordered [x,y,z] in metres, at least two
+#       radius_m: null  # outer cable radius
+#       excursion_m: null  # max deviation including motion, sag and measurement error
+#   right: []  # same structure
+# fixed_part_measurement: ""  # surveyed rigid accessories only, never loose cables
+# fixed_wrist_parts:
+#   right_arm_gripper_base_link: []  # [x,y,z,solid_core_radius,outer_radius] in this link frame
+workspace_checked: false
+calibration_verified: false
+exclusive_control_checked: false
+independent_stop_verified: false
+operator_present: false
+no_contact: false
+empty_grippers: false

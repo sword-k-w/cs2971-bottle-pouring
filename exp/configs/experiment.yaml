@@ -1,0 +1,11 @@
+# 规划由当前 Codex 会话完成，无需 API 密钥。动作参数逐轮生成。
+target:
+  color: blue  # green / yellow / red / blue / manual（首帧需 --bbox）
+grasp:
+  arm: auto  # auto / left / right
+  regrasp_ratio: 0.3333333333333333  # 水平重抓时指垫接触中心距瓶底的高度占瓶子总高度的比例
+task:
+  prompt_file: docs/bottle-transfer-prompt.md  # 相对 exp/
+  placement_clearance_m: 0.10  # 桌面放置时，瓶身外缘到托盘外缘的最小水平净距（米）
+  cylinder_gap_m: 0.05  # 悬停时，瓶身与量筒外壁的目标水平净距（米）
+  mouth_height_diff_m: 0.03  # 悬停时，瓶口高于量筒口的目标高度差（米）
