@@ -113,12 +113,14 @@ python -m controller.run --color blue --target-ml 40 --interactive \
 
 ## 模块分工与联调验收
 
+各模块的替换位置、交付内容和验证命令见[按负责人划分的接入清单](execution-handoff.md#执行层接入清单)。
+
 | 负责人 | 开发范围 | 联调验收方式 |
 | --- | --- | --- |
 | 王健豪 | 公共接口、总控调度、会话管理、适配器、日志与异常处理 | 用模拟交接数据和固定读数验证任务不匹配、交接失败及回正失败时的处理逻辑 |
 | 李文桢 | `GraspBackend`，从选瓶到量筒旁保持夹持，提供实测交接信息 | 提供成功的 `HoldReport` 和失败的 `GraspFailure` 样例，说明量筒口与瓶口坐标的来源 |
 | 张恩同 | `PourController` 和 `PourExecutor`，分次倾倒闭环、出水与余流标定、期望轨迹和瓶口补偿 | 使用离线执行器和读数序列，验证补倒、超量停止、读数失败和回正失败 |
-| 吕佳恒 | 手机采图、液面识别与现有 HTTP 服务 | 提供正常、低于量程、高于量程和不可读的响应样例，核对 [读数协议](../perception/volume/README.md) |
+| 吕佳恒 | 手机采图、液面识别与现有 HTTP 服务 | 沿用[读数协议](../perception/volume/README.md)，[已有联调测试](../controller/tests/test_http_volume.py)覆盖四类响应和通信异常。本轮无新增适配 |
 | 团队共同维护 | 公共机器人执行模块，管理 SDK、观测、轨迹与设备动作 | 验证动作权限、路径检查、实测反馈和停止确认 |
 | 李文桢 | `ResetController`，负责收尾归位动作与执行反馈核验 | 在抓取所用的原会话中执行归位，分别验证成功和失败时的 `ResetResult` |
 

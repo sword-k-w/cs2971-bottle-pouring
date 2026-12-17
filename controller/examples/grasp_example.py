@@ -25,8 +25,7 @@ class DemoGraspBackend:
             return {"error": "grasp_control_required"}
         if self.progress:
             self.progress("grip_verified")
-        # TODO(李文桢) 抓取后端应记录发出 hold 时的请求和观测编号，
-        # 从下一次 ready 读取 request.json 并更新会话观测编号。此示例保留模拟数据。
+        # Only the legacy MockSession needs manual publication. See robot_grasp.py for device views.
         hold_request_id = uuid4().hex
         hold_observation_id = uuid4().hex
         observation_id = uuid4().hex

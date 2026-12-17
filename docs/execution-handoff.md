@@ -44,22 +44,42 @@
 
 ## 执行层接入清单
 
-**TODO(李文桢) 抓取转运和归位**
+在各自模块中实现 [Python 协议](../controller/interfaces.py)，保留公共协议、模拟器和示例作为回归基准。下表命令在仓库根目录运行，验证的是示例流程。接入后用相同输入单独测试各自的实现。
 
-- [ ] 参考[抓取后端接入](interfaces.md#抓取后端接入)完成模型决策与交接。在 `hold` 后读取下一次 `ready`，保留原会话和执行通道。结束模型会话时保持机器人通道可用。
-- [ ] 提供持瓶臂、竖直参考、夹持几何与量筒位置，注明测量来源。交接后停止发出抓取动作。
-- [ ] 接入归位时检查当前持瓶状态和阶段，确认回正后受控退出悬停。验证归位成功、拒绝、控制权丢失和反馈超时。失败时不自动松爪。
-- [ ] 提供离线样例，覆盖错误机械臂、旧交接、迟到的指令和未回正时请求归位，说明实测反馈来源。
+| 负责人 | 起点 | 运行命令 |
+| --- | --- | --- |
+| [李文桢](#李文桢) | [抓取](../controller/examples/robot_grasp.py)和[归位](../controller/examples/robot_reset.py) | `python -m controller.examples.robot_grasp` 和 `python -m controller.examples.robot_reset` |
+| [张恩同](#张恩同) | [倾倒](../controller/examples/robot_pour.py)和[模拟轨迹执行器](../controller/examples/trajectory_executor.py) | `python -m controller.examples.robot_pour` |
+| [王健豪](#王健豪) | [总控](../controller/state_machine.py)和[跨模块测试](../controller/tests/test_robot_examples.py) | `python -m unittest controller.tests.test_robot_examples -v` |
 
-**TODO(张恩同) 倾倒决策和执行器**
+### 李文桢
 
-- [ ] 在倾倒模块实现 `PourController` 和 `PourExecutor`，复用公共执行通道完成精确对准、瓶口补偿、倾斜、保持、回正和状态查询。
-- [ ] 按[倾倒闭环](module-boundaries.md#倾倒闭环)验证角度换算、回正次数、补读、停止加液和失败处理。
+- [ ] **拆分设备调用**。参考[代码拆分表](module-boundaries.md#代码拆分)，从抓取实验代码中分离 SDK 连接、租约、相机采集和通用运动学。抓取与归位分别使用本阶段注入的 `Robot`，保留选瓶、试提、转运和放置策略。
+- [ ] **抓取交接**。用自己的 `GraspBackend` 替换 `ExampleGrasp`，复用 `GraspAdapter` 和 `StageSession`。按[抓取后端接入](interfaces.md#抓取后端接入)调用模型、核对请求和动作反馈。使用 `hold` 后的观测与测量返回 `HoldReport`，失败返回 `GraspFailure`。设备接口已发布观测，无需再次写入编号。
+- [ ] **归位**。复用 `prepare_reset()`，将原 `PourReady` 和当前设备接口注入自己的 `ResetController`。根据最新位姿确认接管区域，完成收尾并核实最终反馈，返回 `ResetResult`。示例中的固定放置点仅用于离线验证。
+- [ ] **验收**。成功交接能生成 `PourReady`。旧模型回复不得触发抓取，错帧、错臂或试提失败不得交接。未回正、夹持失效或放置位置不合格时禁止松爪。
 
-**公共执行与总控**
+### 张恩同
 
-- [ ] 团队共同维护通用观测、运动学、轨迹校验、设备驱动和停止确认。分离转运竖直约束与授权倾倒轨迹，保留急停、碰撞和控制权检查。
-- [ ] 总控维护会话生命周期、交接校验、阶段绑定与异常处理。按[迁移清单](module-boundaries.md#兼容性审查)同步更新模拟实现和测试。
+- [ ] **倾倒执行**。用 `prepare_pour()` 提供的 `ArmRobot` 和 `PourReady` 构造自己的 `PourExecutor`。负责精确对准、瓶口补偿、倾斜、保持、回正与状态查询，复用公共轨迹接口。保留原 `pour_pulse()` 时由外层回正一次，完整周期轨迹已回正时不得再调用 `return_upright()`。
+- [ ] **倾倒策略**。在联调入口同时替换 `DemoPour` 和 `TrajectoryExecutor`，保留 [sample_reader()](../controller/examples/module_fixtures.py)。实现 `PourController.run()`，静置后读取 `VolumeReader`，限制补读次数和等待时间，按[结果约定](module-boundaries.md#结果与恢复)返回 `PourResult`。如使用[模型建议](model-provider.md)，在策略构造时注入 `ModelProvider`，核对请求与当前观测。
+- [ ] **实验恢复**。支持暂停恢复时实现 `resume_from_hold()`。使用新绑定的执行器先补读，沿用累计倾倒次数。补读成功前不得再次倾倒。
+- [ ] **验收**。覆盖正常、超量、量程外、遮挡、持续倒退和回正失败。每轮只回正一次。读数未知时不沿用历史值加液，动作失败不能归类为读数不可用。
+
+### 王健豪
+
+- [ ] **总控组装**。将现行 `MockSession` 路径迁移到分阶段授权。总控持有管理接口，向任务模块注入当前设备接口和 [StageSession](../controller/adapters/stage.py)。切入归位后绑定原交接快照和新设备接口。
+- [ ] **暂停与异常**。暂停时用只读绑定复核持瓶状态。恢复后重建倾倒执行器，提前收尾时从暂停直接转入归位。停止未确认时记录 `stop_error` 并禁止直接重开。
+- [ ] **验收**。按[迁移清单](module-boundaries.md#兼容性审查)回归完整任务、旧指令拒绝、暂停补读、提前归位和正式测试断连。与倾倒模块共用达标判据，保留液量达标和归位完成两个结果。
+
+### 液面读数
+
+吕佳恒维护的手机桥沿用 [`GET /read`](../perception/volume/README.md)，本轮无需修改服务或接入 `robot/`。[HttpVolumeReader](../controller/adapters/volume.py) 将通信故障转换为 `error`，倾倒模块决定是否补读或停止加液。[联调测试](../controller/tests/test_http_volume.py)已覆盖四类读数、超时、断连及非法响应。
+
+### 共同确认
+
+- [ ] 抓取、倾倒和归位模块用同一组现场样例确定[两次交接](module-boundaries.md#两次物理交接)的位置、容差及接管条件。
+- [ ] 公共执行模块由团队共同维护。真机接入前明确整合人，验证运动学、轨迹监督、控制租约和各设备停止确认，详见[待确认项](module-boundaries.md#待确认项)。
 
 ## 离线验证
 

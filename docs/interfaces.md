@@ -75,9 +75,9 @@ assert result.success and result.ready is not None
 
 1. 发出 `hold` 时，记录当前会话的 `session_id`，将本轮的 `request_id` 和 `context.observation_id` 分别存为 `hold_request_id` 和 `hold_observation_id`。
 2. 收到动作反馈后，等待下一次 `ready`，把它指向的 `request.json` 解析为字典放入 `request`。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
-3. 根据新观测补齐 `measurements`，调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 发布最新观测。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
+3. 根据新观测补齐 `measurements`。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
 
-迁移到[公共观测接口](module-boundaries.md#状态与观测)后，观测由公共模块发布，后端沿用原始观测编号并核对最新帧，省去上一步中的手工发布。
+[设备接口示例](../controller/examples/robot_grasp.py)通过 `devices.get_observation()` 采集并发布观测，抓取后端沿用返回的编号。[旧版 MockSession 示例](../controller/examples/grasp_example.py)仍需调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 手工发布。
 
 已知失败返回 `{"error": "transfer_blocked"}` 等带非空原因的 `GraspFailure`。适配器将后端报告的失败或交接校验失败转换成 `GraspResult(False, error=...)`。后端须为通信和动作等待设置超时。异常直接交给总控处理，总控请求停止，不重发抓取指令，也不进入倾倒或归位。
 

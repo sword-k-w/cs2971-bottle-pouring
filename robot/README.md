@@ -14,6 +14,8 @@
 
 ### 替换为自己的模块
 
+[接入清单](../docs/execution-handoff.md#执行层接入清单)列出分工和验收条件。保留公共协议和离线示例，在各自模块的联调入口替换示例对象。
+
 - 抓取模块从 `MockRobot().grasp()` 取得设备接口。将该接口与 `MockProvider` 注入后端，再用 `GraspAdapter(backend).run(task, StageSession(devices))` 验证结果。示例的 `hold`、试提通过和几何均为预设条件，实际抓取仍需独立核实。
 - 倾倒模块从 [prepare_pour()](../controller/examples/module_fixtures.py) 取得运行时、倾倒设备接口和 `PourReady`。可替换 `DemoPour` 与 [TrajectoryExecutor](../controller/examples/trajectory_executor.py)，沿用 `sample_reader()`，或传入自己的读数序列。原有 `DemoPour` 仅接收仓库内两种模拟执行器。
 - 归位模块用 `prepare_reset()` 直接取得运行时、归位设备接口和原交接快照。它不运行倾倒策略。示例假定已到放置点，实际归位规划与放置确认需由归位模块完成。

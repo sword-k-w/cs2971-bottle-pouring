@@ -39,6 +39,7 @@ class ExampleReset:
 
 def main() -> None:
     runtime, devices, ready = prepare_reset()
+    # TODO(李文桢) 在归位模块的联调入口替换 ExampleReset。固定放置点和开爪动作仅用于离线样例。
     result = ExampleReset(devices, ready).run(StageSession(devices))
     if not result.success:
         raise RuntimeError(result.error)

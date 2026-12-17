@@ -171,6 +171,7 @@ class TaskController:
         self._verify_hold(executor, ready, "pour")
         if self.scenario == "test" or self.operator is None:
             raise _Abort(pour.error)
+        # TODO(王健豪) 迁移到分阶段授权时，暂停改用只读绑定，恢复后将新执行器传回主流程。
         self.robot.transfer(ready, "paused")
         self.log.transition(TaskState.PAUSED)
         self.log.progress(f"reading_unavailable reason={pour.error} attempts={pour.attempts}")
@@ -209,6 +210,7 @@ class TaskController:
             previous_observation = self.robot.observation_id
 
             self.log.transition(TaskState.GRASPING)
+            # TODO(王健豪) 由总控保留 TaskSession，业务模块按阶段接收设备接口和 StageSession。
             grasp = self.grasp.run(task, self.robot)
             if not grasp.success or grasp.ready is None:
                 raise RuntimeError(grasp.error or "missing_handoff")
@@ -255,6 +257,7 @@ class TaskController:
             self.robot.transfer(ready, "reset")
             self.log.transition(TaskState.RETURNING)
             validate_binding(self.robot, ready, "reset")
+            # TODO(王健豪) 切入 reset 后绑定当前设备接口和原 ready，保留 reset.run(robot) 签名。
             reset = self.reset.run(self.robot)
             if not reset.success:
                 raise RuntimeError(reset.error)

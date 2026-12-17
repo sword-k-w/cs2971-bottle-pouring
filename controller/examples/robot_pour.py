@@ -7,6 +7,8 @@ from controller.examples.trajectory_executor import TrajectoryExecutor
 
 def main() -> None:
     runtime, devices, ready = prepare_pour()
+    # TODO(张恩同) 在倾倒模块的联调入口成对替换 TrajectoryExecutor 和 DemoPour。
+    # 保留 prepare_pour() 和 sample_reader()。如需模型建议，在策略构造时注入 ModelProvider。
     executor = TrajectoryExecutor(devices, ready)
     result = DemoPour(progress=print).run(TASK, ready, executor, sample_reader())
     if not result.success or not executor.get_state().upright:
