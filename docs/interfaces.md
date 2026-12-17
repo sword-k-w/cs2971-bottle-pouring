@@ -11,28 +11,35 @@ python -m controller.examples.pour_example
 python -m unittest discover -s controller/tests -v
 ```
 
-倾倒示例从已知空筒开始。第一次读到 28.5 mL，第二次回正后读数被遮挡，保持竖直补读得到 40 mL。预期结果为 `PourResult(success=True, target_ml=40.0, measured_ml=40.0, attempts=2, error=None)`。示例使用固定输入、零模拟等待时间和精确命中判断，角度、速度和判断条件仅供演示。
+倾倒示例从已知空筒开始。第一次读到 28.5 mL，第二次回正后读数被遮挡，保持竖直补读得到 40 mL。预期结果为 `PourResult(True, 40.0, 40.0, 2)`。示例使用固定输入、零模拟等待时间和精确命中判断，角度、速度和判断条件仅供演示。
 
 ## 1. 总控调用方式
 
 ```python
-from controller.interfaces import GraspController, PourController, PourExecutor, RobotSession, VolumeReader
+from controller.adapters.mock import build_mock_controller
 from controller.types import Task
 
 task = Task(color="blue", target_ml=40.0)
+controller = build_mock_controller([{"status": "ok", "volume_ml": 40.0}])
+result = controller.run(task, initial_volume_ml=0.0)
+assert result.success
 ```
 
 | 接口 | 同步调用 | 返回 |
 | --- | --- | --- |
 | 抓取转运 | `grasp.run(task, robot)` | `GraspResult(success, ready, error)` |
-| 定量倾倒 | `pour.run(task, ready, executor, reader)` | `PourResult(success, target_ml, measured_ml, attempts, error)` |
+| 定量倾倒 | `pour.run(task, ready, executor, reader)` | `PourResult(success, target_ml, measured_ml, attempts, error, issue, last_known_ml)` |
+| 暂停后补读（可选） | `pour.resume_from_hold(task, ready, executor, reader, previous)` | `PourResult` |
 | 倾倒执行 | `executor.tilt_to(angle_deg, speed_deg_s)`、`executor.return_upright()` | `MotionResult(success, state, error)` |
 | 状态反馈 | `executor.get_state()` | `PourState(angle_deg, upright, grip_verified, base_stopped)` |
 | 液面读数 | `reader.read()` | `VolumeReading(status, volume_ml, reason)` |
+| 收尾归位 | `reset.run(robot)` | `ResetResult(success, error)` |
 
 - `Task.color` 取 `red / green / blue / yellow`，`target_ml` 为量筒最终目标体积，必须为有限正数。总控还须检查现场量程和初始液量。
 - `RobotSession` 公开 `session_id`、`mode` 和 `stop()`。抓取适配器在构建时接入实际通信通道，调用时核对同一会话。会话中的 SDK 句柄、控制租约和底层协议留在执行层。
-- 三种动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
+- 总控使用的 `TaskSession` 在 `RobotSession` 基础上增加只读属性 `observation_id`，表示会话最近的观测编号，尚无观测时为 `None`。抓取和归位模块仍接收 `RobotSession`。
+- 各模块可以在构造时接收 `TaskLog.progress` 回调，用字符串上报抓取、悬停、回正等进度，方法签名为 `Callable[[str], None]`。总控按当前阶段记录消息，阶段切换仍由执行结果决定。
+- 动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
 - 单位统一为 m、s、mL、deg、deg/s。底层关节角沿用 rad。三维坐标为 `(x, y, z)` 元组，使用 `chassis_base_link`。唯一例外是夹爪局部向量 `axis_local`。
 
 ## 2. 抓取转运完成后的交接状态 `PourReady`
@@ -56,6 +63,8 @@ task = Task(color="blue", target_ml=40.0)
 
 总控核对任务颜色、会话、运行模式、观测新鲜度、现场几何与反馈后，才将同一快照绑定到 `executor.ready`。执行层必须独立核实实时状态及控制权，始终拒绝模拟数据驱动真机。数据类只检查结构和部分数值约束，不能验证传感器或授权。
 
+离线总控要求交接观测编号与抓取前不同，并与当前会话最新编号一致。仅检查瓶口高于量筒口、竖直两轴间距大于两者外半径之和。编号比对无法判断观测的实际时延，真机还需执行层验证观测时间、可达性和全程净空。
+
 ## 3. 分次倾倒闭环 `PourController.run()`
 
 1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
@@ -63,6 +72,20 @@ task = Task(color="blue", target_ml=40.0)
 3. 每段执行都读取 `MotionResult`。成功需提供实测 `state`，确认夹持稳定和底盘停稳。`return_upright()` 还需确认 `state.upright`。动作失败或反馈丢失时请求停止，禁止继续倾倒、盲目回正或自动松爪。`stop()` 仅请求停止，不能代替现场急停。
 4. 回正确认后按液面模块建议先静置约 2 s，再请求新读数。读数不足时由控制器决定是否继续，需限制轮数和等待时间。超过目标或量程后停止加液。
 5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。成功阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
+
+### 倾倒未成功时的处理
+
+`PourResult.error` 保存具体原因。可选字段 `issue` 和 `last_known_ml` 默认均为 `None`。只有在完成至少一次倾倒、已回正且动作反馈明确时，倾倒模块才可填写下表中的分类。
+
+| 失败时的 `issue` | 含义 | 总控处理 |
+| --- | --- | --- |
+| `goal_unreached` | 超量、超出量程或达到次数上限仍不足 | 保留读数，停止加液，核实持瓶状态后归位 |
+| `reading_unavailable` | 已回正，无法取得本轮稳定读数 | 先核实会话和持瓶状态，失败则进入 `ERROR`。核实通过后，正式测试终止本次任务，交互实验可暂停等待人工决定 |
+| `None` | 动作失败、反馈不明或未分类的失败 | 请求停止，进入 `ERROR`，禁止继续倾倒和归位 |
+
+本轮读数未知时 `measured_ml=None`。前一轮的有效读数可保留在 `last_known_ml`，仅供追溯，不能用于计算本轮补倒量。读数超时与动作超时分别由读数适配器和执行器报告，后者不能标记为 `reading_unavailable`。
+
+在实验场景下，总控可通过 `operator(previous)` 接收 `check`、`resume`、`finish` 或 `abort`。选择继续时，总控重新检查会话、交接和持瓶反馈，调用可选的 `ResumablePour.resume_from_hold()`。实现方必须先取得新读数，再决定是否加液，累计次数沿用 `previous.attempts`。缺少恢复接口时拒绝继续，禁止重新调用 `run()` 代替补读。人工收尾和重开条件见[离线总控](architecture.md#离线总控)。
 
 ## 4. 液面读数接口 `VolumeReader`
 
@@ -73,7 +96,16 @@ task = Task(color="blue", target_ml=40.0)
 | `ok` | 有限数值 | 当前手机桥有效范围 4.0～51.0 mL |
 | `below_range` | `None` | 仅知低于量程，按低液量策略处理 |
 | `above_range` | `None` | 停止加液，报告超量程 |
-| `unreadable` | `None` | 保持竖直，有限补读，仍失败则暂停 |
+| `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
 [离线解析示例](../controller/examples/volume_example.py)只处理本地样例数据。接入手机相机桥时，适配器还需发送 HTTP 请求并处理超时和断连。
+
+## 5. 收尾归位接口 `ResetController.run(robot)`
+
+总控通过 `TaskController(reset=...)` 接入归位模块。归位控制器在构造时接入执行通道，运行时接收与抓取阶段相同的会话对象。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
+
+- **调用条件**。倾倒成功、明确报告 `goal_unreached` 或交互实验中选择提前收尾。总控检查倾倒结果与任务一致、执行器仍绑定原交接快照、最新反馈确认瓶身竖直、夹持稳定、底盘停稳。模拟任务要求倾角为 0°，真机容差待标定。
+- **模块职责**。归位控制器负责核实控制权和现场条件、规划与执行收尾动作、检查最终反馈。总控不直接发送运动或松爪指令。
+- **返回结果**。确认归位完成后返回 `ResetResult(True)`。失败时返回带非空原因的结果，例如 `ResetResult(False, error="reset_blocked")`。状态不明时应报告失败或抛出异常。
+- **失败处理**。归位失败时，总控保留倾倒结果和已有反馈，请求停止并进入 `ERROR`，不重复调用归位。抓取或交接失败、动作结果未知、任务已终止时禁止调用归位接口。重新开始正式测试前由现场人员恢复初始条件。

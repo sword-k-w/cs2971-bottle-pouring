@@ -1,9 +1,10 @@
 """Synchronous skill boundaries. Implementations need not inherit these protocols."""
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from .types import (
-    GraspResult, Mode, MotionResult, PourReady, PourResult, PourState, Task, VolumeReading,
+    GraspResult, Mode, MotionResult, PourReady, PourResult, PourState, ResetResult, Task,
+    VolumeReading,
 )
 
 
@@ -18,6 +19,19 @@ class RobotSession(Protocol):
 
     def stop(self) -> None:
         """Request a stop without releasing the grasp."""
+        ...
+
+
+class TaskSession(RobotSession, Protocol):
+    """The supervisor can also query the session's latest observation."""
+
+    @property
+    def observation_id(self) -> str | None: ...
+
+
+class ResetController(Protocol):
+    def run(self, robot: RobotSession) -> ResetResult:
+        """Finish the task in the existing session after the upright hold is verified."""
         ...
 
 
@@ -59,4 +73,14 @@ class PourController(Protocol):
         self, task: Task, ready: PourReady, executor: PourExecutor, reader: VolumeReader
     ) -> PourResult:
         """Own the complete tilt, return, settle, read and decide loop."""
+        ...
+
+
+@runtime_checkable
+class ResumablePour(PourController, Protocol):
+    def resume_from_hold(
+        self, task: Task, ready: PourReady, executor: PourExecutor, reader: VolumeReader,
+        previous: PourResult,
+    ) -> PourResult:
+        """Read again before any motion and keep the original attempt count."""
         ...
