@@ -10,6 +10,7 @@ from typing import Literal, get_args
 Arm = Literal["left", "right"]
 Color = Literal["red", "green", "blue", "yellow"]
 Mode = Literal["mock", "live"]
+SessionPhase = Literal["grasp", "pour", "paused", "reset", "finished", "stopped"]
 Scenario = Literal["experiment", "test"]
 PourIssue = Literal["reading_unavailable", "goal_unreached"]
 Vector3 = tuple[float, float, float]
@@ -82,6 +83,7 @@ class CylinderState:
 class RobotState:
     mode: Mode
     session_id: str
+    handoff_id: str
     observation_id: str
     holding: bool
     base_stopped: bool
@@ -102,7 +104,8 @@ class PourReady:
         r = self.robot
         if self.arm not in get_args(Arm) or r.mode not in get_args(Mode):
             raise ValueError("Expected a concrete arm and session mode")
-        if not r.session_id or not r.observation_id:
+        if not all(isinstance(key, str) and key.strip()
+                   for key in (r.session_id, r.handoff_id, r.observation_id)):
             raise ValueError("Missing handoff source")
         if not all(flag is True for flag in (r.holding, r.base_stopped, r.grip_verified, r.upright)):
             raise ValueError("Handoff requires a stationary base and verified upright hold")

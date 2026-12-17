@@ -2,12 +2,13 @@
 
 [架构与分工](architecture.md) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
 
-从仓库根目录运行，基础示例使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。公共类型使用不可变的 `dataclass`。修改签名或字段时同步更新示例和测试。
+从仓库根目录运行，基础示例使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。总控使用不可变的 `dataclass` 传递任务与结果。修改签名或字段时同步更新示例和测试。
 
 各模块可在构造时接收 `ModelProvider`，自行提供提示词、观测图片和输出格式。模型调用与机器人控制会话独立，详见[模型服务接入](model-provider.md)。完整运行模型协议和 Schema 测试需要安装其中列出的可选依赖。
 
 ```bash
 python -m controller.examples.grasp_example
+python -m controller.examples.grasp_handoff_example
 python -m controller.examples.volume_example
 python -m controller.examples.pour_example
 python -m unittest discover -s controller/tests -v
@@ -38,26 +39,62 @@ assert result.success
 | 收尾归位 | `reset.run(robot)` | `ResetResult(success, error)` |
 
 - `Task.color` 取 `red / green / blue / yellow`，`target_ml` 为量筒最终目标体积，必须为有限正数。总控还须检查现场量程和初始液量。
-- `RobotSession` 公开 `session_id`、`mode` 和 `stop()`。抓取适配器在构建时接入实际通信通道，调用时核对同一会话。会话中的 SDK 句柄、控制租约和底层协议留在执行层。
-- 总控使用的 `TaskSession` 在 `RobotSession` 基础上增加只读属性 `observation_id`，表示会话最近的观测编号，尚无观测时为 `None`。抓取和归位模块仍接收 `RobotSession`。
+- 抓取和归位接收同一 `RobotSession`，可读取会话、阶段和观测信息，通过 `publish_observation()` 上报观测，调用 `stop()` 请求停止。总控使用的 `TaskSession` 额外提供 `transfer(ready, phase)`，负责切换指令来源。详见[共享会话与执行层交接](execution-handoff.md)。
 - 各模块可以在构造时接收 `TaskLog.progress` 回调，用字符串上报抓取、悬停、回正等进度，方法签名为 `Callable[[str], None]`。总控按当前阶段记录消息，阶段切换仍由执行结果决定。
 - 动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
 - 单位统一为 m、s、mL、deg、deg/s。底层关节角沿用 rad。三维坐标为 `(x, y, z)` 元组，使用 `chassis_base_link`。唯一例外是夹爪局部向量 `axis_local`。
 
 ## 2. 抓取转运完成后的交接状态 `PourReady`
 
-抓取控制器在 `hold` 后获取并核实新观测，确认抓取和转运成功后，通过 `GraspResult.ready` 返回交接快照。以下字段映射以抓取执行层的版本 `1c4744d` 为准，表中的 `payload` 指 `context.scene.payload`。
+### 抓取后端接入
+
+总控调用 [`GraspAdapter.run(task, robot)`](../controller/adapters/grasp.py)。适配器向后端传递瓶色和原会话，调用一次 `grasp_and_transfer(color=task.color, robot=robot)`。后端负责选瓶、抓取、转运和悬停，可以在内部多轮调用规划器。交接后停止下发动作，保持夹持和会话连接。
+
+```python
+from controller.adapters.grasp import GraspAdapter
+from controller.examples.grasp_example import DemoGraspBackend, DemoSession
+from controller.types import Task
+
+grasp = GraspAdapter(DemoGraspBackend())
+result = grasp.run(Task("blue", 40), DemoSession())
+assert result.success and result.ready is not None
+```
+
+**TODO(李文桢) 抓取后端接入**
+
+- [ ] 在抓取模块中实现 [`GraspBackend.grasp_and_transfer`](../controller/interfaces.py)，复用原会话完成抓取转运，为通信和动作等待设置超时。
+- [ ] 构造后端时传入 `ModelProvider`。参照[抓取模块的多轮调用](model-provider.md#抓取模块的多轮调用)，在抓取阶段复用一个模型会话，按当前允许的动作定义提示词和输出格式。需要决策时传入本轮 `request_id`、观测、图像及上一轮反馈。
+- [ ] 核对模型回复的 `request_id`，为候选指令分配唯一的 `tag`，保留 `action()` 和执行层检查。用 `MockProvider` 验证多轮决策，以及超时、非法回复和旧请求编号均不会触发动作。
+- [ ] 按下述步骤组装 `HoldReport`，补齐[交接字段](#交接字段)中的实测数据，说明瓶口和量筒口坐标的来源。
+- [ ] 按[执行层接入清单](execution-handoff.md#执行层接入清单)对接持瓶阶段的受控动作和归位反馈。
+- [ ] 提供成功和失败各一份样例，分别返回 `HoldReport` 和 `GraspFailure`。保留 [`DemoGraspBackend`](../controller/examples/grasp_example.py) 用于离线测试。
+
+`HoldReport` 字典的字段取自以下三个步骤。请求结构以抓取执行层版本 `1c4744d` 为准。
+
+1. 发出 `hold` 时，记录当前会话的 `session_id`，将本轮的 `request_id` 和 `context.observation_id` 分别存为 `hold_request_id` 和 `hold_observation_id`。
+2. 收到动作反馈后，等待下一次 `ready`，把它指向的 `request.json` 解析为字典放入 `request`。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
+3. 根据新观测补齐 `measurements`，调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 发布最新观测。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
+
+已知失败返回 `{"error": "transfer_blocked"}` 等带非空原因的 `GraspFailure`。适配器将后端报告的失败或交接校验失败转换成 `GraspResult(False, error=...)`。后端须为通信和动作等待设置超时。异常直接交给总控处理，总控请求停止，不重发抓取指令，也不进入倾倒或归位。
+
+当前只支持 `mock` 会话和 `request.environment == "mock"`。示例中 `executed=True` 表示模拟动作已确认。适配器拒绝 `live`、回放数据和仅记录指令的反馈。可用 `--fault color`、`--fault stale` 或 `--fault grip` 运行 [grasp_handoff_example](../controller/examples/grasp_handoff_example.py)，查看失败原因和空的 `ready`。
+
+### 交接字段
+
+下表中的 `context` 指 `request.context`，`payload` 指 `context.scene.payload`。后端须显式提供 `measurements` 中的测量值，适配器校验后将坐标数组转为元组，通过 `GraspResult.ready` 返回快照。
 
 | 字段 | 语义及来源 |
 | --- | --- |
-| `arm` | 取 `payload["arm"]`，必须为实际的 `left` 或 `right` |
-| `bottle.color` | 本次实际核实的瓶色，总控检查与任务一致 |
+| `arm` | 取 `payload.arm`，必须为实际的 `left` 或 `right`。若 `context.arm` 指定了机械臂，两者必须一致 |
+| `bottle.color` | `measurements.bottle_color` 是实际核实的瓶色，和 `context.target` 都须与任务一致 |
 | `bottle.height_m / radius_m / grasp_offset_m` | 对应 `height / radius / offset`，夹持偏移指从瓶底到指垫中心的轴向距离 |
 | `bottle.axis_local` | 对应 `axis_local`，从瓶底指向瓶口的单位向量。无滑移时它在夹爪坐标系下固定，世界方向随夹爪转动 |
-| `bottle.mouth_xyz_m` | 瓶口中心，需提供当前观测或经核实的运动学估计 |
-| `cylinder.rim_xyz_m / outer_radius_m` | 量筒口中心和外半径，需补充现场测量或定位结果 |
-| `robot.mode / session_id / observation_id` | `mock` 或 `live`、总控分配的会话编号、交接观测编号，后者可取 `context.observation_id` |
-| `robot.holding / base_stopped / grip_verified / upright` | 必须全部为真。分别核实保持状态、底盘停稳、试提及当前夹持稳定、瓶身竖直 |
+| `bottle.mouth_xyz_m` | `measurements.mouth_xyz_m` 为瓶口中心，需提供当前观测或经核实的运动学估计 |
+| `cylinder.rim_xyz_m / outer_radius_m` | `measurements.rim_xyz_m` 和 `measurements.outer_radius_m` 为量筒口中心和外半径，需补充现场测量或定位结果 |
+| `robot.mode / session_id / observation_id` | 当前会话模式、会话编号和交接时的 `context.observation_id`，快照中的编号保持不变 |
+| `robot.handoff_id` | 抓取适配器为本次交接生成的唯一编号，抓取后端无需填写。总控接受交接后，会话使用同一编号直至归位完成或停止 |
+| `robot.holding / base_stopped` | `context.scene.holding` 为真，`context.robot_status.motion` 下的 `is_moving` 和 `is_navigating` 均为假 |
+| `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 确认当前夹持稳定且瓶身竖直 |
 
 若夹持中心位于瓶轴上，瓶口中心可估为 `p + (height_m - grasp_offset_m) * R.apply(axis_local)`。其中 `p, R` 是同帧实测关节和升降位置经 `pinch_pose` 计算出的指垫中心和姿态。偏心夹持或滑移会影响估计，无法核实时返回失败。
 
@@ -65,9 +102,11 @@ assert result.success
 
 总控核对任务颜色、会话、运行模式、观测新鲜度、现场几何与反馈后，才将同一快照绑定到 `executor.ready`。执行层必须独立核实实时状态及控制权，始终拒绝模拟数据驱动真机。数据类只检查结构和部分数值约束，不能验证传感器或授权。
 
-离线总控要求交接观测编号与抓取前不同，并与当前会话最新编号一致。仅检查瓶口高于量筒口、竖直两轴间距大于两者外半径之和。编号比对无法判断观测的实际时延，真机还需执行层验证观测时间、可达性和全程净空。
+总控接受交接时，观测编号必须与抓取前不同，并与会话最新编号一致。之后会话中的观测可持续更新，总控按会话、交接编号和阶段核对执行器，并在切换阶段前复查持瓶反馈。离线几何检查要求瓶口高于量筒口、竖直两轴间距大于两者外半径之和。编号比对无法判断观测的实际时延，真机还需执行层验证观测时间、可达性和全程净空。
 
 ## 3. 分次倾倒闭环 `PourController.run()`
+
+倾倒动作、反馈和控制阶段的约定见[执行层接口](execution-handoff.md#执行层接口)。
 
 1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
 2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。执行层负责轨迹和瓶口补偿、角速度限制、夹持与净空检查。倾角不是腕关节增量。具体停留时间和允许范围待实测。
@@ -117,9 +156,9 @@ controller = build_mock_controller(reader=reader, settle_s=2.0)
 
 ## 5. 收尾归位接口 `ResetController.run(robot)`
 
-总控通过 `TaskController(reset=...)` 接入归位模块。归位控制器在构造时接入执行通道，运行时接收与抓取阶段相同的会话对象。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
+总控核实回正后将原交接转入 `reset` 阶段，通过 `TaskController(reset=...)` 接入归位模块。归位控制器在构造时接入执行通道，运行时接收与抓取阶段相同的会话对象。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
 
 - **调用条件**。倾倒成功、明确报告 `goal_unreached` 或交互实验中选择提前收尾。总控检查倾倒结果与任务一致、执行器仍绑定原交接快照、最新反馈确认瓶身竖直、夹持稳定、底盘停稳。模拟任务要求倾角为 0°，真机容差待标定。
-- **模块职责**。归位控制器负责核实控制权和现场条件、规划与执行收尾动作、检查最终反馈。总控不直接发送运动或松爪指令。
+- **模块职责**。归位控制器负责核实控制权和现场条件、规划与执行收尾动作、检查最终反馈。总控不直接发送运动或松爪指令。归位模块保留交接编号至返回，总控收到成功反馈后转入 `finished` 并注销交接。
 - **返回结果**。确认归位完成后返回 `ResetResult(True)`。失败时返回带非空原因的结果，例如 `ResetResult(False, error="reset_blocked")`。状态不明时应报告失败或抛出异常。
 - **失败处理**。归位失败时，总控保留倾倒结果和已有反馈，请求停止并进入 `ERROR`，不重复调用归位。抓取或交接失败、动作结果未知、任务已终止时禁止调用归位接口。重新开始正式测试前由现场人员恢复初始条件。

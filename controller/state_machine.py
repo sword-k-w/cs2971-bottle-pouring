@@ -11,9 +11,10 @@ from .interfaces import (
     GraspController, PourController, PourExecutor, ResetController, RobotSession,
     ResumablePour, TaskSession, VolumeReader,
 )
-from .types import PourReady, PourResult, PourState, ResetResult, Scenario, Task
+from .types import PourReady, PourResult, PourState, ResetResult, Scenario, SessionPhase, Task
 from .validation import (
-    validate_handoff, validate_hold, validate_initial_conditions, validate_session,
+    validate_binding, validate_grasp_session, validate_handoff, validate_hold,
+    validate_initial_conditions, validate_session,
 )
 
 
@@ -149,25 +150,28 @@ class TaskController:
     def state(self) -> TaskState:
         return self.log.state
 
-    def _check_binding(self, executor: PourExecutor, ready: PourReady, session_id: str) -> None:
-        validate_session(self.robot, session_id)
+    def _check_binding(
+        self, executor: PourExecutor, ready: PourReady, phase: SessionPhase,
+    ) -> None:
         if executor.ready != ready:
             raise ValueError("executor_handoff_mismatch")
-        if self.robot.observation_id != ready.robot.observation_id:
-            raise ValueError("stale_observation")
+        validate_binding(self.robot, ready, phase)
 
-    def _verify_hold(self, executor: PourExecutor, ready: PourReady, session_id: str) -> None:
-        self._check_binding(executor, ready, session_id)
+    def _verify_hold(
+        self, executor: PourExecutor, ready: PourReady, phase: SessionPhase,
+    ) -> None:
+        self._check_binding(executor, ready, phase)
         validate_hold(executor.get_state())
-        self._check_binding(executor, ready, session_id)
+        self._check_binding(executor, ready, phase)
 
     def _intervene(
-        self, ready: PourReady, executor: PourExecutor, session_id: str, pour: PourResult,
+        self, ready: PourReady, executor: PourExecutor, pour: PourResult,
     ) -> Literal["resume", "finish"]:
         # A session or hold failure takes priority over a missing reading in every scenario.
-        self._verify_hold(executor, ready, session_id)
+        self._verify_hold(executor, ready, "pour")
         if self.scenario == "test" or self.operator is None:
             raise _Abort(pour.error)
+        self.robot.transfer(ready, "paused")
         self.log.transition(TaskState.PAUSED)
         self.log.progress(f"reading_unavailable reason={pour.error} attempts={pour.attempts}")
         while True:
@@ -179,7 +183,10 @@ class TaskController:
                 raise ValueError("invalid_operator_action")
             if action == "resume":
                 self.log.transition(TaskState.VALIDATING)
-            self._verify_hold(executor, ready, session_id)
+            self._verify_hold(executor, ready, "paused")
+            if action == "resume":
+                self.robot.transfer(ready, "pour")
+                self._check_binding(executor, ready, "pour")
             if action != "check":
                 return action
             self.log.progress("hold_verified")
@@ -197,7 +204,7 @@ class TaskController:
         self.log.transition(TaskState.INITIALIZING)
         try:
             session_id = self.robot.session_id
-            validate_session(self.robot, session_id)
+            validate_grasp_session(self.robot, session_id)
             validate_initial_conditions(task, initial_volume_ml)
             previous_observation = self.robot.observation_id
 
@@ -208,20 +215,22 @@ class TaskController:
 
             self.log.transition(TaskState.VALIDATING)
             ready = grasp.ready
-            validate_session(self.robot, session_id)
+            validate_grasp_session(self.robot, session_id)
             validate_handoff(task, ready, self.robot, previous_observation)
+            self.robot.transfer(ready, "pour")
+            validate_binding(self.robot, ready, "pour")
             executor = self.executor_factory(self.robot, ready)
-            self._check_binding(executor, ready, session_id)
+            self._check_binding(executor, ready, "pour")
             before_pour = executor.get_state()
             validate_hold(before_pour)
-            self._check_binding(executor, ready, session_id)
+            self._check_binding(executor, ready, "pour")
 
             self.log.transition(TaskState.POURING)
             pour = self.pour.run(task, ready, executor, self.reader)
             while pour.issue == "reading_unavailable":
                 if pour.target_ml != task.target_ml:
                     raise ValueError("inconsistent_pour_result")
-                action = self._intervene(ready, executor, session_id, pour)
+                action = self._intervene(ready, executor, pour)
                 if action == "finish":
                     break
                 if not isinstance(self.pour, ResumablePour):
@@ -237,16 +246,23 @@ class TaskController:
             if (pour.target_ml != task.target_ml or pour.attempts == 0
                     or pour.success != (pour.measured_ml == task.target_ml)):
                 raise ValueError("inconsistent_pour_result")
-            self._check_binding(executor, ready, session_id)
+            phase: SessionPhase = "paused" if self.state == TaskState.PAUSED else "pour"
+            self._check_binding(executor, ready, phase)
             after_pour = executor.get_state()
             validate_hold(after_pour)
-            self._check_binding(executor, ready, session_id)
+            self._check_binding(executor, ready, phase)
 
+            self.robot.transfer(ready, "reset")
             self.log.transition(TaskState.RETURNING)
+            validate_binding(self.robot, ready, "reset")
             reset = self.reset.run(self.robot)
             if not reset.success:
                 raise RuntimeError(reset.error)
+            validate_binding(self.robot, ready, "reset")
+            self.robot.transfer(ready, "finished")
             validate_session(self.robot, session_id)
+            if self.robot.phase != "finished" or self.robot.handoff_id is not None:
+                raise ValueError("handoff_not_released")
             self.log.transition(TaskState.COMPLETED)
         except (Exception, KeyboardInterrupt) as exc:
             failed_at = self.state

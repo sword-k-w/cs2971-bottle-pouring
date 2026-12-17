@@ -93,7 +93,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(operator.call_count, int(is_read))
                 reset.assert_not_called()
 
-    def test_changed_observation_while_paused_prevents_resume_or_return(self) -> None:
+    def test_wrong_handoff_while_paused_prevents_resume_or_return(self) -> None:
         for action in ("resume", "finish"):
             operator = Mock()
             c = build_mock_controller([self.lost], operator=operator)
@@ -101,13 +101,13 @@ class RecoveryTests(unittest.TestCase):
             assert isinstance(robot, DemoSession)
 
             def invalidate(_: PourResult) -> str:
-                robot.observation_id = "changed"
+                robot.publish_observation("changed", phase="paused", handoff_id="another-hold")
                 return action
 
             operator.side_effect = invalidate
             with self.subTest(action=action), patch.object(c.reset, "run") as reset:
                 result = c.run(self.task, initial_volume_ml=0)
-                self.assertEqual(result.error, "stale_observation")
+                self.assertEqual(result.error, "observation_source_mismatch")
                 self.assertTrue(robot.stopped)
                 reset.assert_not_called()
 
@@ -133,7 +133,7 @@ class RecoveryTests(unittest.TestCase):
                 patch.object(c.reset, "run") as reset:
             result = c.run(self.task, initial_volume_ml=0)
         self.assertEqual(result.failed_at, TaskState.VALIDATING)
-        self.assertEqual(result.error, "stale_observation")
+        self.assertEqual(result.error, "handoff_mismatch")
         self.assertEqual(c.state, TaskState.ERROR)
         read.assert_called_once()
         reset.assert_not_called()

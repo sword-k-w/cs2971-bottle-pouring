@@ -79,7 +79,8 @@ class TaskControllerTests(unittest.TestCase):
 
         def wrong_session(*args: object) -> GraspResult:
             grasp = DemoGrasp().run(self.task, other)
-            self.robot.observation_id = other.observation_id
+            assert other.observation_id is not None
+            self.robot.publish_observation(other.observation_id, phase="grasp", handoff_id=None)
             return grasp
 
         with patch.object(self.controller.grasp, "run", side_effect=wrong_session), \
@@ -92,7 +93,9 @@ class TaskControllerTests(unittest.TestCase):
 
     def test_executor_bound_to_another_observation_is_rejected(self) -> None:
         def bind_other(robot: object, ready: PourReady) -> DemoExecutor:
-            return DemoExecutor(replace(ready, robot=replace(ready.robot, observation_id="other")))
+            executor = DemoExecutor(ready, self.robot)
+            executor.ready = replace(ready, robot=replace(ready.robot, observation_id="other"))
+            return executor
 
         self.controller.executor_factory = bind_other
         with patch.object(self.controller.pour, "run") as pour:
@@ -117,17 +120,17 @@ class TaskControllerTests(unittest.TestCase):
             controller = build_mock_controller([])
             robot = controller.robot
             assert isinstance(robot, DemoSession)
-            robot.observation_id = "previous"
+            robot.publish_observation("previous", phase="grasp", handoff_id=None)
             original = controller.grasp.run
 
             def bad_grasp(*args: object) -> GraspResult:
                 ready = original(self.task, robot).ready
                 assert ready is not None
                 if fault == "replayed":
-                    robot.observation_id = "previous"
+                    robot.publish_observation("previous", phase="grasp", handoff_id=None)
                     ready = replace(ready, robot=replace(ready.robot, observation_id="previous"))
                 elif fault == "superseded":
-                    robot.observation_id = "newer"
+                    robot.publish_observation("newer", phase="grasp", handoff_id=None)
                 elif fault == "color":
                     ready = replace(ready, bottle=replace(ready.bottle, color="red"))
                 elif fault == "mode":

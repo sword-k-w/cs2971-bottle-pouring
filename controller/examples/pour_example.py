@@ -2,7 +2,9 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import isfinite
 from time import sleep
+from uuid import uuid4
 
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.volume_example import DemoReader
@@ -11,32 +13,54 @@ from controller.types import MotionResult, PourReady, PourResult, PourState, Tas
 
 
 class DemoExecutor:
-    def __init__(self, ready: PourReady) -> None:
+    def __init__(self, ready: PourReady, robot: DemoSession) -> None:
         if ready.robot.mode != "mock":
             raise ValueError("DemoExecutor requires mock data")
+        robot.check_control(ready, "pour")
         self.ready = ready
-        self.state = PourState(0.0, upright=True, grip_verified=True, base_stopped=True)
+        self.robot = robot
         self.stopped = False
 
-    def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
+    def _feedback(self) -> PourState:
+        self.robot.publish_observation(
+            uuid4().hex, phase=self.robot.phase, handoff_id=self.ready.robot.handoff_id,
+        )
+        return self.robot.state
+
+    def _move(self, angle_deg: float) -> MotionResult:
         if self.stopped:
             return MotionResult(False, error="stopped")
-        self.state = PourState(angle_deg, upright=False, grip_verified=True, base_stopped=True)
-        return MotionResult(True, self.state)
+        try:
+            self.robot.check_control(self.ready, "pour")
+        except ValueError as exc:
+            return MotionResult(False, error=str(exc))
+        state = self.robot.state
+        if not state.grip_verified or not state.base_stopped:
+            return MotionResult(False, error="hold_changed")
+        self.robot.state = PourState(angle_deg, upright=angle_deg == 0, grip_verified=True, base_stopped=True)
+        return MotionResult(True, self._feedback())
+
+    def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
+        if (type(angle_deg) not in (int, float) or not isfinite(angle_deg) or angle_deg < 0
+                or type(speed_deg_s) not in (int, float) or not isfinite(speed_deg_s) or speed_deg_s <= 0):
+            return MotionResult(False, error="invalid_tilt")
+        return self._move(angle_deg)
 
     def return_upright(self) -> MotionResult:
-        if self.stopped:
-            return MotionResult(False, error="stopped")
-        self.state = PourState(0.0, upright=True, grip_verified=True, base_stopped=True)
-        return MotionResult(True, self.state)
+        return self._move(0.0)
 
     def get_state(self) -> PourState:
         if self.stopped:
             raise RuntimeError("executor_stopped")
-        return self.state
+        self.robot.check_control(self.ready, "pour", "paused")
+        return self._feedback()
 
     def stop(self) -> None:
         self.stopped = True
+        if (self.robot.phase in ("pour", "paused")
+                and self.robot.session_id == self.ready.robot.session_id
+                and self.robot.handoff_id == self.ready.robot.handoff_id):
+            self.robot.stop()
 
 
 @dataclass
@@ -129,16 +153,18 @@ class DemoPour:
 
 def main() -> None:
     task = Task("blue", 40.0)
-    grasp = DemoGrasp().run(task, DemoSession())
+    robot = DemoSession()
+    grasp = DemoGrasp().run(task, robot)
     if grasp.ready is None:
         raise RuntimeError(grasp.error)
+    robot.transfer(grasp.ready, "pour")
     reader = DemoReader([
         {"status": "ok", "volume_ml": 28.5},
         {"status": "unreadable", "reason": "occlusion"},
         {"status": "ok", "volume_ml": 40.0},
     ])
     controller: PourController = DemoPour()
-    print(controller.run(task, grasp.ready, DemoExecutor(grasp.ready), reader))
+    print(controller.run(task, grasp.ready, DemoExecutor(grasp.ready, robot), reader))
 
 
 if __name__ == "__main__":

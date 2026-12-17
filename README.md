@@ -20,6 +20,8 @@ python -m unittest discover -s controller/tests -v
 
 启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
 
+运行 `python -m controller.examples.grasp_handoff_example` 可查看抓取后端返回的模拟观测和[抓取适配器](controller/adapters/grasp.py)生成的交接快照。加上 `--fault stale` 可验证测量数据来自旧观测时如何拒绝交接。后端接入方式见[公共接口约定](docs/interfaces.md#抓取后端接入)，控制阶段和联调清单见[共享会话与执行层交接](docs/execution-handoff.md)。
+
 运行 `python -m controller.examples.model_example` 可用预设回复验证模型调用。接入抓取模块时，先按[模型服务接入](docs/model-provider.md)安装可选依赖，再运行[两轮抓取观测示例](docs/model-provider.md#抓取模块的多轮调用)，检查观测、请求编号和反馈如何传递。
 
 ## 目录结构
