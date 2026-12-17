@@ -1,0 +1,79 @@
+# 取瓶量液 · 公共接口约定
+
+[架构与分工](architecture.md) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
+
+从仓库根目录运行，使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。公共类型使用不可变的 `dataclass`。修改签名或字段时同步更新示例和测试。
+
+```bash
+python -m controller.examples.grasp_example
+python -m controller.examples.volume_example
+python -m controller.examples.pour_example
+python -m unittest discover -s controller/tests -v
+```
+
+倾倒示例从已知空筒开始。第一次读到 28.5 mL，第二次回正后读数被遮挡，保持竖直补读得到 40 mL。预期结果为 `PourResult(success=True, target_ml=40.0, measured_ml=40.0, attempts=2, error=None)`。示例使用固定输入、零模拟等待时间和精确命中判断，角度、速度和判断条件仅供演示。
+
+## 1. 总控调用方式
+
+```python
+from controller.interfaces import GraspController, PourController, PourExecutor, RobotSession, VolumeReader
+from controller.types import Task
+
+task = Task(color="blue", target_ml=40.0)
+```
+
+| 接口 | 同步调用 | 返回 |
+| --- | --- | --- |
+| 抓取转运 | `grasp.run(task, robot)` | `GraspResult(success, ready, error)` |
+| 定量倾倒 | `pour.run(task, ready, executor, reader)` | `PourResult(success, target_ml, measured_ml, attempts, error)` |
+| 倾倒执行 | `executor.tilt_to(angle_deg, speed_deg_s)`、`executor.return_upright()` | `MotionResult(success, state, error)` |
+| 状态反馈 | `executor.get_state()` | `PourState(angle_deg, upright, grip_verified, base_stopped)` |
+| 液面读数 | `reader.read()` | `VolumeReading(status, volume_ml, reason)` |
+
+- `Task.color` 取 `red / green / blue / yellow`，`target_ml` 为量筒最终目标体积，必须为有限正数。总控还须检查现场量程和初始液量。
+- `RobotSession` 公开 `session_id`、`mode` 和 `stop()`。抓取适配器在构建时接入实际通信通道，调用时核对同一会话。会话中的 SDK 句柄、控制租约和底层协议留在执行层。
+- 三种动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
+- 单位统一为 m、s、mL、deg、deg/s。底层关节角沿用 rad。三维坐标为 `(x, y, z)` 元组，使用 `chassis_base_link`。唯一例外是夹爪局部向量 `axis_local`。
+
+## 2. 抓取转运完成后的交接状态 `PourReady`
+
+抓取控制器在 `hold` 后获取并核实新观测，确认抓取和转运成功后，通过 `GraspResult.ready` 返回交接快照。以下字段映射以抓取执行层的版本 `1c4744d` 为准，表中的 `payload` 指 `context.scene.payload`。
+
+| 字段 | 语义及来源 |
+| --- | --- |
+| `arm` | 取 `payload["arm"]`，必须为实际的 `left` 或 `right` |
+| `bottle.color` | 本次实际核实的瓶色，总控检查与任务一致 |
+| `bottle.height_m / radius_m / grasp_offset_m` | 对应 `height / radius / offset`，夹持偏移指从瓶底到指垫中心的轴向距离 |
+| `bottle.axis_local` | 对应 `axis_local`，从瓶底指向瓶口的单位向量。无滑移时它在夹爪坐标系下固定，世界方向随夹爪转动 |
+| `bottle.mouth_xyz_m` | 瓶口中心，需提供当前观测或经核实的运动学估计 |
+| `cylinder.rim_xyz_m / outer_radius_m` | 量筒口中心和外半径，需补充现场测量或定位结果 |
+| `robot.mode / session_id / observation_id` | `mock` 或 `live`、总控分配的会话编号、交接观测编号，后者可取 `context.observation_id` |
+| `robot.holding / base_stopped / grip_verified / upright` | 必须全部为真。分别核实保持状态、底盘停稳、试提及当前夹持稳定、瓶身竖直 |
+
+若夹持中心位于瓶轴上，瓶口中心可估为 `p + (height_m - grasp_offset_m) * R.apply(axis_local)`。其中 `p, R` 是同帧实测关节和升降位置经 `pinch_pose` 计算出的指垫中心和姿态。偏心夹持或滑移会影响估计，无法核实时返回失败。
+
+当前暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
+
+总控核对任务颜色、会话、运行模式、观测新鲜度、现场几何与反馈后，才将同一快照绑定到 `executor.ready`。执行层必须独立核实实时状态及控制权，始终拒绝模拟数据驱动真机。数据类只检查结构和部分数值约束，不能验证传感器或授权。
+
+## 3. 分次倾倒闭环 `PourController.run()`
+
+1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
+2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。执行层负责轨迹和瓶口补偿、角速度限制、夹持与净空检查。倾角不是腕关节增量。具体停留时间和允许范围待实测。
+3. 每段执行都读取 `MotionResult`。成功需提供实测 `state`，确认夹持稳定和底盘停稳。`return_upright()` 还需确认 `state.upright`。动作失败或反馈丢失时请求停止，禁止继续倾倒、盲目回正或自动松爪。`stop()` 仅请求停止，不能代替现场急停。
+4. 回正确认后按液面模块建议先静置约 2 s，再请求新读数。读数不足时由控制器决定是否继续，需限制轮数和等待时间。超过目标或量程后停止加液。
+5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。成功阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
+
+## 4. 液面读数接口 `VolumeReader`
+
+液面读数适配器将手机相机桥的 [GET /read](../perception/volume/README.md) 响应转换为 `VolumeReading`。`method`、耗时和补焦信息可写入实验日志，无需传入决策接口。
+
+| status | volume_ml | 处理 |
+| --- | --- | --- |
+| `ok` | 有限数值 | 当前手机桥有效范围 4.0～51.0 mL |
+| `below_range` | `None` | 仅知低于量程，按低液量策略处理 |
+| `above_range` | `None` | 停止加液，报告超量程 |
+| `unreadable` | `None` | 保持竖直，有限补读，仍失败则暂停 |
+| `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
+
+[离线解析示例](../controller/examples/volume_example.py)只处理本地样例数据。接入手机相机桥时，适配器还需发送 HTTP 请求并处理超时和断连。
