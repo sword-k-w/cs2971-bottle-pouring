@@ -2,7 +2,9 @@
 
 [架构与分工](architecture.md) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
 
-从仓库根目录运行，使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。公共类型使用不可变的 `dataclass`。修改签名或字段时同步更新示例和测试。
+从仓库根目录运行，基础示例使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。公共类型使用不可变的 `dataclass`。修改签名或字段时同步更新示例和测试。
+
+各模块可在构造时接收 `ModelProvider`，自行提供提示词、观测图片和输出格式。模型调用与机器人控制会话独立，详见[模型服务接入](model-provider.md)。完整运行模型协议和 Schema 测试需要安装其中列出的可选依赖。
 
 ```bash
 python -m controller.examples.grasp_example

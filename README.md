@@ -20,6 +20,8 @@ python -m unittest discover -s controller/tests -v
 
 启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
 
+运行 `python -m controller.examples.model_example` 可用预设回复验证模型调用。接入抓取模块时，先按[模型服务接入](docs/model-provider.md)安装可选依赖，再运行[两轮抓取观测示例](docs/model-provider.md#抓取模块的多轮调用)，检查观测、请求编号和反馈如何传递。
+
 ## 目录结构
 
 ```
@@ -28,10 +30,12 @@ python -m unittest discover -s controller/tests -v
 ├── arena/
 │   └── arena.jpg                  # 任务场地照片
 ├── controller/                    # 总控状态机、模块接口、离线示例与测试
+│   └── models/                   # 模型服务接口、Mock 与 Codex 适配器
 ├── perception/volume/             # 量筒读数与手机相机桥
 ├── docs/
 │   ├── architecture.md            # 系统架构与分工
 │   ├── interfaces.md              # 模块交接约定
+│   ├── model-provider.md          # 模型服务接入与异常处理
 │   ├── course-overview.md         # 课程总 README（赛道总览、时间线、评分说明）
 │   └── quantum-x1-pro-manual.pdf  # 量子一号 Pro 产品说明手册
 └── wall-x/                        # wall-x 开源全链路框架（git submodule）

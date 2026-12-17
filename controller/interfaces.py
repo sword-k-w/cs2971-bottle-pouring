@@ -2,6 +2,7 @@
 
 from typing import Protocol, runtime_checkable
 
+from .models import ModelProvider as ModelProvider
 from .types import (
     GraspResult, Mode, MotionResult, PourReady, PourResult, PourState, ResetResult, Task,
     VolumeReading,
