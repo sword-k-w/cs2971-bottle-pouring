@@ -18,6 +18,8 @@ python -m unittest discover -s controller/tests -v
 
 第一条命令预设空筒，模拟两次倾倒和一次补读。日志 `logs/controller.jsonl` 分别记录归位是否完成和液量是否达标。默认使用实验场景，加上 `--scenario test --interactive --readings disconnected` 可演练正式测试中相机断连、人工复位后重新开始的流程。更多示例见[离线总控](docs/architecture.md#离线总控)。
 
+启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
+
 ## 目录结构
 
 ```

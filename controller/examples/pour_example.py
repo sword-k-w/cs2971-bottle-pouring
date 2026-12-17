@@ -1,7 +1,8 @@
-"""Exercise two synthetic pours. No physical model, SDK, network or real timing."""
+"""Exercise two synthetic pours with an injected volume reader."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import sleep
 
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.volume_example import DemoReader
@@ -43,6 +44,7 @@ class DemoPour:
     """Fixed inputs demonstrate sequencing only. The demo starts with a known empty cylinder."""
 
     progress: Callable[[str], None] | None = None
+    settle_s: float = 0.0
 
     def _read(self, reader: VolumeReader) -> VolumeReading:
         try:
@@ -99,6 +101,8 @@ class DemoPour:
                     return PourResult(False, task.target_ml, None, attempts, back.error or "not_upright")
                 if self.progress:
                     self.progress(f"upright attempt={attempts}")
+                if self.settle_s:
+                    sleep(self.settle_s)
 
             needs_read = False
             reading = self._read(reader)

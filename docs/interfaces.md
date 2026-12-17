@@ -99,7 +99,19 @@ assert result.success
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
-[离线解析示例](../controller/examples/volume_example.py)只处理本地样例数据。接入手机相机桥时，适配器还需发送 HTTP 请求并处理超时和断连。
+[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。
+
+连接或读取超时返回 `error` 和 `read_timeout`，连接失败返回 `bridge_unavailable` 及异常类型。非 200 响应保留 HTTP 状态码和桥接服务返回的错误原因，例如 `http_503: USB disconnected`。非法读数返回 `invalid_read_response`。以上情况均保留 `volume_ml=None`。
+
+```python
+from controller.adapters.mock import build_mock_controller
+from controller.adapters.volume import HttpVolumeReader
+
+reader = HttpVolumeReader("http://127.0.0.1:8444/read", timeout_s=15)
+controller = build_mock_controller(reader=reader, settle_s=2.0)
+```
+
+构造适配器不会发起采图。单次读数和总控命令见[手机读数联调](architecture.md#手机读数联调)。
 
 ## 5. 收尾归位接口 `ResetController.run(robot)`
 
