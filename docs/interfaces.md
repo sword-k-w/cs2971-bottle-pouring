@@ -1,6 +1,8 @@
 # 取瓶量液 · 公共接口约定
 
-[架构与分工](architecture.md) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
+[系统架构与公共接口规范](module-boundaries.md) · [离线总控](architecture.md#离线总控) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
+
+本文对应现行总控和模拟实现。新增设备接口、分阶段授权和适配器迁移见[兼容性审查](module-boundaries.md#兼容性审查)。
 
 从仓库根目录运行，基础示例使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。总控使用不可变的 `dataclass` 传递任务与结果。修改签名或字段时同步更新示例和测试。
 
@@ -39,7 +41,7 @@ assert result.success
 | 收尾归位 | `reset.run(robot)` | `ResetResult(success, error)` |
 
 - `Task.color` 取 `red / green / blue / yellow`，`target_ml` 为量筒最终目标体积，必须为有限正数。总控还须检查现场量程和初始液量。
-- 抓取和归位接收同一 `RobotSession`，可读取会话、阶段和观测信息，通过 `publish_observation()` 上报观测，调用 `stop()` 请求停止。总控使用的 `TaskSession` 额外提供 `transfer(ready, phase)`，负责切换指令来源。详见[共享会话与执行层交接](execution-handoff.md)。
+- 当前模拟抓取和归位接收同一 `RobotSession`，可读取会话、阶段和观测信息，通过 `publish_observation()` 上报观测，调用 `stop()` 请求停止。总控使用的 `TaskSession` 额外提供 `transfer(ready, phase)`，负责切换指令来源。详见[共享会话与执行层交接](execution-handoff.md)。
 - 各模块可以在构造时接收 `TaskLog.progress` 回调，用字符串上报抓取、悬停、回正等进度，方法签名为 `Callable[[str], None]`。总控按当前阶段记录消息，阶段切换仍由执行结果决定。
 - 动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
 - 单位统一为 m、s、mL、deg、deg/s。底层关节角沿用 rad。三维坐标为 `(x, y, z)` 元组，使用 `chassis_base_link`。唯一例外是夹爪局部向量 `axis_local`。
@@ -66,7 +68,7 @@ assert result.success and result.ready is not None
 - [ ] 构造后端时传入 `ModelProvider`。参照[抓取模块的多轮调用](model-provider.md#抓取模块的多轮调用)，在抓取阶段复用一个模型会话，按当前允许的动作定义提示词和输出格式。需要决策时传入本轮 `request_id`、观测、图像及上一轮反馈。
 - [ ] 核对模型回复的 `request_id`，为候选指令分配唯一的 `tag`，保留 `action()` 和执行层检查。用 `MockProvider` 验证多轮决策，以及超时、非法回复和旧请求编号均不会触发动作。
 - [ ] 按下述步骤组装 `HoldReport`，补齐[交接字段](#交接字段)中的实测数据，说明瓶口和量筒口坐标的来源。
-- [ ] 按[执行层接入清单](execution-handoff.md#执行层接入清单)对接持瓶阶段的受控动作和归位反馈。
+- [ ] 按[执行层接入清单](execution-handoff.md#执行层接入清单)对接抓取转运、持瓶交接和归位反馈。
 - [ ] 提供成功和失败各一份样例，分别返回 `HoldReport` 和 `GraspFailure`。保留 [`DemoGraspBackend`](../controller/examples/grasp_example.py) 用于离线测试。
 
 `HoldReport` 字典的字段取自以下三个步骤。请求结构以抓取执行层版本 `1c4744d` 为准。
@@ -74,6 +76,8 @@ assert result.success and result.ready is not None
 1. 发出 `hold` 时，记录当前会话的 `session_id`，将本轮的 `request_id` 和 `context.observation_id` 分别存为 `hold_request_id` 和 `hold_observation_id`。
 2. 收到动作反馈后，等待下一次 `ready`，把它指向的 `request.json` 解析为字典放入 `request`。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
 3. 根据新观测补齐 `measurements`，调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 发布最新观测。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
+
+迁移到[公共观测接口](module-boundaries.md#状态与观测)后，观测由公共模块发布，后端沿用原始观测编号并核对最新帧，省去上一步中的手工发布。
 
 已知失败返回 `{"error": "transfer_blocked"}` 等带非空原因的 `GraspFailure`。适配器将后端报告的失败或交接校验失败转换成 `GraspResult(False, error=...)`。后端须为通信和动作等待设置超时。异常直接交给总控处理，总控请求停止，不重发抓取指令，也不进入倾倒或归位。
 
@@ -109,10 +113,10 @@ assert result.success and result.ready is not None
 倾倒动作、反馈和控制阶段的约定见[执行层接口](execution-handoff.md#执行层接口)。
 
 1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
-2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。执行层负责轨迹和瓶口补偿、角速度限制、夹持与净空检查。倾角不是腕关节增量。具体停留时间和允许范围待实测。
+2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。倾倒模块的 `PourExecutor` 负责对准、轨迹设计和瓶口补偿，公共执行模块检查限速、夹持与净空。腕关节增量需要结合运动学换算。具体停留时间和允许范围待实测。
 3. 每段执行都读取 `MotionResult`。成功需提供实测 `state`，确认夹持稳定和底盘停稳。`return_upright()` 还需确认 `state.upright`。动作失败或反馈丢失时请求停止，禁止继续倾倒、盲目回正或自动松爪。`stop()` 仅请求停止，不能代替现场急停。
 4. 回正确认后按液面模块建议先静置约 2 s，再请求新读数。读数不足时由控制器决定是否继续，需限制轮数和等待时间。超过目标或量程后停止加液。
-5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。成功阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
+5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。现行总控要求精确命中。停止加液余量与达标判据分别处理，真机阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
 
 ### 倾倒未成功时的处理
 
@@ -135,7 +139,7 @@ assert result.success and result.ready is not None
 | status | volume_ml | 处理 |
 | --- | --- | --- |
 | `ok` | 有限数值 | 当前手机桥有效范围 4.0～51.0 mL |
-| `below_range` | `None` | 仅知低于量程，按低液量策略处理 |
+| `below_range` | `None` | 仅知低于量程，当前示例停止加液并报告 `goal_unreached` |
 | `above_range` | `None` | 停止加液，报告超量程 |
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
@@ -156,7 +160,7 @@ controller = build_mock_controller(reader=reader, settle_s=2.0)
 
 ## 5. 收尾归位接口 `ResetController.run(robot)`
 
-总控核实回正后将原交接转入 `reset` 阶段，通过 `TaskController(reset=...)` 接入归位模块。归位控制器在构造时接入执行通道，运行时接收与抓取阶段相同的会话对象。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
+总控核实回正后将原交接转入 `reset` 阶段，通过 `TaskController(reset=...)` 接入归位模块。当前模拟实现传入与抓取阶段相同的会话对象。目标实现按[归位交接约定](module-boundaries.md#倾倒交给归位)注入交接快照和归位阶段的受限接口，保持会话身份。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
 
 - **调用条件**。倾倒成功、明确报告 `goal_unreached` 或交互实验中选择提前收尾。总控检查倾倒结果与任务一致、执行器仍绑定原交接快照、最新反馈确认瓶身竖直、夹持稳定、底盘停稳。模拟任务要求倾角为 0°，真机容差待标定。
 - **模块职责**。归位控制器负责核实控制权和现场条件、规划与执行收尾动作、检查最终反馈。总控不直接发送运动或松爪指令。归位模块保留交接编号至返回，总控收到成功反馈后转入 `finished` 并注销交接。

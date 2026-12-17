@@ -7,7 +7,16 @@ CS2971（2026-2027 Fall）具身智能课程大作业 · **轮式双臂赛道**�
 
 ## 模块联调
 
-[系统架构与分工](docs/architecture.md)介绍各模块的职责和调用顺序，[公共接口约定](docs/interfaces.md)列出交接条件、数据字段和错误处理方式。
+[系统架构与公共接口规范](docs/module-boundaries.md)定义模块职责、交接条件、公共机器人接口和[现有代码迁移清单](docs/module-boundaries.md#兼容性审查)。当前可运行的示例见[离线总控](docs/architecture.md#离线总控)，已实现的任务接口与数据字段见[公共接口约定](docs/interfaces.md)。
+
+[公共机器人接口与模拟器](robot/README.md)提供设备协议、分阶段控制权和共享样例。使用 Python 3.10+ 在仓库根目录运行，三个模块可分别验证，无需启动其他模块或连接外部服务。
+
+```bash
+python -m controller.examples.robot_grasp
+python -m controller.examples.robot_pour
+python -m controller.examples.robot_reset
+python -m unittest discover -s robot/tests -v
+```
 
 离线总控使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
 
@@ -33,8 +42,10 @@ python -m unittest discover -s controller/tests -v
 │   └── arena.jpg                  # 任务场地照片
 ├── controller/                    # 总控状态机、模块接口、离线示例与测试
 │   └── models/                   # 模型服务接口、Mock 与 Codex 适配器
+├── robot/                         # 公共机器人协议、模拟执行、阶段控制与测试
 ├── perception/volume/             # 量筒读数与手机相机桥
 ├── docs/
+│   ├── module-boundaries.md       # 系统架构与公共接口规范
 │   ├── architecture.md            # 系统架构与分工
 │   ├── interfaces.md              # 模块交接约定
 │   ├── model-provider.md          # 模型服务接入与异常处理

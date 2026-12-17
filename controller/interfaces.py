@@ -105,7 +105,7 @@ class PourExecutor(Protocol):
     @property
     def ready(self) -> PourReady: ...
 
-    # TODO(李文桢) 在执行层为持瓶臂提供受监督的倾倒、回正和状态查询，见 docs/execution-handoff.md。
+    # TODO(张恩同) 在倾倒模块实现 PourExecutor，通过公共执行通道完成对准、倾倒、回正和状态查询。
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         """Absolute inclination from upright toward the cylinder, in degrees."""
         ...

@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from math import hypot, isclose, isfinite
 from typing import Literal, get_args
 
-Arm = Literal["left", "right"]
+# Preserve the public controller.types imports used by task adapters.
+from robot.types import (
+    Arm as Arm, Mode as Mode, SessionPhase as SessionPhase, Vector3 as Vector3,
+)
+
 Color = Literal["red", "green", "blue", "yellow"]
-Mode = Literal["mock", "live"]
-SessionPhase = Literal["grasp", "pour", "paused", "reset", "finished", "stopped"]
 Scenario = Literal["experiment", "test"]
 PourIssue = Literal["reading_unavailable", "goal_unreached"]
-Vector3 = tuple[float, float, float]
 ReadingStatus = Literal["ok", "below_range", "above_range", "unreadable", "error"]
 
 

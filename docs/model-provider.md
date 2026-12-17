@@ -76,7 +76,7 @@ python -m controller.examples.grasp_model_example --mock-fault stale
 
 1. 在抓取阶段开始时打开一个模型会话。每次收到 `ready`，读取本轮 `request.json`，提取 `request_id`、必要的 `context` 字段和 `previous`，通过 `images` 传入本轮图像。
 2. 模块定义允许的指令和字段。模型原样返回本轮 `request_id`，调用方核对后分配本次会话内唯一的 `tag`。同一张图可对应多次请求，不能将观测编号用作请求编号。
-3. 候选指令仍需经过抓取模块的 `action()` 和执行层检查。下一轮使用执行进程返回的实际反馈。示例里的 `recorded_only` 仅用于离线演示。
+3. 候选指令仍需经过抓取模块的 `action()` 和执行层检查。下一轮使用执行模块返回的实际反馈。模型与动作请求的关联见[架构规范](module-boundaries.md#模型调用)。示例里的 `recorded_only` 仅用于离线演示。
 4. 如果模型超时、返回非法数据或请求已过期，丢弃本轮建议并上报。模型会话结束时释放模型连接，机器人控制会话由总控管理。
 
 如需对接真实模型，设置下一节中的 `endpoint` 后运行 `python -m controller.examples.grasp_model_example --endpoint "$endpoint"`。该命令使用临时会话发送两轮场地图和状态数据，模型选择的观测指令可能与 Mock 不同。

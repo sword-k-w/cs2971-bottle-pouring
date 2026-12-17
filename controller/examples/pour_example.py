@@ -7,6 +7,7 @@ from time import sleep
 from uuid import uuid4
 
 from controller.examples.grasp_example import DemoGrasp, DemoSession
+from controller.examples.trajectory_executor import TrajectoryExecutor
 from controller.examples.volume_example import DemoReader
 from controller.interfaces import PourController, PourExecutor, VolumeReader
 from controller.types import MotionResult, PourReady, PourResult, PourState, Task, VolumeReading
@@ -98,7 +99,7 @@ class DemoPour:
     ) -> PourResult:
         attempts = previous.attempts if previous else 0
         last_known = previous.last_known_ml if previous else None
-        if (ready.robot.mode != "mock" or not isinstance(executor, DemoExecutor)
+        if (ready.robot.mode != "mock" or not isinstance(executor, (DemoExecutor, TrajectoryExecutor))
                 or executor.ready != ready or ready.bottle.color != task.color):
             return PourResult(False, task.target_ml, None, attempts, "invalid_demo_handoff")
 
