@@ -2,8 +2,8 @@
 
 from math import hypot
 
-from .interfaces import TaskSession
-from .types import PourReady, PourState, Task
+from .interfaces import RobotSession
+from .types import PourReady, PourState, SessionPhase, Task
 
 
 def validate_initial_conditions(task: Task, initial_volume_ml: float | None) -> None:
@@ -13,15 +13,32 @@ def validate_initial_conditions(task: Task, initial_volume_ml: float | None) -> 
         raise ValueError("empty_cylinder_required")
 
 
-def validate_session(robot: TaskSession, session_id: str) -> None:
+def validate_session(robot: RobotSession, session_id: str) -> None:
     if robot.mode != "mock":
         raise ValueError("mock_session_required")
-    if not session_id.strip() or robot.session_id != session_id:
+    if not isinstance(session_id, str) or not session_id.strip() or robot.session_id != session_id:
         raise ValueError("session_mismatch")
 
 
+def validate_grasp_session(robot: RobotSession, session_id: str) -> None:
+    validate_session(robot, session_id)
+    if robot.phase != "grasp" or robot.handoff_id is not None:
+        raise ValueError("grasp_control_required")
+
+
+def validate_binding(robot: RobotSession, ready: PourReady, *phases: SessionPhase) -> None:
+    """After acceptance, frames may advance within the same verified hold."""
+    validate_session(robot, ready.robot.session_id)
+    if robot.mode != ready.robot.mode or robot.handoff_id != ready.robot.handoff_id:
+        raise ValueError("handoff_mismatch")
+    if robot.phase not in phases:
+        raise ValueError("control_phase_mismatch")
+    if not isinstance(robot.observation_id, str) or not robot.observation_id.strip():
+        raise ValueError("missing_observation")
+
+
 def validate_handoff(
-    task: Task, ready: PourReady, robot: TaskSession, previous_observation: str | None,
+    task: Task, ready: PourReady, robot: RobotSession, previous_observation: str | None,
 ) -> None:
     # PourReady already checks holding, grip, base, upright and individual dimensions.
     if ready.robot.mode != robot.mode or ready.robot.session_id != robot.session_id:

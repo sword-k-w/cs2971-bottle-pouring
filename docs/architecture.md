@@ -13,16 +13,21 @@
 ```mermaid
 sequenceDiagram
     participant S as 总控
-    participant G as 抓取转运
+    participant A as 抓取适配器
+    participant G as 抓取后端
     participant X as 同一机器人执行进程
     participant P as 倾倒控制器
     participant V as 液面读数
     participant R as 归位控制器
-    S->>G: Task 与 RobotSession
+    S->>A: run(task, robot)
+    A->>G: grasp_and_transfer(color, robot)
     G->>X: 抓取、试提、转运、悬停
     X-->>G: hold 后的新观测
-    G-->>S: GraspResult 与 PourReady
+    G-->>A: HoldReport
+    A->>A: 核对 hold 反馈、新观测与测量数据
+    A-->>S: GraspResult 与 PourReady
     S->>S: 校验任务、会话、持瓶状态和几何
+    S->>X: 接受交接，切换到 pour
     S->>P: Task、PourReady、PourExecutor、VolumeReader
     loop 未达标且允许继续
         P->>X: 经 PourExecutor 请求倾倒、回正
@@ -33,10 +38,12 @@ sequenceDiagram
     end
     P-->>S: PourResult
     S->>S: 核实回正、夹持和现场条件
+    S->>X: 保留交接编号，切换到 reset
     S->>R: reset.run(robot)
     R->>X: 在原会话中执行归位
     X-->>R: 归位反馈
     R-->>S: ResetResult
+    S->>X: 归位成功，注销交接
 ```
 
 图中展示成功流程。任何阶段遇到执行异常或状态不明，总控暂停推进，记录最后一次可信反馈，交由现场人员确认。禁止把超时当成动作未执行并重复发送。持瓶时不得因任务结束自动松爪或断开会话。
@@ -109,7 +116,7 @@ python -m controller.run --color blue --target-ml 40 --interactive \
 | 负责人 | 开发范围 | 联调验收方式 |
 | --- | --- | --- |
 | 王健豪 | 公共接口、总控调度、会话管理、适配器、日志与异常处理 | 用模拟交接数据和固定读数验证任务不匹配、交接失败及回正失败时的处理逻辑 |
-| 李文桢 | `GraspController`，从选瓶到量筒旁保持夹持，提供实测交接信息 | 分别提供成功和失败的 `GraspResult` 样例，说明量筒口与瓶口坐标的来源 |
+| 李文桢 | `GraspBackend`，从选瓶到量筒旁保持夹持，提供实测交接信息 | 提供成功的 `HoldReport` 和失败的 `GraspFailure` 样例，说明量筒口与瓶口坐标的来源 |
 | 张恩同 | `PourController`，分次倾倒闭环、出水与余流标定、期望轨迹和瓶口补偿 | 使用离线执行器和读数序列，验证补倒、超量停止、读数失败和回正失败 |
 | 吕佳恒 | 手机采图、液面识别与现有 HTTP 服务 | 提供正常、低于量程、高于量程和不可读的响应样例，核对 [读数协议](../perception/volume/README.md) |
 | 王健豪、张恩同 | 真机倾倒执行器 `PourExecutor` | 验证倾倒和回正过程中的路径检查、控制权及实测反馈 |
@@ -117,10 +124,12 @@ python -m controller.run --color blue --target-ml 40 --interactive \
 
 ## 机器人会话与控制权
 
+[共享会话与执行层交接](execution-handoff.md)定义控制阶段、执行接口和验收步骤。[离线实现](../controller/adapters/session.py)由抓取、倾倒和归位共用。交接后，最新观测随动作及状态查询更新，`PourReady` 保留交接时的观测。总控通过 `session_id` 和 `handoff_id` 核实当前交接。
+
 - 总控持有同一会话，按阶段选择唯一的指令来源。抓取完成后，抓取规划器停止下发动作，执行进程仍保留夹持状态和控制权。
-- 抓取适配器将不同规划器的调用方式封装为统一的 Python 接口，负责底层通信、请求标识和 SDK 交互。
+- [抓取适配器](../controller/adapters/grasp.py)实现 `GraspController`，调用一次[抓取后端](interfaces.md#抓取后端接入)并核对反馈、观测和会话标识。后端负责规划器调用、执行层通信和测量数据采集。
 - 倾倒控制器通过 `PourExecutor` 请求动作，通过独立的 `VolumeReader` 获取手机读数，无需另开 SDK 连接。真机执行器复用抓取执行层的逆运动学求解、路径检查、控制权检查和反馈验证。
-- 在抓取执行层版本 `1c4744d` 中，进入 `hold` 状态后仅允许执行观测指令 `sense`。接入真机倾倒前，需在同一执行进程内支持受监督的倾倒和回正动作。
+- 在抓取执行层版本 `1c4744d` 中，`hold` 后的动作审批仅放行 `sense`。接入真机前仍需在同一执行进程内实现受监督的倾倒、回正和归位交接。
 
 ## 三条联调路径
 

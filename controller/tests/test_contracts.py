@@ -16,10 +16,12 @@ from perception.volume.result import Reading
 class ContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.task = Task("blue", 40)
-        ready = DemoGrasp().run(self.task, DemoSession()).ready
+        self.robot = DemoSession()
+        ready = DemoGrasp().run(self.task, self.robot).ready
         assert ready is not None
         self.ready = ready
-        self.executor = DemoExecutor(ready)
+        self.robot.transfer(ready, "pour")
+        self.executor = DemoExecutor(ready, self.robot)
         self.controller = DemoPour()
 
     def test_handoff_requires_confirmed_hold(self) -> None:
@@ -57,7 +59,7 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(DemoGrasp().run(self.task, DemoSession(mode="live")).success)
         live = replace(self.ready, robot=replace(self.ready.robot, mode="live"))
         with self.assertRaises(ValueError):
-            DemoExecutor(live)
+            DemoExecutor(live, self.robot)
 
     def test_wrong_observation_or_color_never_moves(self) -> None:
         stale = replace(self.ready, robot=replace(self.ready.robot, observation_id="old"))
@@ -78,7 +80,7 @@ class ContractTests(unittest.TestCase):
             self.assertIsNone(reading.volume_ml)
 
     def test_grip_lost_after_handoff(self) -> None:
-        self.executor.state = replace(self.executor.state, grip_verified=False)
+        self.robot.state = replace(self.robot.state, grip_verified=False)
         result = self.controller.run(self.task, self.ready, self.executor, DemoReader([]))
         self.assertEqual(result, PourResult(False, 40, None, 0, "hold_changed"))
         self.assertTrue(self.executor.stopped)
