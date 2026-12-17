@@ -49,8 +49,8 @@ class TaskSession(RobotSession, Protocol):
 
 
 class ResetController(Protocol):
-    # TODO(李文桢) 在归位模块中复用抓取会话执行归位，核验动作反馈后返回 ResetResult。
-    # TODO(李文桢) 仅在 reset 阶段接管原交接，确认回正后由执行层受控退出 hold。
+    # TODO(李文桢) 在归位模块注入原 PourReady 和 reset 阶段的 Robot。
+    # 复核最新位姿、夹持与放置条件，执行归位并核验最终反馈。
     def run(self, robot: RobotSession) -> ResetResult:
         """Finish the task in the existing session after the upright hold is verified."""
         ...
@@ -93,7 +93,8 @@ class GraspBackend(Protocol):
     # 交接字段见 docs/interfaces.md「抓取后端接入」，保留此处的协议定义。
     # TODO(李文桢) 构造抓取后端时注入 ModelProvider，在规划循环中复用模型会话生成候选指令。
     # 多轮调用参考 controller/examples/grasp_model_example.py 的 propose() 和 run_demo()。
-    # TODO(李文桢) 在 grasp 阶段发布观测，交接后保持执行通道可用，停止提交抓取指令。
+    # TODO(李文桢) 通过 Robot.get_observation() 取得 hold 后的新帧，沿用其编号组装 HoldReport。
+    # 公共执行模块已发布该帧。交接后停止提交抓取指令，保留原会话。
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         """Keep the existing session open and publish the latest observation before returning."""
         ...
@@ -105,7 +106,8 @@ class PourExecutor(Protocol):
     @property
     def ready(self) -> PourReady: ...
 
-    # TODO(李文桢) 在执行层为持瓶臂提供受监督的倾倒、回正和状态查询，见 docs/execution-handoff.md。
+    # TODO(张恩同) 在倾倒模块注入 ArmRobot 与 PourReady，完成对准、瓶口补偿和轨迹规划。
+    # 将瓶身绝对倾角转换为持瓶臂轨迹，依据实测反馈报告姿态，每轮只回正一次。
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         """Absolute inclination from upright toward the cylinder, in degrees."""
         ...
@@ -128,6 +130,7 @@ class VolumeReader(Protocol):
 
 
 class PourController(Protocol):
+    # TODO(张恩同) 实现分次倾倒、静置、有限补读和结果分类，分别判断停止加液与液量达标。
     def run(
         self, task: Task, ready: PourReady, executor: PourExecutor, reader: VolumeReader
     ) -> PourResult:
@@ -137,6 +140,7 @@ class PourController(Protocol):
 
 @runtime_checkable
 class ResumablePour(PourController, Protocol):
+    # TODO(张恩同) 接入实验暂停恢复时使用新绑定的执行器，先补读并保留 previous.attempts。
     def resume_from_hold(
         self, task: Task, ready: PourReady, executor: PourExecutor, reader: VolumeReader,
         previous: PourResult,
