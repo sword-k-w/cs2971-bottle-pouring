@@ -1,4 +1,4 @@
-"""Run an offline task with a confirmed empty cylinder and log each attempt."""
+"""Run a simulated robot task with scripted readings or a phone camera bridge."""
 
 import argparse
 from dataclasses import asdict
@@ -9,6 +9,7 @@ import sys
 from typing import get_args
 
 from .adapters.mock import build_mock_controller
+from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
 from .monitor import monitor_progress
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
 from .types import Color, PourResult, ReadingStatus, Scenario, Task
@@ -56,9 +57,10 @@ def _prompt(pour: PourResult) -> OperatorAction:
             return choices[choice]
 
 
-def _save(result: TaskResult, path: Path) -> None:
+def _save(result: TaskResult, path: Path, volume_source: str) -> None:
     record = dict(asdict(result), success=result.success, completed=result.completed,
-                  goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0)
+                  goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0,
+                  volume_source=volume_source)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
@@ -73,25 +75,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-s", type=float, default=60, help="Idle operator check threshold")
     parser.add_argument("--color", choices=get_args(Color), required=True)
     parser.add_argument("--target-ml", type=float, required=True, help="5 to 50 mL")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--readings", nargs="+", type=_sample, metavar="SAMPLE",
         help="Mock mL values or below_range, above_range, unreadable, disconnected, error",
     )
+    source.add_argument("--volume-url", help=f"Use a phone bridge, e.g. {DEFAULT_URL}")
+    parser.add_argument("--read-timeout-s", type=float,
+                        help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
     parser.add_argument("--log", type=Path, default=Path("logs/controller.jsonl"),
                         help="Append one JSON record per task (default: %(default)s)")
     args = parser.parse_args(argv)
     if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
         parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
+    if args.volume_url is None and args.read_timeout_s is not None:
+        parser.error("--read-timeout-s requires --volume-url")
+    reader = None
     try:
         task = Task(args.color, args.target_ml)
+        if args.volume_url is not None:
+            timeout = DEFAULT_TIMEOUT_S if args.read_timeout_s is None else args.read_timeout_s
+            reader = HttpVolumeReader(args.volume_url, timeout_s=timeout)
     except ValueError as exc:
         parser.error(str(exc))
 
-    records = args.readings or _default_records(task)
+    records = args.readings
+    volume_source = "http" if reader is not None else "mock"
     while True:
+        if reader is not None:
+            print("正在使用手机相机桥读数，抓取、倾倒和归位均为模拟动作。")
+        elif records is None:
+            records = _default_records(task)
         log = TaskLog(on_event=_show)
         controller = build_mock_controller(
-            records, scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
+            records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
+            scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
         )
         with monitor_progress(log, lambda msg: print(msg, file=sys.stderr, flush=True),
                               warn_s=args.warn_s, check_s=args.check_s):
@@ -106,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.stop_error:
             print(f"Stop request failed: {result.stop_error}", file=sys.stderr)
         try:
-            _save(result, args.log)
+            _save(result, args.log, volume_source)
         except OSError as exc:
             print(f"Could not save task log: {exc}", file=sys.stderr)
             return 1
@@ -118,12 +136,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.interactive:
             return 1
         try:
-            answer = input("确认已人工复位后输入 RESTART，以默认模拟读数新建同一任务，其余输入退出 > ")
+            label = "手机相机桥读数" if reader is not None else "默认模拟读数"
+            answer = input(f"确认已人工复位后输入 RESTART，以{label}新建同一任务，其余输入退出 > ")
         except (EOFError, KeyboardInterrupt):
             return 1
         if answer.strip() != "RESTART":
             return 1
-        records = _default_records(task)
+        records = None
 
 
 if __name__ == "__main__":
