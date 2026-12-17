@@ -2,3 +2,7 @@
 
 # 内部任务参考照片，不作为学生资料发布
 /六轴机械臂/任务照片/原始材料.jpg
+x2robot_sdk-2.0.0-cp313-cp313-manylinux_2_35_x86_64.whl
+x2robot-1.1.2-py3-none-any.whl
+.gitignore
+docs/system-design.md
