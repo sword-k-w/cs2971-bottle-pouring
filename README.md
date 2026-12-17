@@ -9,12 +9,14 @@ CS2971（2026-2027 Fall）具身智能课程大作业 · **轮式双臂赛道**�
 
 [系统架构与分工](docs/architecture.md)介绍各模块的职责和调用顺序，[公共接口约定](docs/interfaces.md)列出交接条件、数据字段和错误处理方式。
 
-离线示例使用合成数据模拟抓取后的分次倾倒和液面读数。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令即可验证流程，无需连接机器人、手机或安装第三方依赖。
+离线总控使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
 
 ```bash
-python -m controller.examples.pour_example
+python -m controller.run --color blue --target-ml 40 --mode mock
 python -m unittest discover -s controller/tests -v
 ```
+
+第一条命令预设空筒，模拟两次倾倒和一次补读。日志 `logs/controller.jsonl` 分别记录归位是否完成和液量是否达标。默认使用实验场景，加上 `--scenario test --interactive --readings disconnected` 可演练正式测试中相机断连、人工复位后重新开始的流程。更多示例见[离线总控](docs/architecture.md#离线总控)。
 
 ## 目录结构
 
@@ -23,7 +25,7 @@ python -m unittest discover -s controller/tests -v
 ├── assignment.md                  # 赛道大作业要求（原《轮式双臂大作业：取瓶量液》）
 ├── arena/
 │   └── arena.jpg                  # 任务场地照片
-├── controller/                    # 公共数据类型、模块接口与离线示例
+├── controller/                    # 总控状态机、模块接口、离线示例与测试
 ├── perception/volume/             # 量筒读数与手机相机桥
 ├── docs/
 │   ├── architecture.md            # 系统架构与分工
