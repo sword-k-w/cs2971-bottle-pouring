@@ -27,6 +27,12 @@ class FlowReading:
     confidence: float = 0.0
     reason: str | None = None
 
+    @property
+    def outcome(self) -> str:
+        if self.status != "ok":
+            return "unreliable"
+        return "flow" if self.flow_detected else "no_flow"
+
     @classmethod
     def from_payload(cls, payload: dict) -> "FlowReading":
         status = payload.get("status")

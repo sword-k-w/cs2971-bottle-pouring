@@ -35,6 +35,20 @@ curl http://127.0.0.1:8446/healthz
 curl http://127.0.0.1:8446/read
 ```
 
+`/read`使用三态语义：`status=ok, flow_detected=false`表示观测有效且确认无流；
+`status=ok, flow_detected=true`表示检测到液流并可判断落点；`status=unreadable`
+表示相机、量筒定位或当前观测不可靠。量筒口未锁定时`/healthz`和`/reset`
+均返回503，因此控制器不会开始试流。
+
+经过离线验证的依赖组合为OpenCV 4.12.0和NumPy 2.2.6：
+
+```bash
+python -m pip install 'opencv-python==4.12.0.88' 'numpy==2.2.6'
+```
+
+定位器同时兼容`HoughLinesP`常见的`(N,1,4)`和`(N,4)`输出，并避免使用
+NumPy 2.x中行为变化的二维`np.cross()`。
+
 一次新的试流前可清空旧缓存：
 
 ```bash

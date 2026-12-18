@@ -20,33 +20,39 @@ class DetectionBuffer:
     def __init__(self, retain_s: float) -> None:
         self.retain_s = retain_s
         self._lock = threading.Lock()
-        self._latest: tuple[float, FlowDetection] | None = None
+        self._latest_observation: tuple[float, FlowDetection] | None = None
+        self._latest_flow: tuple[float, FlowDetection] | None = None
 
     def update(self, detection: FlowDetection) -> None:
-        if not detection.flow_detected:
-            return
         with self._lock:
-            self._latest = (time.monotonic(), detection)
+            item = (time.monotonic(), detection)
+            self._latest_observation = item
+            if detection.flow_detected:
+                self._latest_flow = item
 
     def payload(self) -> dict:
         with self._lock:
-            item = self._latest
-        if item is None or time.monotonic() - item[0] > self.retain_s:
+            flow = self._latest_flow
+            observation = self._latest_observation
+        now = time.monotonic()
+        item = flow if flow is not None and now - flow[0] <= self.retain_s else observation
+        if item is None or now - item[0] > self.retain_s:
             return {
-                "status": "ok",
+                "status": "unreadable",
                 "flow_detected": False,
                 "inside_cylinder": False,
                 "confidence": 0.0,
-                "reason": "no_recent_flow",
+                "reason": "no_recent_observation",
             }
         captured, detection = item
         payload = detection.as_payload()
-        payload["age_ms"] = round((time.monotonic() - captured) * 1000, 1)
+        payload["age_ms"] = round((now - captured) * 1000, 1)
         return payload
 
     def clear(self) -> None:
         with self._lock:
-            self._latest = None
+            self._latest_observation = None
+            self._latest_flow = None
 
 
 class FlowWorker:
@@ -127,6 +133,8 @@ def make_handler(buffer: DetectionBuffer, worker: FlowWorker):
             if self.path == "/read":
                 if worker.fatal is not None:
                     self._json(503, {"status": "unreadable", "reason": str(worker.fatal)})
+                elif worker.detector is None:
+                    self._json(503, {"status": "unreadable", "reason": "cylinder_not_locked"})
                 else:
                     self._json(200, buffer.payload())
                 return
@@ -145,6 +153,9 @@ def make_handler(buffer: DetectionBuffer, worker: FlowWorker):
 
         def do_POST(self):
             if self.path == "/reset":
+                if worker.fatal is not None or worker.detector is None:
+                    self._json(503, {"ok": False, "reason": "flow_observation_not_ready"})
+                    return
                 buffer.clear()
                 self._json(200, {"ok": True})
                 return

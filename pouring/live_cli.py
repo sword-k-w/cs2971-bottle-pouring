@@ -32,6 +32,7 @@ from .x2_wall_oss import X2WallOssRuntime
 class _LiveSession:
     ready: PourReady
     phase: str = "pour"
+    control_epoch: int = 1
 
     @property
     def session_id(self) -> str:
@@ -186,7 +187,15 @@ def main(argv: list[str] | None = None) -> int:
 
         def hold_probe() -> tuple[bool, bool]:
             current = float(getattr(robot, f"{args.arm}_gripper").get_position().position)
-            return abs(current - baseline) <= args.gripper_drift, True
+            odometry = robot.chassis.get_odometry()
+            twist = getattr(getattr(odometry, "twist", None), "twist", None)
+            linear = getattr(twist, "linear", None)
+            angular = getattr(twist, "angular", None)
+            if linear is None or angular is None:
+                raise RuntimeError("missing chassis velocity feedback")
+            velocity = (float(linear.x), float(linear.y), float(angular.z))
+            base_stopped = all(abs(value) <= 1e-3 for value in velocity)
+            return abs(current - baseline) <= args.gripper_drift, base_stopped
 
         executor = X2PourExecutor(session, ready, pourer, hold_probe=hold_probe)
         planner = FixedStartAnglePlanner(args.start_angle, args.angle_step, args.max_angle)

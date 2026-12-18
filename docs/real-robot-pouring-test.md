@@ -23,6 +23,12 @@ exp/.venv/bin/python -m pouring.live_cli --help
 
 完整任务控制器接入时，应使用抓取阶段真实产生的 `PourReady` 和同一控制会话，不能使用临时值替代。
 
+`pouring.live_cli`、`X2JointPourer`、`X2PourExecutor`和旧版`PouringController`
+属于独立真机实验路径，不得作为完整任务的动作授权依据。它们用于分阶段验证SDK、
+J6方向、相机、模型和感知服务。完整任务必须由总控提供真实`PourReady`，并通过
+公共`ArmRobotPourExecutor`提交轨迹，让公共执行层核验当前阶段授权。暂停后旧执行器
+不得复用，恢复时必须使用新阶段接口重新构造执行器。
+
 ## 2. 安全要求
 
 每次会运动的测试都必须满足：

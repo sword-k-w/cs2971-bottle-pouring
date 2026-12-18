@@ -232,15 +232,21 @@ class AdaptivePourController:
                 reading = self._read(reader)
 
             if reading.status in ("unreadable", "error"):
-                return PourResult(
-                    False, task.target_ml, None, attempts,
-                    reading.reason or reading.status,
+                return self._verified_failure(
+                    executor,
+                    target_ml=task.target_ml,
+                    measured_ml=None,
+                    attempts=attempts,
+                    error=reading.reason or reading.status,
                     issue="reading_unavailable", last_known_ml=last_known,
                 )
             if reading.status in ("above_range", "below_range"):
-                executor.stop()
-                return PourResult(
-                    False, task.target_ml, None, attempts, reading.status,
+                return self._verified_failure(
+                    executor,
+                    target_ml=task.target_ml,
+                    measured_ml=None,
+                    attempts=attempts,
+                    error=reading.status,
                     issue="goal_unreached", last_known_ml=last_known,
                 )
             measured = reading.volume_ml
@@ -249,18 +255,74 @@ class AdaptivePourController:
             if measured == task.target_ml:
                 return PourResult(True, task.target_ml, measured, attempts)
             if measured > task.target_ml:
-                executor.stop()
-                return PourResult(False, task.target_ml, measured, attempts, "overshoot",
-                                  issue="goal_unreached", last_known_ml=last_known)
+                return self._verified_failure(
+                    executor,
+                    target_ml=task.target_ml,
+                    measured_ml=measured,
+                    attempts=attempts,
+                    error="overshoot",
+                    issue="goal_unreached", last_known_ml=last_known,
+                )
             if measured < last_known:
-                executor.stop()
-                return PourResult(False, task.target_ml, measured, attempts,
-                                  "non_monotonic_reading", issue="goal_unreached",
-                                  last_known_ml=last_known)
+                for _ in range(self.config.read_retries):
+                    reread = self._read(reader)
+                    if (reread.status == "ok" and reread.volume_ml is not None
+                            and reread.volume_ml >= last_known):
+                        reading = reread
+                        measured = reread.volume_ml
+                        break
+                else:
+                    return self._verified_failure(
+                        executor,
+                        target_ml=task.target_ml,
+                        measured_ml=None,
+                        attempts=attempts,
+                        error="non_monotonic_reading",
+                        issue="reading_unavailable", last_known_ml=last_known,
+                    )
+                if measured > task.target_ml:
+                    return self._verified_failure(
+                        executor,
+                        target_ml=task.target_ml,
+                        measured_ml=measured,
+                        attempts=attempts,
+                        error="overshoot",
+                        issue="goal_unreached", last_known_ml=last_known,
+                    )
             last_known = measured
 
-        return PourResult(False, task.target_ml, last_known, attempts, "attempt_limit",
-                          issue="goal_unreached", last_known_ml=last_known)
+        return self._verified_failure(
+            executor,
+            target_ml=task.target_ml,
+            measured_ml=last_known,
+            attempts=attempts,
+            error="attempt_limit",
+            issue="goal_unreached", last_known_ml=last_known,
+        )
+
+    def _verified_failure(
+        self,
+        executor: PourExecutor,
+        *,
+        target_ml: float,
+        measured_ml: float | None,
+        attempts: int,
+        error: str,
+        issue: str,
+        last_known_ml: float,
+    ) -> PourResult:
+        """Return a recoverable outcome only while the verified upright hold remains valid."""
+        if self._state_or_stop(executor) is None:
+            return PourResult(False, target_ml, None, attempts, "hold_changed")
+        return PourResult(
+            False,
+            target_ml,
+            measured_ml,
+            attempts,
+            error,
+            issue=issue,
+            last_known_ml=last_known_ml,
+        )
 
     def _state_or_stop(self, executor: PourExecutor) -> PourState | None:
         try:
@@ -468,6 +530,9 @@ class X2PourExecutor:
                 or session.mode != ready.robot.mode
                 or session.phase not in ("pour", "paused")):
             raise ValueError("executor_handoff_mismatch")
+        control_epoch = getattr(session, "control_epoch", None)
+        if type(control_epoch) is not int:
+            raise ValueError("legacy_executor_requires_control_epoch")
         expected_arm = ready.arm
         if pourer.config.arm != expected_arm:
             raise ValueError("executor_arm_mismatch")
@@ -478,18 +543,21 @@ class X2PourExecutor:
         self.pourer = pourer
         self.hold_probe = hold_probe
         self.upright_tolerance_deg = upright_tolerance_deg
+        self.control_epoch = control_epoch
         self.stopped = False
 
-    def _bound(self) -> bool:
+    def _bound(self, *, allow_paused: bool = False) -> bool:
+        phases = ("pour", "paused") if allow_paused else ("pour",)
         return (
             not self.stopped
             and self.session.session_id == self.ready.robot.session_id
             and self.session.handoff_id == self.ready.robot.handoff_id
-            and self.session.phase in ("pour", "paused")
+            and self.session.phase in phases
+            and getattr(self.session, "control_epoch", None) == self.control_epoch
         )
 
     def get_state(self) -> PourState:
-        if not self._bound():
+        if not self._bound(allow_paused=True):
             raise RuntimeError("executor_handoff_mismatch")
         measured = tuple(float(v) for v in self.pourer.arm.get_joint_states().position)
         index = self.pourer.config.joint_index

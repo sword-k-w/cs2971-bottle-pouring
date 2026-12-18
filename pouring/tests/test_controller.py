@@ -64,7 +64,7 @@ class PouringControllerTests(unittest.TestCase):
 
     def test_selects_coarse_medium_fine_and_stops(self):
         readings = [
-            VolumeReading("unreadable", reason="meniscus_not_visible"),
+            VolumeReading("ok", 0.0),
             VolumeReading("ok", 35.0),
             VolumeReading("ok", 44.0),
             VolumeReading("ok", 48.5),
@@ -129,6 +129,15 @@ class PouringControllerTests(unittest.TestCase):
         )
         controller.run(11.5)
         self.assertEqual(planner.deltas, [1.0])
+
+    def test_repeated_decreasing_readings_have_a_finite_limit(self):
+        controller, robot = self.make_controller(
+            [VolumeReading("ok", 20.0)] + [VolumeReading("ok", 10.0)] * 4,
+            max_unreadable_retries=2,
+        )
+        with self.assertRaisesRegex(PouringError, "non-monotonic"):
+            controller.run(30.0)
+        self.assertIn(("hold", None), robot.events)
 
 
 if __name__ == "__main__":

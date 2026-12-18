@@ -10,6 +10,20 @@ from perception.flow.cylinder_locator import (
 
 
 class CylinderLocatorTests(unittest.TestCase):
+    def test_hough_line_shapes_are_equivalent(self):
+        locator = AutomaticCylinderLocator(
+            CylinderLocatorConfig(min_body_length_px=10)
+        )
+        flat = np.array([[10, 10, 10, 100], [30, 10, 30, 100]], dtype=np.int32)
+        nested = flat.reshape(-1, 1, 4)
+        flat_sides = locator._sides(flat)
+        nested_sides = locator._sides(nested)
+        self.assertEqual(len(flat_sides), 2)
+        self.assertEqual(len(nested_sides), 2)
+        for left, right in zip(flat_sides, nested_sides):
+            np.testing.assert_array_equal(left.top, right.top)
+            np.testing.assert_array_equal(left.bottom, right.bottom)
+
     def test_locks_stable_ellipse_without_manual_coordinates(self):
         locator = AutomaticCylinderLocator(
             CylinderLocatorConfig(required_stable_frames=3)

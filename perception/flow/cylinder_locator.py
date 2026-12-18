@@ -133,7 +133,8 @@ class AutomaticCylinderLocator:
         if lines is None:
             return []
         result = []
-        for raw in lines[:, 0]:
+        values = np.asarray(lines).reshape(-1, 4)
+        for raw in values:
             first = np.array(raw[:2], dtype=float)
             second = np.array(raw[2:], dtype=float)
             vector = second - first
@@ -217,7 +218,7 @@ class AutomaticCylinderLocator:
                 continue
             offset = np.array([cx, cy]) - top_center
             along = float(np.dot(offset, body_axis))
-            across = abs(float(np.cross(body_axis, offset)))
+            across = abs(float(body_axis[0] * offset[1] - body_axis[1] * offset[0]))
             if not -0.5 * body_width <= along <= 0.8 * body_width:
                 continue
             if across > 0.65 * body_width:

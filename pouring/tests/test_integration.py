@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from controller.examples.grasp_example import DemoGrasp, DemoSession
@@ -8,7 +9,7 @@ from controller.examples.volume_example import DemoReader
 from controller.types import MotionResult, PourResult, PourState, Task
 from pouring.integration import (
     AdaptivePourConfig, AdaptivePourController, AlignmentRequest, ExecutorFlowAligner,
-    VlaAlignmentCorrector,
+    VlaAlignmentCorrector, X2PourExecutor,
 )
 from pouring.controller import PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
@@ -101,6 +102,20 @@ class AdaptivePourControllerTests(unittest.TestCase):
         )
         self.assertEqual(result.error, "overshoot")
         self.assertEqual(result.issue, "goal_unreached")
+        self.assertFalse(self.executor.stopped)
+
+    def test_normal_failure_rechecks_hold_before_returning(self):
+        original = self.executor.get_state
+        self.executor.get_state = Mock(
+            side_effect=[original(), replace(original(), grip_verified=False)]
+        )
+        result = self.policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([{"status": "ok", "volume_ml": 41.0}]),
+        )
+        self.assertEqual(result.error, "hold_changed")
+        self.assertIsNone(result.issue)
+        self.assertTrue(self.executor.stopped)
 
     def test_range_statuses_stop_without_reusing_history(self):
         for status in ("above_range", "below_range"):
@@ -111,7 +126,7 @@ class AdaptivePourControllerTests(unittest.TestCase):
                 )
                 self.assertEqual(result.error, status)
                 self.assertEqual(result.issue, "goal_unreached")
-                self.assertTrue(executor.stopped)
+                self.assertFalse(executor.stopped)
 
     def test_decreasing_reading_stops(self):
         result = self.policy.run(
@@ -122,7 +137,21 @@ class AdaptivePourControllerTests(unittest.TestCase):
             ]),
         )
         self.assertEqual(result.error, "non_monotonic_reading")
-        self.assertEqual(result.issue, "goal_unreached")
+        self.assertEqual(result.issue, "reading_unavailable")
+        self.assertFalse(self.executor.stopped)
+
+    def test_reading_unavailable_rechecks_hold_before_pause(self):
+        original = self.executor.get_state
+        self.executor.get_state = Mock(
+            side_effect=[original(), replace(original(), grip_verified=False)]
+        )
+        result = self.policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([{"status": "unreadable"}] * 3),
+        )
+        self.assertEqual(result.error, "hold_changed")
+        self.assertIsNone(result.issue)
+        self.assertTrue(self.executor.stopped)
 
     def test_hold_loss_stops(self):
         self.session.state = replace(self.session.state, grip_verified=False)
@@ -142,6 +171,39 @@ class AdaptivePourControllerTests(unittest.TestCase):
             )
         self.assertEqual(result, PourResult(True, 40.0, 40.0, 2))
         tilt.assert_not_called()
+
+    def test_legacy_executor_rejects_pause_and_old_epoch_after_resume(self):
+        class Arm:
+            def get_joint_states(self):
+                return SimpleNamespace(position=[0.0] * 6)
+
+        class Pourer:
+            config = SimpleNamespace(arm="left", joint_index=5, direction=1)
+            arm = Arm()
+            upright = (0.0,) * 6
+
+            def pour_pulse(self, _profile):
+                raise AssertionError("paused executor must not dispatch")
+
+            def return_upright(self):
+                raise AssertionError("paused executor must not dispatch")
+
+        session = SimpleNamespace(
+            session_id=self.ready.robot.session_id,
+            handoff_id=self.ready.robot.handoff_id,
+            mode=self.ready.robot.mode,
+            phase="pour",
+            control_epoch=1,
+            stop=lambda: None,
+        )
+        executor = X2PourExecutor(session, self.ready, Pourer(), hold_probe=lambda: (True, True))
+        session.phase = "paused"
+        session.control_epoch = 2
+        self.assertFalse(executor.tilt_to(5.0, 5.0).success)
+        self.assertFalse(executor.return_upright().success)
+        session.phase = "pour"
+        session.control_epoch = 3
+        self.assertFalse(executor.tilt_to(5.0, 5.0).success)
 
     def test_alignment_runs_before_volume_control_and_probe_is_measured(self):
         source = FakeFlowSource([

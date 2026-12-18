@@ -352,11 +352,11 @@ fine = 4 degrees, hold 0.2 s
 | 状态 | 控制行为 |
 | --- | --- |
 | `ok` | 使用 `volume_ml` 计算剩余量 |
-| `below_range` | 保留上次可靠读数并允许继续倾倒 |
-| `above_range` | 立即回正、保持并报错 |
-| `unreadable` | 回正、静置并重试；超过次数后安全停止 |
+| `below_range` | 回正、保持并以 `goal_unreached` 结束，不沿用历史读数继续倾倒 |
+| `above_range` | 回正、保持并以 `goal_unreached` 结束 |
+| `unreadable` | 回正、静置并有限补读；仍不可读时以 `reading_unavailable` 暂停 |
 
-首次读数若为 `unreadable/meniscus_not_visible`，控制器将其视为空筒并允许第一次粗倾倒。其他不可读原因不会触发新的倾倒动作。
+首次读数不可用时不会被解释为空筒，也不会触发新的倾倒动作。恢复任务必须先补读成功，并沿用已经累计的倾倒次数。
 
 ## 7. 参数标定
 

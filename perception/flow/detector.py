@@ -150,7 +150,7 @@ class FlowDetector:
         ).astype(np.uint8)
 
         if nearby_count < cfg.min_stream_pixels:
-            confidence = min(0.49, nearby_count / cfg.min_stream_pixels * 0.49)
+            confidence = max(0.0, 1.0 - nearby_count / cfg.min_stream_pixels)
             return (
                 FlowDetection(
                     status="ok",

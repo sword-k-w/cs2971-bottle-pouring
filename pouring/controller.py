@@ -121,7 +121,7 @@ class PouringController:
             raise ValueError("target_ml must be within the 5-50 mL cylinder range")
 
         pulse_count = 0
-        unreadable_retries = 0
+        abnormal_retries = 0
         last_volume = 0.0
         readings: list[float] = []
         pending_pulse_baseline: float | None = None
@@ -144,32 +144,31 @@ class PouringController:
                 self._safe_hold()
                 raise PouringError("volume is above the supported range")
 
-            if reading.status == "unreadable":
-                if reading.reason == "meniscus_not_visible" and pulse_count == 0:
-                    current_volume = 0.0
-                else:
-                    unreadable_retries += 1
-                    if unreadable_retries > self.config.max_unreadable_retries:
-                        self._safe_hold()
-                        raise PouringError(
-                            f"volume remained unreadable: {reading.reason or 'unknown'}"
-                        )
-                    self.robot.return_upright()
-                    self.sleep(self.config.settle_s)
-                    continue
-            elif reading.status == "below_range":
-                current_volume = last_volume
-                unreadable_retries = 0
+            if reading.status in ("unreadable", "below_range"):
+                abnormal_retries += 1
+                if abnormal_retries > self.config.max_unreadable_retries:
+                    self._safe_hold()
+                    raise PouringError(
+                        f"volume remained unavailable: {reading.reason or reading.status}"
+                    )
+                self.robot.return_upright()
+                self.sleep(self.config.settle_s)
+                continue
             elif reading.status == "ok" and reading.volume_ml is not None:
                 current_volume = reading.volume_ml
-                unreadable_retries = 0
                 if current_volume + self.config.monotonic_tolerance_ml < last_volume:
-                    unreadable_retries += 1
+                    abnormal_retries += 1
+                    if abnormal_retries > self.config.max_unreadable_retries:
+                        self._safe_hold()
+                        raise PouringError("volume readings remained non-monotonic")
                     self.log(
                         "ignoring non-monotonic reading "
                         f"{current_volume:.1f} mL after {last_volume:.1f} mL"
                     )
+                    self.robot.return_upright()
+                    self.sleep(self.config.settle_s)
                     continue
+                abnormal_retries = 0
                 last_volume = max(last_volume, current_volume)
                 readings.append(current_volume)
                 if pending_pulse_baseline is not None and self.profile_planner is not None:

@@ -61,6 +61,17 @@ class FlowAlignmentTests(unittest.TestCase):
                 }
             )
 
+        no_flow = FlowReading.from_payload({
+            "status": "ok", "flow_detected": False,
+            "inside_cylinder": False, "confidence": 0.9,
+        })
+        self.assertEqual(no_flow.outcome, "no_flow")
+        unavailable = FlowReading.from_payload({
+            "status": "unreadable", "confidence": 0.0,
+            "reason": "cylinder_not_locked",
+        })
+        self.assertEqual(unavailable.outcome, "unreliable")
+
     def test_stops_flow_before_correction_and_converges(self):
         robot = FakeAlignmentRobot()
         source = FakeFlowSource(
