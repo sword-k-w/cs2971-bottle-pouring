@@ -1,0 +1,253 @@
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock
+
+from controller.examples.grasp_example import DemoGrasp, DemoSession
+from controller.examples.pour_example import DemoExecutor
+from controller.examples.volume_example import DemoReader
+from controller.types import MotionResult, PourResult, PourState, Task
+from pouring.integration import (
+    AdaptivePourConfig, AdaptivePourController, AlignmentRequest, ExecutorFlowAligner,
+    VlaAlignmentCorrector,
+)
+from pouring.controller import PourProfile
+from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
+from pouring.controller import DEFAULT_PROFILES
+from pouring.source_level import SourceLevelAnglePlanner, SourceLevelReading
+
+
+class FakeFlowSource:
+    def __init__(self, readings):
+        self.readings = iter(readings)
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+    def read(self):
+        return next(self.readings)
+
+
+class FakeVlaBackend:
+    def __init__(self, result=True):
+        self.result = result
+        self.requests = []
+
+    def adjust_pour_pose(self, *, request):
+        self.requests.append(request)
+        return self.result
+
+
+class AdaptivePourControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.task = Task("blue", 40.0)
+        self.session = DemoSession()
+        self.ready = DemoGrasp().run(self.task, self.session).ready
+        assert self.ready is not None
+        self.session.transfer(self.ready, "pour")
+        self.executor = DemoExecutor(self.ready, self.session)
+        self.policy = AdaptivePourController(
+            AdaptivePourConfig(settle_s=0.0), sleep_fn=lambda _: None
+        )
+
+    def test_uses_shared_types_and_reaches_target(self):
+        result = self.policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([{"status": "ok", "volume_ml": 28.5},
+                        {"status": "ok", "volume_ml": 40.0}]),
+        )
+        self.assertEqual(result, PourResult(True, 40.0, 40.0, 2))
+        self.assertTrue(self.executor.get_state().upright)
+
+    def test_wrong_color_never_moves(self):
+        with unittest.mock.patch.object(self.executor, "tilt_to") as tilt:
+            result = self.policy.run(Task("red", 40), self.ready, self.executor, DemoReader([]))
+        self.assertFalse(result.success)
+        self.assertEqual(result.attempts, 0)
+        tilt.assert_not_called()
+
+    def test_unreadable_retry_does_not_tilt_again(self):
+        with unittest.mock.patch.object(
+            self.executor, "tilt_to", wraps=self.executor.tilt_to
+        ) as tilt:
+            result = self.policy.run(
+                self.task, self.ready, self.executor,
+                DemoReader([{"status": "unreadable"},
+                            {"status": "ok", "volume_ml": 40.0}]),
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(tilt.call_count, 1)
+
+    def test_failed_return_stops_without_reading(self):
+        reader = Mock()
+        self.executor.return_upright = Mock(
+            return_value=MotionResult(False, error="tracking_lost")
+        )
+        result = self.policy.run(self.task, self.ready, self.executor, reader)
+        self.assertEqual(result.error, "tracking_lost")
+        reader.read.assert_not_called()
+
+    def test_hold_loss_stops(self):
+        self.session.state = replace(self.session.state, grip_verified=False)
+        result = self.policy.run(self.task, self.ready, self.executor, DemoReader([]))
+        self.assertEqual(result.error, "hold_changed")
+        self.assertTrue(self.executor.stopped)
+
+    def test_resume_reads_before_another_tilt_and_preserves_attempts(self):
+        previous = PourResult(
+            False, 40.0, None, 2, "occlusion",
+            issue="reading_unavailable", last_known_ml=28.5,
+        )
+        with unittest.mock.patch.object(self.executor, "tilt_to") as tilt:
+            result = self.policy.resume_from_hold(
+                self.task, self.ready, self.executor,
+                DemoReader([{"status": "ok", "volume_ml": 40.0}]), previous,
+            )
+        self.assertEqual(result, PourResult(True, 40.0, 40.0, 2))
+        tilt.assert_not_called()
+
+    def test_alignment_runs_before_volume_control_and_probe_is_measured(self):
+        source = FakeFlowSource([
+            FlowReading("ok", True, False, 5.0, -2.0, 0.9),
+            FlowReading("ok", True, True, 0.2, 0.1, 0.9),
+        ])
+        corrections = []
+        aligner = ExecutorFlowAligner(
+            source, PourProfile(10.0, 0.0),
+            lambda x, y: corrections.append((x, y)),
+            FlowAlignmentConfig(settle_s=0.0), sleep_fn=lambda _: None,
+        )
+        policy = AdaptivePourController(
+            AdaptivePourConfig(settle_s=0.0), aligner=aligner,
+            sleep_fn=lambda _: None,
+        )
+        with unittest.mock.patch.object(
+            self.executor, "tilt_to", wraps=self.executor.tilt_to
+        ) as tilt:
+            result = policy.run(
+                self.task, self.ready, self.executor,
+                DemoReader([{"status": "ok", "volume_ml": 5.0},
+                            {"status": "ok", "volume_ml": 40.0}]),
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.attempts, 3)
+        self.assertEqual(tilt.call_count, 3)
+        self.assertEqual(corrections, [(3.0, -1.4)])
+
+    def test_alignment_failure_prevents_volume_pour(self):
+        source = FakeFlowSource([FlowReading("ok", False, False, confidence=0.9)])
+        aligner = ExecutorFlowAligner(
+            source, PourProfile(10.0, 0.0), lambda _x, _y: None,
+            FlowAlignmentConfig(settle_s=0.0), sleep_fn=lambda _: None,
+        )
+        policy = AdaptivePourController(
+            AdaptivePourConfig(settle_s=0.0), aligner=aligner,
+            sleep_fn=lambda _: None,
+        )
+        reader = Mock()
+        result = policy.run(self.task, self.ready, self.executor, reader)
+        self.assertFalse(result.success)
+        self.assertIn("flow_alignment_failed", result.error)
+        reader.read.assert_not_called()
+
+    def test_alignment_searches_angle_until_flow_then_keeps_onset(self):
+        source = FakeFlowSource([
+            FlowReading("ok", False, False, confidence=0.9),
+            FlowReading("ok", False, False, confidence=0.9),
+            FlowReading("ok", True, False, 4.0, 0.0, 0.9),
+            FlowReading("ok", True, True, 0.2, 0.1, 0.9),
+        ])
+        planner = SourceLevelAnglePlanner(
+            SourceLevelReading(0.6), DEFAULT_PROFILES,
+            safety_margin_deg=3.0, search_step_deg=1.0,
+        )
+        aligner = ExecutorFlowAligner(
+            source, PourProfile(20.0, 0.0), lambda _x, _y: None,
+            angle_planner=planner,
+            config=FlowAlignmentConfig(settle_s=0.0), sleep_fn=lambda _: None,
+        )
+        angles = []
+        original = self.executor.tilt_to
+
+        def record(angle, speed):
+            angles.append(angle)
+            return original(angle, speed)
+
+        with unittest.mock.patch.object(self.executor, "tilt_to", side_effect=record):
+            result = aligner.run(self.executor)
+        self.assertEqual(angles, [9.0, 10.0, 11.0, 11.0])
+        self.assertEqual(result.onset_angle_deg, 11.0)
+        self.assertTrue(planner.onset_confirmed)
+
+    def test_vla_alignment_is_bounded_updates_reference_and_reprobes(self):
+        source = FakeFlowSource([
+            FlowReading("ok", True, False, 20.0, -10.0, 0.9),
+            FlowReading("ok", True, True, 0.1, 0.1, 0.9),
+        ])
+        backend = FakeVlaBackend()
+        self.executor.update_upright_reference = Mock(
+            return_value=MotionResult(True, PourState(0.0, True, True, True))
+        )
+        aligner = ExecutorFlowAligner(
+            source, PourProfile(10.0, 0.0),
+            corrector=VlaAlignmentCorrector(backend),
+            config=FlowAlignmentConfig(settle_s=0.0, max_step_mm=3.0),
+            sleep_fn=lambda _: None,
+        )
+
+        result = aligner.run(self.executor)
+
+        self.assertEqual(result.attempts, 2)
+        self.assertEqual(len(backend.requests), 1)
+        request = backend.requests[0]
+        self.assertEqual((request.error_x_mm, request.error_y_mm), (3.0, -3.0))
+        self.assertEqual(request.max_translation_mm, 3.0)
+        self.assertIn("Do not pour", request.instruction)
+        self.assertIn("current gripper opening", request.instruction)
+        self.assertIn("other arm, base, lift and head still", request.instruction)
+        self.executor.update_upright_reference.assert_called_once_with()
+
+    def test_vla_failure_stops_before_formal_pour(self):
+        source = FakeFlowSource([
+            FlowReading("ok", True, False, 2.0, 0.0, 0.9),
+        ])
+        backend = FakeVlaBackend(False)
+        self.executor.update_upright_reference = Mock()
+        aligner = ExecutorFlowAligner(
+            source, PourProfile(10.0, 0.0),
+            corrector=VlaAlignmentCorrector(backend),
+            config=FlowAlignmentConfig(settle_s=0.0), sleep_fn=lambda _: None,
+        )
+        policy = AdaptivePourController(
+            AdaptivePourConfig(settle_s=0.0), aligner=aligner,
+            sleep_fn=lambda _: None,
+        )
+        reader = Mock()
+
+        result = policy.run(self.task, self.ready, self.executor, reader)
+
+        self.assertFalse(result.success)
+        self.assertIn("vla_motion_failed", result.error)
+        self.assertTrue(self.executor.stopped)
+        reader.read.assert_not_called()
+        self.executor.update_upright_reference.assert_not_called()
+
+    def test_vla_corrector_rejects_another_handoff(self):
+        backend = FakeVlaBackend()
+        corrector = VlaAlignmentCorrector(backend)
+        other_ready = replace(
+            self.ready,
+            robot=replace(self.ready.robot, handoff_id="another-handoff"),
+        )
+        request = AlignmentRequest(other_ready, 1.0, 0.0, 3.0, "Do not pour")
+        self.executor.update_upright_reference = Mock()
+
+        result = corrector.correct(request, self.executor)
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.error, "alignment_handoff_mismatch")
+        self.assertEqual(backend.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,36 @@ CS2971（2026-2027 Fall）具身智能课程大作业 · **轮式双臂赛道**�
 任务：**取瓶量液** —— 根据指令选取指定颜色的瓶子，向量筒中倒入指定体积的液体。
 评分、测试流程与提交要求见 [assignment.md](assignment.md)。
 
+## 模块联调
+
+[按负责人查看接入清单](docs/execution-handoff.md#执行层接入清单)，可定位业务模块的实现入口、可复用样例和验收用例。
+
+[系统架构与公共接口规范](docs/module-boundaries.md)定义模块职责、交接条件、公共机器人接口和[现有代码迁移清单](docs/module-boundaries.md#兼容性审查)。当前可运行的示例见[离线总控](docs/architecture.md#离线总控)，已实现的任务接口与数据字段见[公共接口约定](docs/interfaces.md)。
+
+[公共机器人接口与模拟器](robot/README.md)提供设备协议、分阶段控制权和共享样例。使用 Python 3.10+ 在仓库根目录运行，三个模块可分别验证，无需启动其他模块或连接外部服务。
+
+```bash
+python -m controller.examples.robot_grasp
+python -m controller.examples.robot_pour
+python -m controller.examples.robot_reset
+python -m unittest discover -s robot/tests -v
+```
+
+离线总控使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
+
+```bash
+python -m controller.run --color blue --target-ml 40 --mode mock
+python -m unittest discover -s controller/tests -v
+```
+
+第一条命令预设空筒，模拟两次倾倒和一次补读。日志 `logs/controller.jsonl` 分别记录归位是否完成和液量是否达标。默认使用实验场景，加上 `--scenario test --interactive --readings disconnected` 可演练正式测试中相机断连、人工复位后重新开始的流程。更多示例见[离线总控](docs/architecture.md#离线总控)。
+
+启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
+
+运行 `python -m controller.examples.grasp_handoff_example` 可查看抓取后端返回的模拟观测和[抓取适配器](controller/adapters/grasp.py)生成的交接快照。加上 `--fault stale` 可验证测量数据来自旧观测时如何拒绝交接。后端接入方式见[公共接口约定](docs/interfaces.md#抓取后端接入)，控制阶段和联调清单见[共享会话与执行层交接](docs/execution-handoff.md)。
+
+运行 `python -m controller.examples.model_example` 可用预设回复验证模型调用。接入抓取模块时，先按[模型服务接入](docs/model-provider.md)安装可选依赖，再运行[两轮抓取观测示例](docs/model-provider.md#抓取模块的多轮调用)，检查观测、请求编号和反馈如何传递。
+
 ## 目录结构
 
 ```
@@ -12,7 +42,15 @@ CS2971（2026-2027 Fall）具身智能课程大作业 · **轮式双臂赛道**�
 ├── assignment.md                  # 赛道大作业要求（原《轮式双臂大作业：取瓶量液》）
 ├── arena/
 │   └── arena.jpg                  # 任务场地照片
+├── controller/                    # 总控状态机、模块接口、离线示例与测试
+│   └── models/                   # 模型服务接口、Mock 与 Codex 适配器
+├── robot/                         # 公共机器人协议、模拟执行、阶段控制与测试
+├── perception/volume/             # 量筒读数与手机相机桥
 ├── docs/
+│   ├── module-boundaries.md       # 系统架构与公共接口规范
+│   ├── architecture.md            # 系统架构与分工
+│   ├── interfaces.md              # 模块交接约定
+│   ├── model-provider.md          # 模型服务接入与异常处理
 │   ├── course-overview.md         # 课程总 README（赛道总览、时间线、评分说明）
 │   └── quantum-x1-pro-manual.pdf  # 量子一号 Pro 产品说明手册
 └── wall-x/                        # wall-x 开源全链路框架（git submodule）

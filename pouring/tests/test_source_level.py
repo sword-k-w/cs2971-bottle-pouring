@@ -42,6 +42,20 @@ class SourceLevelTests(unittest.TestCase):
                 min_confidence=0.5,
             )
 
+    def test_visual_flow_search_uses_unoffset_probe_angle(self):
+        planner = SourceLevelAnglePlanner(
+            SourceLevelReading(0.6), DEFAULT_PROFILES,
+            safety_margin_deg=3.0, search_step_deg=1.0,
+        )
+        first = planner.probe_profile(DEFAULT_PROFILES[PourLevel.FINE])
+        planner.observe_flow(False)
+        second = planner.probe_profile(DEFAULT_PROFILES[PourLevel.FINE])
+        planner.observe_flow(True)
+        third = planner.probe_profile(DEFAULT_PROFILES[PourLevel.FINE])
+        self.assertEqual(second.angle_deg, first.angle_deg + 1.0)
+        self.assertEqual(third.angle_deg, second.angle_deg)
+        self.assertTrue(planner.onset_confirmed)
+
 
 if __name__ == "__main__":
     unittest.main()

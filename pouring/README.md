@@ -1,6 +1,105 @@
 # 第一版定量倾倒控制
 
-本模块实现不依赖 VLA/WAM 的第一版倾倒闭环：机械臂执行一次受限倾倒脉冲，回正并等待液面稳定，再通过 `perception.volume` 读取量筒体积，根据剩余量选择粗、中、细三档动作。
+本模块采用混合闭环：VLA可用于回正状态下的小范围预倾倒姿态修正；机械臂随后执行受限短试流，由顶部相机验证液流是否进入量筒。正式定量倾倒仍由确定性的J6脉冲、回正、静置和量筒读数闭环完成。
+
+VLA不能自行宣布对准成功，也不负责决定最终液量。每次VLA修正后必须更新经实测反馈确认的直立参考姿态，并由`ExecutorFlowAligner`重新短试流验证。VLA后端需要实现`VlaMotionBackend.adjust_pour_pose()`；Wall-X或Dream的网络协议和动作播放仍由机器人侧适配器负责。
+
+接入方式：
+
+```python
+class WallxBackend:
+    def adjust_pour_pose(self, *, request):
+        # 采集当前三路图像和机器人状态，把request.instruction提交给Wall-X。
+        # 本地执行器必须限制为request.max_translation_mm以内的一次动作。
+        # 只有动作完成并保持后才返回True；超时或结果未知必须返回False。
+        return run_one_bounded_wallx_adjustment(request)
+
+aligner = ExecutorFlowAligner(
+    flow_source,
+    probe_profile,
+    corrector=VlaAlignmentCorrector(WallxBackend()),
+)
+```
+
+仓库提供了官方API适配器`WallOssApiClient`和`WallOssVlaBackend`。后端的`observe()`必须返回官方`observation.images`与`observation.state`结构，`execute()`负责把已经限幅的短动作交给机器人执行：
+
+```python
+import os
+
+from pouring import WallOssApiClient, WallOssVlaBackend, VlaAlignmentCorrector
+
+api = WallOssApiClient(os.environ["WALL_OSS_API_KEY"])
+backend = WallOssVlaBackend(
+    api,
+    observe=capture_wall_oss_observation,
+    execute=execute_wall_oss_action_chunk,
+    execute_steps=6,
+)
+aligner = ExecutorFlowAligner(
+    flow_source,
+    probe_profile,
+    corrector=VlaAlignmentCorrector(backend),
+)
+```
+
+适配器会覆盖请求中的`instruction`，设置`normalization=provided`和`return_body`，从而禁止服务端返回底盘、头部和升降动作。模型返回后，本地只保留前`execute_steps`帧；非持瓶臂保持不动，两侧夹爪和姿态保持当前反馈值，持瓶臂位置限制在`max_translation_mm`球形范围内。具体机器人动作下发仍必须由`execute_wall_oss_action_chunk()`接入官方client或本地安全执行器。
+
+安装客户端依赖：
+
+```bash
+python -m pip install 'websockets>=15,<18' 'msgpack>=1,<2' 'msgpack-numpy>=0.4.8,<0.5'
+```
+
+只测试云端连接和报文时，应让`execute()`只保存/打印动作而不下发。空瓶真机测试通过后，才允许把`execute()`替换为机器人动作执行函数。
+
+### X2Robot真机适配
+
+`X2WallOssRuntime`已经补齐三路相机、双臂末端状态采集和受限动作执行：
+
+```python
+from pouring import X2WallOssRuntime
+from pouring.robot import connect_x2robot
+
+robot = connect_x2robot("192.168.31.124:50051", enable_control=False)
+runtime = X2WallOssRuntime(robot, ready.arm, action_hz=10)
+
+backend = WallOssVlaBackend(
+    api,
+    observe=runtime.observe,
+    execute=runtime.execute,
+    execute_steps=1,  # 第一次空瓶测试只执行1帧
+)
+```
+
+只读推理时把`execute`替换为`lambda chunk: print(chunk) or False`，不要调用`runtime.execute`。真机执行会临时切换到末端位姿模式，只控制`ready.arm`对应的持瓶臂，结束后恢复关节位置模式，并检查目标到位、夹爪未改变和另一臂未移动。
+
+## 与统一 controller 的接口
+
+`pouring.integration` 是供任务级控制器使用的正式接口：
+
+- `AdaptivePourController` 实现 `controller.interfaces.PourController` 和
+  `ResumablePour`，返回统一的 `controller.types.PourResult`；
+- `X2PourExecutor` 将现有 X2Robot J6 原型绑定到一个 `PourReady`、同一
+  `RobotSession` 和交接编号，并返回实测 `MotionResult/PourState`；
+- 量筒读数统一使用 `controller.adapters.volume.HttpVolumeReader`，旧的
+  `pouring.volume_client` 仅为原型 CLI 保留；
+- `controller/examples/robot_pour.py` 已改用 `AdaptivePourController`，用于
+  无真机的统一接口联调。
+
+需要液流落点闭环时，构造 `ExecutorFlowAligner` 并通过 `aligner=` 注入
+`AdaptivePourController`。统一流程会在正式定量倾倒前执行短试流、回正、
+读取落点和有限修正。只有液流落入量筒安全区域才继续；对准完成后会先读取
+一次量筒体积，把短试流产生的液量纳入控制。恢复暂停任务时不会重复试流。
+
+将 `SourceLevelAnglePlanner` 通过 `angle_planner=` 注入 `ExecutorFlowAligner`
+后，试流角不再固定：程序先根据源容器 `fill_ratio` 估算起流角，从估计值
+下方开始，每次无液流增加 `search_step_deg`；首次可靠检测到液流后记录并
+固定该起流角，后续落点修正复验使用同一角度。达到 `max_angle_deg` 仍未
+检测到液流时停止。
+
+任务级调用必须注入已有会话和 `PourReady`，不能在倾倒模块中建立第二套
+控制会话。`X2PourExecutor` 还要求传入实时 `hold_probe`，每次动作前后重新
+确认夹持和底盘停止状态；不能用交接时的旧快照代替实时反馈。
 
 ## 1. 控制流程
 
@@ -140,7 +239,7 @@ exp/.venv/bin/python -m pouring \
 
 程序先用确定性的分段线性规则估算起流角，并从估计值下方开始。每次脉冲后根据量筒体积增量判断是否已经出液；增量低于`--detectable-delta`时，下次自动增加`--angle-search-step`度。达到`--max-pour-angle`仍没有可靠增量会回正并停止。
 
-当前实现没有调用任何神经网络、VLA、Wall-X或Dream模型。HTTP源液面服务只需输出比例；它可以来自传统视觉、人工输入或以后接入的模型。仓库目前没有源容器相机检测代码，因此使用真机前应先通过`--source-fill-ratio`人工输入验证控制逻辑。
+起流角规划本身不调用模型。HTTP源液面服务只需输出比例；它可以来自传统视觉、人工输入或以后接入的模型。VLA只参与落点偏离后的受限姿态修正，不直接决定起流角或目标体积。
 
 ### 试流落点闭环对准
 
@@ -329,7 +428,8 @@ python -m pouring.hardware_test calibrate \
 
 - 前置条件是瓶子已经抓稳且瓶口完成对准；
 - 第一版不负责抓取、搬运和放回；
-- 第一版不使用Wall-X、Dream、自变量模型API或WAM；
+- Wall-X或Dream仅通过`VlaMotionBackend`执行受限对准修正，仓库尚未绑定某个具体云端协议；
+- 没有配置VLA后端时，仍可使用经过现场标定的`JointGainCorrector`；
 - 真机倾倒轴、方向、角度和动作完成时间必须现场验证；
 - 当前`clear_action_queue()`没有底层队列可清，只保留接口供后续执行器扩展；
 - 后续可加入关节到位检测、视觉瓶口对准、流速估计和自适应脉冲参数。

@@ -128,3 +128,15 @@ class SourceLevelAnglePlanner:
             )
         self.search_base_deg = next_angle
 
+    def probe_profile(self, template: PourProfile) -> PourProfile:
+        """Return the current onset-search profile without a pour-level offset."""
+        return PourProfile(
+            angle_deg=min(self.max_angle_deg, self.search_base_deg),
+            hold_s=template.hold_s,
+            motion_s=template.motion_s,
+        )
+
+    def observe_flow(self, detected: bool) -> None:
+        """Advance onset search from a visual liquid-flow decision."""
+        self.observe(self.detectable_delta_ml if detected else 0.0)
+

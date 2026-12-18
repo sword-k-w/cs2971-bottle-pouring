@@ -150,6 +150,18 @@ class X2JointPourer:
         self.log(f"updated reference pose by x={x_mm:.1f} mm, y={y_mm:.1f} mm")
         self.return_upright()
 
+    def update_upright_reference(self) -> None:
+        """Record the current measured pose after an externally controlled adjustment."""
+        measured = tuple(float(v) for v in self.arm.get_joint_states().position)
+        if len(measured) != 6 or not all(math.isfinite(value) for value in measured):
+            raise RuntimeError("invalid measured joints for upright reference")
+        if any(value < lower or value > upper for value, lower, upper in zip(
+            measured, JOINT_LOWER, JOINT_UPPER, strict=True
+        )):
+            raise RuntimeError("measured upright reference exceeds joint limits")
+        self.upright = measured
+        self.log(f"updated measured {self.config.arm} arm upright joints: {self.upright}")
+
 
 def connect_x2robot(server: str, *, enable_control: bool = True):
     """Connect to a local or remote X2Robot SDK 1.1.x server.

@@ -17,6 +17,20 @@ from .flow_alignment import (
     FlowHttpClient,
     FlowReading,
 )
+from .integration import (
+    AdaptivePourConfig,
+    AdaptivePourController,
+    AlignmentCorrectionResult,
+    AlignmentCorrector,
+    AlignmentRequest,
+    ExecutorFlowAligner,
+    JointGainCorrector,
+    VlaAlignmentCorrector,
+    VlaMotionBackend,
+    X2PourExecutor,
+)
+from .vla_wall_oss import WallOssApiClient, WallOssError, WallOssVlaBackend
+from .x2_wall_oss import X2WallOssRuntime
 
 __all__ = [
     "PourLevel",
@@ -33,4 +47,18 @@ __all__ = [
     "FlowAlignmentResult",
     "FlowHttpClient",
     "FlowReading",
+    "AdaptivePourConfig",
+    "AdaptivePourController",
+    "AlignmentCorrectionResult",
+    "AlignmentCorrector",
+    "AlignmentRequest",
+    "ExecutorFlowAligner",
+    "JointGainCorrector",
+    "VlaAlignmentCorrector",
+    "VlaMotionBackend",
+    "X2PourExecutor",
+    "WallOssApiClient",
+    "WallOssError",
+    "WallOssVlaBackend",
+    "X2WallOssRuntime",
 ]

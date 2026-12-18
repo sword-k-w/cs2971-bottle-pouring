@@ -1,0 +1,149 @@
+"""Run a simulated robot task with scripted readings or a phone camera bridge."""
+
+import argparse
+from dataclasses import asdict
+import json
+from math import isfinite
+from pathlib import Path
+import sys
+from typing import get_args
+
+from .adapters.mock import build_mock_controller
+from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
+from .monitor import monitor_progress
+from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
+from .types import Color, PourResult, ReadingStatus, Scenario, Task
+
+
+def _sample(text: str) -> dict[str, object]:
+    if text == "disconnected":
+        return {"status": "error", "reason": "camera_disconnected"}
+    if text in get_args(ReadingStatus) and text != "ok":
+        return {"status": text}
+    try:
+        volume = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Unknown reading: {text}") from None
+    if not 4 <= volume <= 51:
+        raise argparse.ArgumentTypeError("Reading must be between 4 and 51 mL")
+    return {"status": "ok", "volume_ml": volume}
+
+
+def _default_records(task: Task) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = [{"status": "ok", "volume_ml": task.target_ml}]
+    if task.target_ml > 28.5:
+        return [_sample("28.5"), _sample("unreadable"), *records]
+    return records
+
+
+def _show(event: TaskEvent) -> None:
+    print(f"  {event.progress}" if event.progress else event.state.value, flush=True)
+
+
+def _prompt(pour: PourResult) -> OperatorAction:
+    choices: dict[str, OperatorAction] = {
+        "1": "check", "2": "resume", "3": "finish", "4": "abort",
+    }
+    last = "未知" if pour.last_known_ml is None else f"{pour.last_known_ml:g} mL"
+    print(f"实验暂停，原因 {pour.error}，目标 {pour.target_ml:g} mL，"
+          f"已倾倒 {pour.attempts} 次，上次有效读数 {last}")
+    print("[1] 检查会话与持瓶状态  [2] 确认现场后补读并继续  [3] 检查后收尾  [4] 终止任务")
+    while True:
+        try:
+            choice = input("请选择 1–4 > ").strip()
+        except EOFError:
+            return "abort"
+        if choice in choices:
+            return choices[choice]
+
+
+def _save(result: TaskResult, path: Path, volume_source: str) -> None:
+    record = dict(asdict(result), success=result.success, completed=result.completed,
+                  goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0,
+                  volume_source=volume_source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["mock"], default="mock")
+    parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
+    parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
+    parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
+    parser.add_argument("--check-s", type=float, default=60, help="Idle operator check threshold")
+    parser.add_argument("--color", choices=get_args(Color), required=True)
+    parser.add_argument("--target-ml", type=float, required=True, help="5 to 50 mL")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--readings", nargs="+", type=_sample, metavar="SAMPLE",
+        help="Mock mL values or below_range, above_range, unreadable, disconnected, error",
+    )
+    source.add_argument("--volume-url", help=f"Use a phone bridge, e.g. {DEFAULT_URL}")
+    parser.add_argument("--read-timeout-s", type=float,
+                        help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
+    parser.add_argument("--log", type=Path, default=Path("logs/controller.jsonl"),
+                        help="Append one JSON record per task (default: %(default)s)")
+    args = parser.parse_args(argv)
+    if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
+        parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
+    if args.volume_url is None and args.read_timeout_s is not None:
+        parser.error("--read-timeout-s requires --volume-url")
+    reader = None
+    try:
+        task = Task(args.color, args.target_ml)
+        if args.volume_url is not None:
+            timeout = DEFAULT_TIMEOUT_S if args.read_timeout_s is None else args.read_timeout_s
+            reader = HttpVolumeReader(args.volume_url, timeout_s=timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    records = args.readings
+    volume_source = "http" if reader is not None else "mock"
+    while True:
+        if reader is not None:
+            print("正在使用手机相机桥读数，抓取、倾倒和归位均为模拟动作。")
+        elif records is None:
+            records = _default_records(task)
+        log = TaskLog(on_event=_show)
+        controller = build_mock_controller(
+            records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
+            scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
+        )
+        with monitor_progress(log, lambda msg: print(msg, file=sys.stderr, flush=True),
+                              warn_s=args.warn_s, check_s=args.check_s):
+            result = controller.run(task, initial_volume_ml=0.0)
+        if result.pour is not None:
+            print(f"attempts={result.pour.attempts} measured_ml={result.pour.measured_ml}")
+            if result.completed and not result.goal_reached:
+                print(f"已完成归位，目标未达成或无法确认，原因 {result.pour.error}")
+        print(f"completed={result.completed} goal_reached={result.goal_reached}")
+        if result.failed_at is not None:
+            print(f"Failed at {result.failed_at.value}: {result.error}", file=sys.stderr)
+        if result.stop_error:
+            print(f"Stop request failed: {result.stop_error}", file=sys.stderr)
+        try:
+            _save(result, args.log, volume_source)
+        except OSError as exc:
+            print(f"Could not save task log: {exc}", file=sys.stderr)
+            return 1
+        print(f"log={args.log}")
+        if controller.state != TaskState.ABORTED or result.stop_error:
+            return 0 if result.success else 1
+
+        print("本次任务已终止。请人工恢复机器人、场地和设备，确认量筒已清空。")
+        if not args.interactive:
+            return 1
+        try:
+            label = "手机相机桥读数" if reader is not None else "默认模拟读数"
+            answer = input(f"确认已人工复位后输入 RESTART，以{label}新建同一任务，其余输入退出 > ")
+        except (EOFError, KeyboardInterrupt):
+            return 1
+        if answer.strip() != "RESTART":
+            return 1
+        records = None
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

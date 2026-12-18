@@ -133,6 +133,7 @@ class FlowAlignmentResult:
     total_x_mm: float
     total_y_mm: float
     last_reading: FlowReading
+    onset_angle_deg: float | None = None
 
 
 class FlowAlignmentError(RuntimeError):
