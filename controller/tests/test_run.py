@@ -1,17 +1,18 @@
 """Command line and JSONL output tests without hardware or network access."""
 
+import json
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
-from controller.examples.grasp_example import DemoSession
-from controller.examples.pour_example import DemoExecutor
+from controller.examples.trajectory_executor import TrajectoryExecutor
+from controller.examples.volume_example import DemoReader
 from controller.run import main
-from controller.types import PourState
+from controller.types import MotionResult, PourState, VolumeReading
+from robot.mock import MockRobot
 
 
 class OfflineCommandTests(unittest.TestCase):
@@ -35,6 +36,10 @@ class OfflineCommandTests(unittest.TestCase):
         ok, failed = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertNotEqual(ok["session_id"], failed["session_id"])
         self.assertTrue(ok["success"])
+        self.assertIsNone(ok["stop"])
+        self.assertEqual(failed["stop"]["session_id"], failed["session_id"])
+        self.assertTrue(failed["stop"]["confirmed"])
+        self.assertEqual(failed["stop"]["scope"], "robot")
         self.assertEqual(ok["pour"]["attempts"], 2)
         self.assertEqual(ok["pour"]["measured_ml"], 40)
         self.assertTrue(ok["reset"]["success"])
@@ -79,7 +84,7 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
 
     def test_failed_stop_blocks_restart(self) -> None:
-        with patch.object(DemoSession, "stop", side_effect=OSError("offline")), \
+        with patch.object(MockRobot, "stop", side_effect=OSError("offline")), \
                 patch("builtins.input") as confirm:
             self.assertEqual(self.invoke("--scenario", "test", "--interactive",
                                          "--readings", "disconnected"), 1)
@@ -88,11 +93,52 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(record["error"], "camera_disconnected")
         self.assertEqual(record["stop_error"], "OSError: offline")
 
+    def test_unconfirmed_device_is_logged_and_blocks_restart(self) -> None:
+        runtime = MockRobot(unconfirmed=["base"])
+        with patch("controller.adapters.mock.MockRobot", return_value=runtime), \
+                patch("builtins.input") as confirm:
+            self.assertEqual(self.invoke("--scenario", "test", "--interactive",
+                                         "--readings", "disconnected"), 1)
+        confirm.assert_not_called()
+        record = json.loads(self.log.read_text())
+        self.assertEqual(record["error"], "camera_disconnected")
+        self.assertIn("StopUnconfirmed", record["stop_error"])
+        self.assertFalse(record["stop"]["confirmed"])
+        base = record["stop"]["devices"]["base"]
+        self.assertTrue(base["requested"])
+        self.assertIsNone(base["confirmed"])
+        self.assertEqual(base["error"]["code"], "no_feedback")
+
+    def test_motion_error_and_missing_stop_feedback_survive_serialization(self) -> None:
+        runtime = MockRobot(unconfirmed=["base"])
+        failure = MotionResult(False, error="invalid_path")
+        with patch("controller.adapters.mock.MockRobot", return_value=runtime), \
+                patch.object(TrajectoryExecutor, "tilt_to", return_value=failure), \
+                patch("builtins.input") as confirm:
+            self.assertEqual(self.invoke("--scenario", "test", "--interactive"), 1)
+        confirm.assert_not_called()
+        record = json.loads(self.log.read_text())
+        self.assertEqual(record["error"], "invalid_path")
+        self.assertEqual(record["pour"]["error"], "invalid_path")
+        self.assertEqual(record["pour"]["attempts"], 1)
+        self.assertIn("StopUnconfirmed", record["stop_error"])
+        self.assertFalse(record["stop"]["confirmed"])
+        self.assertEqual(record["stop"]["devices"]["base"]["error"]["code"], "no_feedback")
+
     def test_unverified_hold_on_disconnect_blocks_restart(self) -> None:
-        upright = PourState(0, upright=True, grip_verified=True, base_stopped=True)
-        lost = PourState(0, upright=True, grip_verified=False, base_stopped=True)
-        # Feedback at handoff, before the first tilt, then after the failed reading.
-        with patch.object(DemoExecutor, "get_state", side_effect=[upright, upright, lost]), \
+        get_state = TrajectoryExecutor.get_state
+        disconnected = False
+
+        def disconnect() -> VolumeReading:
+            nonlocal disconnected
+            disconnected = True
+            return VolumeReading("error", reason="camera_disconnected")
+
+        def feedback(executor: TrajectoryExecutor) -> PourState:
+            return PourState(0, True, False, True) if disconnected else get_state(executor)
+
+        with patch.object(DemoReader, "read", side_effect=disconnect), \
+                patch.object(TrajectoryExecutor, "get_state", autospec=True, side_effect=feedback), \
                 patch("builtins.input", return_value="") as confirm:
             self.assertEqual(self.invoke("--scenario", "test", "--interactive",
                                          "--readings", "disconnected"), 1)

@@ -1,13 +1,18 @@
 """Scripted model replies for offline module integration."""
 
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 import json
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from .base import (
-    JsonObject, ModelConnectionError, ModelError, ModelSessionError, ModelTimeout, prepare_request,
+    JsonObject,
+    ModelConnectionError,
+    ModelError,
+    ModelSessionError,
+    ModelTimeout,
+    prepare_request,
 )
 
 
@@ -19,10 +24,13 @@ class MockRequest:
     output_schema: JsonObject | None
 
 
-class MockProvider:
-    """Consume replies in call order. A string represents raw model output."""
+MockReply = JsonObject | str | ModelError | Callable[[MockRequest], JsonObject]
 
-    def __init__(self, replies: Iterable[JsonObject | str | ModelError]) -> None:
+
+class MockProvider:
+    """Consume scripted replies in order. A callable builds its reply from the current request."""
+
+    def __init__(self, replies: Iterable[MockReply]) -> None:
         self._replies = iter(replies)
         self._sessions: dict[str, bool] = {}
         self.requests: list[MockRequest] = []
@@ -49,7 +57,8 @@ class MockProvider:
         if not self._sessions.get(session_id):
             raise ModelSessionError("No active mock session")
         paths, parse = prepare_request(prompt, images, output_schema, timeout_s)
-        self.requests.append(MockRequest(session_id, prompt, paths, output_schema))
+        request = MockRequest(session_id, prompt, paths, output_schema)
+        self.requests.append(request)
         reply = next(self._replies, None)
         if reply is None:
             raise ModelError("No more scripted model replies")
@@ -57,4 +66,6 @@ class MockProvider:
             if isinstance(reply, (ModelConnectionError, ModelTimeout)):
                 self.close_session(session_id)
             raise reply
+        if callable(reply):
+            reply = reply(request)
         return parse(reply if isinstance(reply, str) else json.dumps(reply))

@@ -1,6 +1,6 @@
 # 共享会话与执行层交接
 
-[系统架构与公共接口规范](module-boundaries.md) · [现行接口](interfaces.md) · [总控状态机](../controller/state_machine.py) · [共享会话示例](../controller/adapters/session.py)
+[系统架构与公共接口规范](module-boundaries.md) · [现行接口](interfaces.md) · [总控状态机](../controller/state_machine.py) · [总控会话适配器](../controller/adapters/runtime_session.py)
 
 当前总控仅接受 `mock`。以下 Python 接口已用于离线联调。执行层版本 `1c4744d` 尚未实现持瓶倾倒及归位交接，真机通信和动作授权仍待接入。
 
@@ -16,17 +16,17 @@
 
 ## 控制阶段
 
-总控创建并持有同一个 `TaskSession`。抓取后端、倾倒执行器和归位控制器共用同一执行通道，只有总控调用 `transfer(ready, phase)` 切换阶段。离线实现按同步调用顺序校验，真机的控制租约和动作审批仍由执行层管理。
+总控通过 `RuntimeSession` 管理同一台 `MockRobot`。初始化通过后调用 `start_grasp`，验收交接时调用 `start_pour`，随后按任务结果调用 `pause`、`resume`、`start_reset` 和 `finish`。每次切换都撤销原设备接口。只有总控持有阶段管理权限。真机控制租约和动作审批由执行层管理。
 
 | `robot.phase` | 允许的操作 | 切换条件 |
 | --- | --- | --- |
 | `grasp` | 抓取后端选瓶、抓取、转运、悬停并发布观测 | 核对 `hold` 反馈、下一轮观测和测量值后接受交接，进入 `pour` |
 | `pour` | 绑定本次交接的执行器读取状态、倾倒、回正 | 核实回正、夹持和底盘状态后，可暂停或转入归位 |
 | `paused` | 仅查询状态和更新观测，禁止运动 | 实验中重新核验持瓶反馈，继续时先补读，提前收尾时转入 `reset` |
-| `reset` | 归位控制器在原会话中接管，旧倾倒执行器失效 | 收到成功的 `ResetResult` 后总控转入 `finished` |
+| `reset` | 归位控制器在原会话中接管，旧倾倒执行器失效 | 归位成功且执行层确认已释放瓶子后转入 `finished` |
 | `finished` / `stopped` | 交接失效，拒绝动作和新观测 | 重新开始需要新会话 |
 
-发布观测时携带发起该次采集时的阶段和交接编号。抓取使用 `phase="grasp", handoff_id=None`。倾倒与归位使用已绑定的编号。当前模拟执行器读状态或回正时产生新帧并保留原快照。目标接口仅在显式采集时发布观测，详见[状态与观测](module-boundaries.md#状态与观测)。失去夹持、控制权或反馈未知时上报失败并请求停止，禁止沿用旧交接重新抓取。停止不自动回正、松爪或断开连接。
+`get_state()` 只更新反馈。`get_observation()` 发布本阶段的新观测，保留原交接快照，详见[状态与观测](module-boundaries.md#状态与观测)。失去夹持、控制权或反馈未知时上报失败并请求停止，禁止沿用旧交接重新抓取。停止不自动回正、松爪或断开连接。
 
 ## 执行层接口
 
@@ -34,7 +34,7 @@
 
 | 调用 | 请求与反馈 |
 | --- | --- |
-| `get_state()` | 返回当前 `PourState(angle_deg, upright, grip_verified, base_stopped)`。允许在暂停时查询 |
+| `get_state()` | 返回当前 `PourState(angle_deg, upright, grip_verified, base_stopped)`。暂停时通过新建的只读 `HoldMonitor` 查询，原执行器已撤权 |
 | `tilt_to(angle_deg, speed_deg_s)` | 请求瓶身相对竖直参考的绝对倾角，单位为度，正向朝量筒。速度为正，单位为度每秒。倾倒模块将目标转换为末端轨迹，公共执行模块校验并监督执行 |
 | `return_upright()` | 回到本次交接的竖直参考，核实角度、瓶姿、夹持与底盘反馈 |
 | `stop()` | 请求停止，撤销后续动作权限。保留持瓶状态，报告停止失败 |
@@ -50,7 +50,7 @@
 | --- | --- | --- |
 | [李文桢](#李文桢) | [抓取](../controller/examples/robot_grasp.py)和[归位](../controller/examples/robot_reset.py) | `python -m controller.examples.robot_grasp` 和 `python -m controller.examples.robot_reset` |
 | [张恩同](#张恩同) | [倾倒](../controller/examples/robot_pour.py)和[模拟轨迹执行器](../controller/examples/trajectory_executor.py) | `python -m controller.examples.robot_pour` |
-| [王健豪](#王健豪) | [总控](../controller/state_machine.py)和[跨模块测试](../controller/tests/test_robot_examples.py) | `python -m unittest controller.tests.test_robot_examples -v` |
+| [王健豪](#王健豪) | [总控](../controller/state_machine.py)和[跨模块测试](../controller/tests/test_staged_controller.py) | `python -m controller.examples.robot_task`、`python -m unittest discover -s controller/tests -v` |
 
 ### 李文桢
 
@@ -68,9 +68,9 @@
 
 ### 王健豪
 
-- [ ] **总控组装**。将现行 `MockSession` 路径迁移到分阶段授权。总控持有管理接口，向任务模块注入当前设备接口和 [StageSession](../controller/adapters/stage.py)。切入归位后绑定原交接快照和新设备接口。
-- [ ] **暂停与异常**。暂停时用只读绑定复核持瓶状态。恢复后重建倾倒执行器，提前收尾时从暂停直接转入归位。停止未确认时记录 `stop_error` 并禁止直接重开。
-- [ ] **验收**。按[迁移清单](module-boundaries.md#兼容性审查)回归完整任务、旧指令拒绝、暂停补读、提前归位和正式测试断连。与倾倒模块共用达标判据，保留液量达标和归位完成两个结果。
+- [x] **离线总控组装**。默认入口使用分阶段授权。总控向任务模块注入当前设备接口，抓取与归位通过 [StageSession](../controller/adapters/stage.py) 获取会话信息。归位工厂绑定原交接快照和新设备接口。
+- [x] **暂停与异常**。暂停时用只读绑定复核持瓶状态。恢复后重建倾倒执行器，提前收尾时从暂停直接转入归位。停止未确认时记录 `stop_error` 并禁止直接重开。
+- [x] **离线验收**。覆盖完整任务、旧指令拒绝、暂停补读、提前归位和正式测试断连。模拟任务按精确命中判断达标，分别记录液量达标和归位完成。
 
 ### 液面读数
 

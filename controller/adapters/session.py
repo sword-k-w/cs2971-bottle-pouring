@@ -1,4 +1,4 @@
-"""Synchronous, single-task robot session for offline integration."""
+"""Legacy session for standalone examples. Full tasks use RuntimeSession."""
 
 from uuid import uuid4
 

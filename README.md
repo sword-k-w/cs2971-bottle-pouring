@@ -20,7 +20,7 @@ python -m controller.examples.robot_reset
 python -m unittest discover -s robot/tests -v
 ```
 
-离线总控使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
+离线总控通过同一台 `MockRobot` 分阶段授权，使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
 
 ```bash
 python -m controller.run --color blue --target-ml 40 --mode mock

@@ -52,6 +52,7 @@ class ControlManager:
         self._issued: dict[str, ActionContext] = {}
         self._capture_seq = 0
         self._latest: str | None = None
+        self._capture_epoch: int | None = None
         self._valid_frame = False
         self._active: ActionContext | None = None
         self._state: MotionState = "IDLE"
@@ -108,6 +109,12 @@ class ControlManager:
             self._grant = Grant(grant.session_id, phase, handoff_id, arm, grant.epoch + 1)
             return self._grant
 
+    def confirms_observation(self, grant: Grant, observation_id: str) -> bool:
+        """Check capture provenance independently of permission to plan a motion."""
+        with self.lock:
+            self.require(grant)
+            return self._capture_epoch == grant.epoch and self._latest == observation_id
+
     def publish(self, grant: Grant) -> tuple[str, int]:
         """Publish a uniquely identified mock capture only after all data is ready."""
         with self.lock:
@@ -117,6 +124,7 @@ class ControlManager:
             self._invalidate()
             self._capture_seq += 1
             self._latest = uuid4().hex
+            self._capture_epoch = grant.epoch
             self._valid_frame = True
             return self._latest, self._capture_seq
 
@@ -182,6 +190,7 @@ class ControlManager:
                 return
             self._invalidate()
             self._latest = None
+            self._capture_epoch = None
             self._grant = Grant(old.session_id, "stopped", None, None, old.epoch + 1)
             self._active = None
             self._state = "STOPPING"

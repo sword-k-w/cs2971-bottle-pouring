@@ -36,7 +36,7 @@ class StageSession:
     ) -> None:
         """The runtime has already published this frame. Only confirm its source."""
         if (not observation_id or phase != self.phase or handoff_id != self.handoff_id
-                or observation_id != self.observation_id):
+                or not self.view.confirms_observation(observation_id)):
             raise ValueError("observation_source_mismatch")
 
     def stop(self) -> None:
