@@ -72,7 +72,7 @@ python -m pouring \
 python -m pouring \
   --target 40 \
   --execute \
-  --server 192.168.10.1:50051 \
+  --server 192.168.31.124:50051 \
   --arm left \
   --joint-index 5 \
   --direction 1
@@ -85,6 +85,99 @@ python -m pouring \
 - `--stop-margin`：提前停止余量，默认 `0.7 mL`；
 - `--settle`：回正后的静置时间，默认 `2 s`；
 - `--max-pulses`：最大倾倒次数，默认20次。
+
+当前已验证的远程连接使用SDK 1.1.2和Python 3.12。建议从仓库根目录直接使用同一个环境：
+
+```bash
+exp/.venv/bin/python -m pouring.hardware_test status \
+  --server 192.168.31.124:50051 \
+  --arm both
+```
+
+`status`只读取机型、静态信息、电量和关节角，不切换SDK控制模式。关节值同时显示SDK原始弧度和换算后的角度；`--arm both`可用于排除左右臂选择错误。只有带`--execute`的运动命令才进入SDK关节位置控制模式，运动命令必须明确选择`--arm left`或`--arm right`。
+
+粗、中、细三档可直接在命令行微调，无需修改代码：
+
+```bash
+exp/.venv/bin/python -m pouring \
+  --target 40 \
+  --execute \
+  --server 192.168.31.124:50051 \
+  --fine-angle 2.5 --fine-hold 0.10 \
+  --medium-angle 6.0 --medium-hold 0.30 \
+  --coarse-angle 10.0 --coarse-hold 0.60 \
+  --motion-time 1.5
+```
+
+这里的“微调”是调整倾倒动作参数，不是训练或微调神经网络模型。
+
+### 根据源容器液面自适应起流角
+
+如果已经能够得到源容器液面比例，可启用“液面估计初值 + 无出液时递增试探”：
+
+```bash
+exp/.venv/bin/python -m pouring \
+  --target 40 \
+  --execute \
+  --server 192.168.31.124:50051 \
+  --arm right --joint-index 5 --direction 1 \
+  --source-fill-ratio 0.60 \
+  --angle-safety-margin 3 \
+  --angle-search-step 1 \
+  --max-pour-angle 35 \
+  --detectable-delta 0.5
+```
+
+`--source-fill-ratio`范围为`0..1`。也可以通过HTTP服务提供液面结果：
+
+```json
+{"status": "ok", "fill_ratio": 0.60, "confidence": 0.92}
+```
+
+```bash
+--source-level-url http://127.0.0.1:8445/read
+```
+
+程序先用确定性的分段线性规则估算起流角，并从估计值下方开始。每次脉冲后根据量筒体积增量判断是否已经出液；增量低于`--detectable-delta`时，下次自动增加`--angle-search-step`度。达到`--max-pour-angle`仍没有可靠增量会回正并停止。
+
+当前实现没有调用任何神经网络、VLA、Wall-X或Dream模型。HTTP源液面服务只需输出比例；它可以来自传统视觉、人工输入或以后接入的模型。仓库目前没有源容器相机检测代码，因此使用真机前应先通过`--source-fill-ratio`人工输入验证控制逻辑。
+
+### 试流落点闭环对准
+
+可选的`--flow-url`在正式定量倾倒前执行“短试流、回正、读取落点、微调、重新试流”。视觉服务必须缓存试流期间的结果，并返回已经通过标定转换到机器人对准平面的毫米误差：
+
+```json
+{
+  "status": "ok",
+  "flow_detected": true,
+  "inside_cylinder": false,
+  "error_x_mm": -6.2,
+  "error_y_mm": 3.1,
+  "confidence": 0.91
+}
+```
+
+控制器不会在持续出液时移动机械臂。每次试流后先回参考姿态，再将单次修正限制在默认`3 mm`，累计修正限制在默认`15 mm`。没有检测到液流时安全停止，并要求起流角搜索流程单独提高角度。
+
+模拟执行示例：
+
+```bash
+exp/.venv/bin/python -m pouring \
+  --target 40 \
+  --source-fill-ratio 0.25 \
+  --flow-url http://127.0.0.1:8446/read
+```
+
+真机没有可靠笛卡尔平移接口时，需要先标定“图像X/Y毫米修正到两个候选关节角”的局部增益，随后显式提供参数：
+
+```bash
+--align-x-joint <0到5> --align-x-deg-per-mm <标定值> \
+--align-y-joint <0到5> --align-y-deg-per-mm <标定值>
+```
+
+未提供完整标定参数时，真机程序会在第一次需要微调时拒绝继续。该近似只适用于当前预倾倒姿态附近的小范围修正；更换持瓶姿态后必须重新标定。视觉服务、手眼标定和实际关节增益目前仍需外部提供。
+
+仓库已提供基于顶部相机的第一版有色液流服务，见`perception/flow/README.md`。它使用`HeadCamera/GetRGBVideoStream`读取头部相机，并将最近一次液流落点通过`http://127.0.0.1:8446/read`提供给本控制器。控制器会在每次试流前调用`POST /reset`清除上一轮缓存。
 
 ### 重要安全限制
 
@@ -167,8 +260,8 @@ python -m pouring.hardware_test --help
 
 ```bash
 python -m pouring.hardware_test status \
-  --server 192.168.10.1:50051 \
-  --arm left
+  --server 192.168.31.124:50051 \
+  --arm both
 ```
 
 第二步测试候选倾倒关节的正负方向。首次只移动2度，并自动回正：

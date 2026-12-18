@@ -16,13 +16,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .controller import DEFAULT_PROFILES, PourLevel, PourProfile
-from .robot import X2JointConfig, X2JointPourer, connect_x2robot
+from .robot import (
+    DEFAULT_X2ROBOT_SERVER,
+    X2JointConfig,
+    X2JointPourer,
+    connect_x2robot,
+    describe_x2robot,
+)
 from .volume_client import VolumeHttpClient, VolumeReading
 
 
 def _add_robot_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--server", default="192.168.10.1:50051")
-    parser.add_argument("--arm", choices=("left", "right"), default="left")
+    parser.add_argument("--server", default=DEFAULT_X2ROBOT_SERVER)
+    parser.add_argument("--arm", choices=("left", "right", "both"), default="left")
     parser.add_argument("--joint-index", type=int, default=5)
     parser.add_argument("--direction", type=int, choices=(-1, 1), default=1)
 
@@ -88,7 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _connect_pourer(args):
-    robot = connect_x2robot(args.server)
+    if args.arm == "both":
+        raise ValueError("motion commands require --arm left or --arm right")
+    robot = connect_x2robot(args.server, enable_control=True)
     pourer = X2JointPourer(
         robot,
         X2JointConfig(
@@ -140,12 +148,25 @@ def _profile_record(level: PourLevel, profile: PourProfile) -> dict:
 
 
 def _run_status(args) -> int:
-    robot = connect_x2robot(args.server)
-    arm = robot.left_arm if args.arm == "left" else robot.right_arm
-    joints = tuple(float(x) for x in arm.get_joint_states().position)
-    print(f"{args.arm} arm joints (rad):")
-    for index, value in enumerate(joints):
-        print(f"  J{index + 1}: {value:.6f}")
+    robot = connect_x2robot(args.server, enable_control=False)
+    info = describe_x2robot(robot)
+    print(f"connected to {args.server}")
+    print(f"model: {info.get('model')}")
+    if info.get("battery_percent") is not None:
+        print(f"battery: {info['battery_percent']}%; charging: {info.get('charging')}")
+    if info.get("static_info") is not None:
+        print(f"static info: {info['static_info']}")
+    arm_names = ("left", "right") if args.arm == "both" else (args.arm,)
+    for arm_name in arm_names:
+        arm = robot.left_arm if arm_name == "left" else robot.right_arm
+        state = arm.get_joint_states()
+        print(f"{arm_name} arm joints (SDK position; rad and deg):")
+        for index, value in enumerate(state.position):
+            joint_name = state.name[index] if index < len(state.name) else f"J{index + 1}"
+            print(
+                f"  {joint_name}: {float(value): .6f} rad"
+                f" = {math.degrees(float(value)): .3f} deg"
+            )
     print("No arm motion command was sent.")
     return 0
 

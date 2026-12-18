@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass
 
@@ -11,6 +12,21 @@ from .controller import PourProfile
 
 JOINT_LOWER = (-2.792, 0.0, -3.14, -1.57, -1.4, -1.745)
 JOINT_UPPER = (2.792, 3.44, 0.0, 1.57, 1.4, 1.745)
+DEFAULT_X2ROBOT_SERVER = "192.168.31.124:50051"
+
+
+def normalize_server(server: str) -> str:
+    """Validate a remote X2Robot endpoint and return ``host:port``."""
+    value = server.strip()
+    if value.startswith("x2://"):
+        value = value[5:]
+    match = re.fullmatch(r"([^:/\s]+):(\d{1,5})", value)
+    if not match:
+        raise ValueError("server must use host:port, for example 192.168.31.124:50051")
+    port = int(match.group(2))
+    if not 1 <= port <= 65535:
+        raise ValueError("server port must be in 1..65535")
+    return value
 
 
 class SimulatedRobotPourer:
@@ -36,12 +52,19 @@ class SimulatedRobotPourer:
     def clear_action_queue(self) -> None:
         self.log("[simulate] clear action queue")
 
+    def apply_alignment_correction(self, x_mm: float, y_mm: float) -> None:
+        self.log(f"[simulate] alignment correction x={x_mm:.1f} mm, y={y_mm:.1f} mm")
+
 
 @dataclass(frozen=True)
 class X2JointConfig:
     arm: str = "left"
     joint_index: int = 5
     direction: int = 1
+    align_x_joint_index: int | None = None
+    align_y_joint_index: int | None = None
+    align_x_deg_per_mm: float | None = None
+    align_y_deg_per_mm: float | None = None
 
     def __post_init__(self) -> None:
         if self.arm not in {"left", "right"}:
@@ -50,6 +73,18 @@ class X2JointConfig:
             raise ValueError("joint_index must be in 0..5")
         if self.direction not in {-1, 1}:
             raise ValueError("direction must be -1 or 1")
+        for value in (self.align_x_joint_index, self.align_y_joint_index):
+            if value is not None and not 0 <= value < 6:
+                raise ValueError("alignment joint indices must be in 0..5")
+        pairs = (
+            (self.align_x_joint_index, self.align_x_deg_per_mm),
+            (self.align_y_joint_index, self.align_y_deg_per_mm),
+        )
+        for joint_index, gain in pairs:
+            if (joint_index is None) != (gain is None):
+                raise ValueError("each alignment axis requires both joint index and gain")
+            if gain is not None and (not math.isfinite(gain) or gain == 0):
+                raise ValueError("alignment gains must be finite and non-zero")
 
 
 class X2JointPourer:
@@ -95,8 +130,33 @@ class X2JointPourer:
         # Keep this method for compatibility with a future queued executor.
         return None
 
+    def apply_alignment_correction(self, x_mm: float, y_mm: float) -> None:
+        axes = (
+            (x_mm, self.config.align_x_joint_index, self.config.align_x_deg_per_mm),
+            (y_mm, self.config.align_y_joint_index, self.config.align_y_deg_per_mm),
+        )
+        if any(joint_index is None for _, joint_index, _ in axes):
+            raise RuntimeError(
+                "real flow alignment requires calibrated X/Y joint indices and deg/mm gains"
+            )
+        for correction_mm, joint_index, gain in axes:
+            assert joint_index is not None and gain is not None
+            updated = list(self.upright)
+            updated[joint_index] += math.radians(correction_mm * gain)
+            updated[joint_index] = max(
+                JOINT_LOWER[joint_index], min(JOINT_UPPER[joint_index], updated[joint_index])
+            )
+            self.upright = tuple(updated)
+        self.log(f"updated reference pose by x={x_mm:.1f} mm, y={y_mm:.1f} mm")
+        self.return_upright()
 
-def connect_x2robot(server: str):
+
+def connect_x2robot(server: str, *, enable_control: bool = True):
+    """Connect to a local or remote X2Robot SDK 1.1.x server.
+
+    Read-only diagnostics should pass ``enable_control=False`` so the robot's
+    work and manipulator modes are not changed.
+    """
     from x2robot import connect
     from x2robot.sdk import (
         ManipulatorControlMode,
@@ -105,7 +165,10 @@ def connect_x2robot(server: str):
         RobotWorkMode,
     )
 
-    robot = connect(f"x2://{server}")
+    endpoint = normalize_server(server)
+    robot = connect(f"x2://{endpoint}")
+    if not enable_control:
+        return robot
     mode_result = robot.system.set_work_mode(
         RobotModeParam(mode=RobotWorkMode.SDK)
     )
@@ -122,3 +185,19 @@ def connect_x2robot(server: str):
             f"{control_result.error_message}"
         )
     return robot
+
+
+def describe_x2robot(robot) -> dict[str, object]:
+    """Collect connection diagnostics without requiring every optional RPC."""
+    details: dict[str, object] = {"model": robot.get_robot_model()}
+    try:
+        status = robot.get_robot_status()
+        details["battery_percent"] = getattr(status, "battery_level", None)
+        details["charging"] = getattr(status, "is_charging", None)
+    except Exception as exc:  # SDK/firmware combinations expose different fields.
+        details["status_error"] = str(exc)
+    try:
+        details["static_info"] = robot.system.get_static_info()
+    except Exception as exc:
+        details["static_info_error"] = str(exc)
+    return details

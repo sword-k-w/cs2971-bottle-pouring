@@ -9,6 +9,14 @@ from .controller import (
     PouringResult,
 )
 from .volume_client import VolumeHttpClient, VolumeReading
+from .flow_alignment import (
+    FlowAlignmentConfig,
+    FlowAlignmentController,
+    FlowAlignmentError,
+    FlowAlignmentResult,
+    FlowHttpClient,
+    FlowReading,
+)
 
 __all__ = [
     "PourLevel",
@@ -19,4 +27,10 @@ __all__ = [
     "PouringResult",
     "VolumeHttpClient",
     "VolumeReading",
+    "FlowAlignmentConfig",
+    "FlowAlignmentController",
+    "FlowAlignmentError",
+    "FlowAlignmentResult",
+    "FlowHttpClient",
+    "FlowReading",
 ]

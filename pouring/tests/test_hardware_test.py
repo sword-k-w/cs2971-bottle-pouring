@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pouring.controller import PourLevel
 from pouring.hardware_test import _append_jsonl, _parse_levels, build_parser
+from pouring.robot import DEFAULT_X2ROBOT_SERVER, normalize_server
 
 
 class HardwareTestHelpersTests(unittest.TestCase):
@@ -28,6 +29,21 @@ class HardwareTestHelpersTests(unittest.TestCase):
         args = build_parser().parse_args(["joint"])
         self.assertFalse(args.execute)
         self.assertEqual(args.delta_deg, 2.0)
+        self.assertEqual(args.server, DEFAULT_X2ROBOT_SERVER)
+
+    def test_status_can_show_both_arms(self):
+        args = build_parser().parse_args(["status", "--arm", "both"])
+        self.assertEqual(args.arm, "both")
+
+    def test_remote_server_validation(self):
+        self.assertEqual(
+            normalize_server("x2://192.168.31.124:50051"),
+            "192.168.31.124:50051",
+        )
+        with self.assertRaises(ValueError):
+            normalize_server("192.168.31.124")
+        with self.assertRaises(ValueError):
+            normalize_server("192.168.31.124:70000")
 
 
 if __name__ == "__main__":

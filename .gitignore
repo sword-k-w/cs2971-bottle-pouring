@@ -6,3 +6,7 @@ x2robot_sdk-2.0.0-cp313-cp313-manylinux_2_35_x86_64.whl
 x2robot-1.1.2-py3-none-any.whl
 .gitignore
 docs/system-design.md
+exp/__pycache__
+exp/.venv
+pouring/__pycache__
+pouring/tests/__pycache__

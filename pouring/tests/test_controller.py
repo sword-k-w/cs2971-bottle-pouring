@@ -37,6 +37,18 @@ class FakeRobot:
         self.events.append(("clear", None))
 
 
+class FakePlanner:
+    def __init__(self, profile):
+        self.profile = profile
+        self.deltas = []
+
+    def profile_for(self, level):
+        return self.profile
+
+    def observe(self, poured_delta_ml):
+        self.deltas.append(poured_delta_ml)
+
+
 class PouringControllerTests(unittest.TestCase):
     def make_controller(self, readings, **overrides):
         robot = FakeRobot()
@@ -102,6 +114,21 @@ class PouringControllerTests(unittest.TestCase):
         controller, _ = self.make_controller([])
         with self.assertRaises(ValueError):
             controller.run(51.0)
+
+    def test_reports_measured_pulse_delta_to_adaptive_planner(self):
+        robot = FakeRobot()
+        profile = PouringConfig().profiles[PourLevel.FINE]
+        planner = FakePlanner(profile)
+        controller = PouringController(
+            robot,
+            FakeVolumeSource([VolumeReading("ok", 10.0), VolumeReading("ok", 11.0)]),
+            PouringConfig(settle_s=0.0),
+            profile_planner=planner,
+            sleep=lambda _: None,
+            log=lambda _: None,
+        )
+        controller.run(11.5)
+        self.assertEqual(planner.deltas, [1.0])
 
 
 if __name__ == "__main__":

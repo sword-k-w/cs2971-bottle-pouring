@@ -80,6 +80,12 @@ class RobotPourer(Protocol):
     def clear_action_queue(self) -> None: ...
 
 
+class PourProfilePlanner(Protocol):
+    def profile_for(self, level: PourLevel) -> PourProfile: ...
+
+    def observe(self, poured_delta_ml: float) -> None: ...
+
+
 @dataclass(frozen=True)
 class PouringResult:
     target_ml: float
@@ -99,12 +105,14 @@ class PouringController:
         volume_source: VolumeSource,
         config: PouringConfig | None = None,
         *,
+        profile_planner: PourProfilePlanner | None = None,
         sleep: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = print,
     ) -> None:
         self.robot = robot
         self.volume_source = volume_source
         self.config = config or PouringConfig()
+        self.profile_planner = profile_planner
         self.sleep = sleep
         self.log = log
 
@@ -116,6 +124,7 @@ class PouringController:
         unreadable_retries = 0
         last_volume = 0.0
         readings: list[float] = []
+        pending_pulse_baseline: float | None = None
 
         self.robot.return_upright()
 
@@ -163,6 +172,15 @@ class PouringController:
                     continue
                 last_volume = max(last_volume, current_volume)
                 readings.append(current_volume)
+                if pending_pulse_baseline is not None and self.profile_planner is not None:
+                    poured_delta = max(0.0, current_volume - pending_pulse_baseline)
+                    try:
+                        self.profile_planner.observe(poured_delta)
+                    except RuntimeError as exc:
+                        self._safe_hold()
+                        raise PouringError(str(exc)) from exc
+                    self.log(f"last pulse delta: {poured_delta:.2f} mL")
+                    pending_pulse_baseline = None
             else:
                 self._safe_hold()
                 raise PouringError(f"unsupported reading: {reading}")
@@ -181,7 +199,11 @@ class PouringController:
                 break
 
             level = self._select_level(remaining)
-            profile = self.config.profiles[level]
+            profile = (
+                self.profile_planner.profile_for(level)
+                if self.profile_planner is not None
+                else self.config.profiles[level]
+            )
             self.log(
                 f"pulse {pulse_count + 1}: {level.value}, "
                 f"remaining={remaining:.1f} mL, angle={profile.angle_deg:.1f} deg, "
@@ -189,6 +211,7 @@ class PouringController:
             )
             self.robot.pour_pulse(profile)
             self.robot.return_upright()
+            pending_pulse_baseline = current_volume
             pulse_count += 1
 
         self._safe_hold()
