@@ -9,8 +9,20 @@ from uuid import uuid4
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.trajectory_executor import TrajectoryExecutor
 from controller.examples.volume_example import DemoReader
-from controller.interfaces import PourController, PourExecutor, VolumeReader
-from controller.types import MotionResult, PourReady, PourResult, PourState, Task, VolumeReading
+from controller.interfaces import (
+    PourController,
+    PourExecutor,
+    PourStopError,
+    VolumeReader,
+)
+from controller.types import (
+    MotionResult,
+    PourReady,
+    PourResult,
+    PourState,
+    Task,
+    VolumeReading,
+)
 
 
 class DemoExecutor:
@@ -64,6 +76,14 @@ class DemoExecutor:
             self.robot.stop()
 
 
+def _stop_failed_pour(executor: PourExecutor, failure: PourResult) -> PourResult:
+    try:
+        executor.stop()
+    except Exception as exc:
+        raise PourStopError(failure, exc) from exc
+    return failure
+
+
 @dataclass
 class DemoPour:
     """Fixed inputs demonstrate sequencing only. The demo starts with a known empty cylinder."""
@@ -110,20 +130,20 @@ class DemoPour:
             state = executor.get_state()
             if (state.upright is not True or state.angle_deg != 0
                     or state.grip_verified is not True or state.base_stopped is not True):
-                executor.stop()
-                return PourResult(False, task.target_ml, None, attempts, "hold_changed")
+                failure = PourResult(False, task.target_ml, None, attempts, "hold_changed")
+                return _stop_failed_pour(executor, failure)
             if not needs_read:
                 # Arbitrary mock values, never robot targets.
                 angle = angles[attempts]
                 attempts += 1
                 tilt = executor.tilt_to(angle_deg=angle, speed_deg_s=1.0)
                 if not tilt.success:
-                    executor.stop()
-                    return PourResult(False, task.target_ml, None, attempts, tilt.error)
+                    failure = PourResult(False, task.target_ml, None, attempts, tilt.error)
+                    return _stop_failed_pour(executor, failure)
                 back = executor.return_upright()
                 if not back.success or back.state is None or back.state.upright is not True:
-                    executor.stop()
-                    return PourResult(False, task.target_ml, None, attempts, back.error or "not_upright")
+                    failure = PourResult(False, task.target_ml, None, attempts, back.error or "not_upright")
+                    return _stop_failed_pour(executor, failure)
                 if self.progress:
                     self.progress(f"upright attempt={attempts}")
                 if self.settle_s:

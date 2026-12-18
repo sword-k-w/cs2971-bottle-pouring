@@ -1,6 +1,11 @@
 # 公共机器人接口
 
-使用 Python 3.10+ 标准库即可运行 [MockRobot](mock.py)、[ControlManager](control.py) 和离线示例。运行目录为仓库根目录。默认总控命令仍使用 [MockSession](../controller/adapters/session.py)，下列示例使用独立的设备模拟会话。
+使用 Python 3.10+ 标准库即可运行 [MockRobot](mock.py)、[ControlManager](control.py) 和离线示例。运行目录为仓库根目录。[离线总控](../controller/adapters/mock.py)与单模块示例均使用 `MockRobot`。每次完整任务创建一个新会话。
+
+```bash
+python -m controller.run --color blue --target-ml 40
+python -m controller.examples.robot_task
+```
 
 ## 单模块联调
 
@@ -38,7 +43,7 @@ assert runtime.stop(reason="example_complete").confirmed
 
 ### 运行规则与模拟范围
 
-1. 按 `grasp() → handoff(...) → reset() → finish()` 移交控制。倾倒可经 `pause()` 转入 `resume()` 或直接 `reset()`。每次切换撤销旧对象及其请求。模拟交接要求本次采集、指定侧夹爪接触、底盘停稳及工具局部 +Z 轴竖直。任务侧另行验证交接数据。模拟归位结束要求持瓶侧已释放。
+1. 按 `grasp() → handoff(...) → reset() → finish()` 移交控制。倾倒可经 `pause()` 转入 `resume()` 或直接 `reset()`。每次切换撤销旧对象及其请求。模拟动作下发前复查整机健康、各设备停稳和底盘未导航。单瓶抓取闭爪前要求双爪均无接触。模拟交接要求本次采集、指定侧夹爪接触、整机停稳及工具局部 +Z 轴竖直。任务侧另行验证交接数据。模拟归位结束要求持瓶侧已释放。
 2. [样例工厂](fixtures.py)提供双臂状态和 2×2 合成帧，来源为 `head_rgb`、`head_depth`、`left_wrist_rgb` 和 `right_wrist_rgb`。可向 `MockRobot(initial=..., frames=...)` 传入自定义数据。每次采集分配唯一编号，按模拟时钟重采样。缺少必需帧时不发布，缺少可选帧时返回警告。
 3. 从新观测创建一次性上下文。预检不消耗请求，正式提交会消耗。下发后重新采集才能进行下一次运动。模拟器只更新终点，轨迹时间用于预算检查，不实际等待。关节和工具位姿分别记录，改变其中一个不会推算另一个。升降和底盘也不联动更新场景。模拟器不提供正逆运动学、路径碰撞、夹持力、液流或硬件安全验证。
 4. 测试可注入 `clock` 控制时限，使用 `on_dispatch` 在模拟下发与完成之间插入停止、并发请求或异常。回调在调用线程中运行，应自行限制等待时间。传入 `unconfirmed=("right_arm",)` 可模拟右臂停止未确认。管理侧重复停止返回原记录，阶段接口将未确认转换为 `StopUnconfirmed`。
@@ -53,8 +58,9 @@ assert runtime.stop(reason="example_complete").confirmed
 | `ArmRobot` | 倾倒执行器 | 继承查询能力，增加动作上下文、机械臂预检和轨迹执行。后端须限制为当前持瓶臂 |
 | `Robot` | 抓取、归位 | 增加夹爪、升降、底盘和云台动作。具体允许的动作由阶段和现场条件决定 |
 | `RobotRuntime` | 会话管理方、安全监督 | 设备动作状态与独立整机停止接口，返回分设备确认结果 |
+| `StagedRuntime` | 总控的 [RuntimeSession](../controller/adapters/runtime_session.py) | 扩展 `RobotRuntime`，管理会话身份、阶段、交接和设备授权 |
 
-这些协议约束调用方可见的方法。后端仍须在下发前验证真实权限、时限、观测和现场反馈。完整总控的阶段切换仍由 `TaskSession` 管理。[StageSession](../controller/adapters/stage.py) 只核对已采集的帧，兼容旧的 `publish_observation` 方法，设备协议不允许任务模块直接发布帧。
+这些协议约束调用方可见的方法。后端仍须在下发前验证真实权限、时限、观测和现场反馈。每次切换阶段都会撤销原设备接口，暂停后恢复也需要重新创建执行器。[StageSession](../controller/adapters/stage.py) 通过 `RobotView.confirms_observation()` 核对最新帧的授权代次，兼容旧的 `publish_observation` 方法，设备协议不允许任务模块直接发布帧。
 
 ## 离线构造轨迹
 

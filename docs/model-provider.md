@@ -132,4 +132,4 @@ python -m controller.examples.model_check --endpoint "$endpoint"
 | `InvalidModelOutput` | 丢弃本轮输出。由模块决定是否重新观测或结束任务 |
 | `ModelError` | 上述异常的基类，也用于服务拒绝请求、轮次失败和协议错误 |
 
-超时和断连后不会自动重发。模块可以捕获 `ModelError` 并返回带原因的失败结果，也可以交由总控统一处理。无效调用参数、错误的 Schema 或缺失文件可分别抛出 `ValueError` 或 `OSError`。Mock 支持在回复序列中放入原始文本和异常对象，例如 `MockProvider([ModelTimeout("timeout")])`。其会话仅保存在当前实例中，回复按调用顺序分配。
+超时和断连后不会自动重发。模块可以捕获 `ModelError` 并返回带原因的失败结果，也可以交由总控统一处理。无效调用参数、错误的 Schema 或缺失文件可分别抛出 `ValueError` 或 `OSError`。Mock 支持在回复序列中放入原始文本和异常对象，例如 `MockProvider([ModelTimeout("timeout")])`。其会话仅保存在当前实例中，回复按调用顺序分配。序列也可包含接收 `MockRequest` 并返回 JSON 对象的函数。返回值沿用相同的格式校验。[模拟抓取示例](../controller/examples/robot_grasp.py)按当前请求生成回复，保留请求编号。

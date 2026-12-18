@@ -1,14 +1,26 @@
 """Offline sequencing, handoff isolation and stop behavior."""
 
-from dataclasses import replace
 import unittest
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import PropertyMock, patch
 
+from controller.adapters.grasp import GraspAdapter
 from controller.adapters.mock import build_mock_controller
-from controller.examples.grasp_example import DemoGrasp, DemoSession
-from controller.examples.pour_example import DemoExecutor
+from controller.adapters.stage import StageSession
+from controller.examples.module_fixtures import prepare_pour
+from controller.examples.robot_reset import ExampleReset
+from controller.examples.trajectory_executor import TrajectoryExecutor
 from controller.state_machine import TaskLog, TaskState
-from controller.types import GraspResult, PourReady, PourResult, PourState, ResetResult, Task
+from controller.types import (
+    GraspResult,
+    PourReady,
+    PourResult,
+    PourState,
+    ResetResult,
+    Task,
+)
+from robot.interfaces import ArmRobot
+from robot.mock import MockRobot
 
 
 class TaskControllerTests(unittest.TestCase):
@@ -19,14 +31,14 @@ class TaskControllerTests(unittest.TestCase):
             {"status": "unreadable"},
             {"status": "ok", "volume_ml": 40},
         ])
-        robot = self.controller.robot
-        assert isinstance(robot, DemoSession)
-        self.robot = robot
+        self.robot = self.controller.robot
 
     def test_complete_task_uses_one_session_and_reports_progress(self) -> None:
-        with patch.object(self.controller.reset, "run", wraps=self.controller.reset.run) as reset:
+        with patch.object(ExampleReset, "run", autospec=True, side_effect=ExampleReset.run) as reset:
             result = self.controller.run(self.task, initial_volume_ml=0)
-        reset.assert_called_once_with(self.robot)
+        reset.assert_called_once()
+        self.assertIsInstance(reset.call_args.args[1], StageSession)
+        self.assertEqual(reset.call_args.args[1].phase, "reset")
         self.assertTrue(result.success)
         self.assertEqual(result.pour, PourResult(True, 40, 40, 2))
         self.assertEqual(result.reset, ResetResult(True))
@@ -36,7 +48,7 @@ class TaskControllerTests(unittest.TestCase):
         )
         self.assertIn("grip_verified", [e.progress for e in result.events])
         self.assertEqual(sum((e.progress or "").startswith("reading ") for e in result.events), 3)
-        self.assertFalse(self.robot.stopped)
+        self.assertEqual(self.robot.phase, "finished")
         with self.assertRaises(RuntimeError):
             self.controller.run(self.task, initial_volume_ml=0)
 
@@ -53,49 +65,39 @@ class TaskControllerTests(unittest.TestCase):
         for target, initial, live in (
             (40, 0, True), (40, None, False), (40, 5, False), (4, 0, False), (51, 0, False),
         ):
-            controller = build_mock_controller([])
-            robot = controller.robot
-            assert isinstance(robot, DemoSession)
-            if live:
-                robot.mode = "live"
+            runtime = MockRobot()
+            controller = build_mock_controller([], runtime=runtime)
             with self.subTest(target=target, initial=initial, live=live), \
-                    patch.object(controller.grasp, "run") as grasp:
+                    patch.object(runtime, "mode", "live" if live else "mock"), \
+                    patch.object(controller, "grasp_factory") as grasp:
                 result = controller.run(Task("blue", target), initial_volume_ml=initial)
                 self.assertEqual(result.failed_at, TaskState.INITIALIZING)
                 grasp.assert_not_called()
-                self.assertFalse(robot.stopped)
+                self.assertEqual(runtime.phase, "grasp")
 
     def test_failed_grasp_stops_before_binding(self) -> None:
-        with patch.object(self.controller.grasp, "run", return_value=GraspResult(False, error="lost")), \
+        with patch.object(GraspAdapter, "run", return_value=GraspResult(False, error="lost")), \
                 patch.object(self.controller, "executor_factory") as bind:
             result = self.controller.run(self.task, initial_volume_ml=0)
         bind.assert_not_called()
         self.assertEqual(result.failed_at, TaskState.GRASPING)
         self.assertEqual(result.error, "lost")
-        self.assertTrue(self.robot.stopped)
+        self.assertEqual(self.robot.phase, "stopped")
 
     def test_other_session_cannot_supply_both_snapshot_and_executor(self) -> None:
-        other = DemoSession(session_id="previous-session")
-
-        def wrong_session(*args: object) -> GraspResult:
-            grasp = DemoGrasp().run(self.task, other)
-            assert other.observation_id is not None
-            self.robot.publish_observation(other.observation_id, phase="grasp", handoff_id=None)
-            return grasp
-
-        with patch.object(self.controller.grasp, "run", side_effect=wrong_session), \
+        _, _, other = prepare_pour(self.task)
+        with patch.object(GraspAdapter, "run", return_value=GraspResult(True, other)), \
                 patch.object(self.controller, "executor_factory") as bind:
             result = self.controller.run(self.task, initial_volume_ml=0)
         self.assertEqual(result.failed_at, TaskState.VALIDATING)
         self.assertEqual(result.error, "handoff_session_mismatch")
         bind.assert_not_called()
-        self.assertTrue(self.robot.stopped)
+        self.assertEqual(self.robot.phase, "stopped")
 
     def test_executor_bound_to_another_observation_is_rejected(self) -> None:
-        def bind_other(robot: object, ready: PourReady) -> DemoExecutor:
-            executor = DemoExecutor(ready, self.robot)
-            executor.ready = replace(ready, robot=replace(ready.robot, observation_id="other"))
-            return executor
+        def bind_other(devices: ArmRobot, ready: PourReady) -> TrajectoryExecutor:
+            other = replace(ready, robot=replace(ready.robot, observation_id="other"))
+            return TrajectoryExecutor(devices, other)
 
         self.controller.executor_factory = bind_other
         with patch.object(self.controller.pour, "run") as pour:
@@ -104,51 +106,54 @@ class TaskControllerTests(unittest.TestCase):
         pour.assert_not_called()
 
     def test_changed_session_after_pouring_blocks_reset(self) -> None:
-        def switch_session(*args: object) -> PourResult:
-            self.robot.session_id = "another-session"
-            return PourResult(True, 40, 40, 1)
+        with patch.object(MockRobot, "session_id", new_callable=PropertyMock,
+                          return_value=self.robot.session_id) as identity:
+            def switch_session(*args: object) -> PourResult:
+                identity.return_value = "another-session"
+                return PourResult(True, 40, 40, 1)
 
-        with patch.object(self.controller.pour, "run", side_effect=switch_session), \
-                patch.object(self.controller.reset, "run") as reset:
-            result = self.controller.run(self.task, initial_volume_ml=0)
+            with patch.object(self.controller.pour, "run", side_effect=switch_session), \
+                    patch.object(self.controller, "reset_factory") as reset:
+                result = self.controller.run(self.task, initial_volume_ml=0)
         self.assertEqual(result.error, "session_mismatch")
-        self.assertTrue(self.robot.stopped)
+        self.assertEqual(self.robot.phase, "stopped")
         reset.assert_not_called()
 
     def test_stale_observation_wrong_color_mode_or_geometry_prevents_pouring(self) -> None:
         for fault in ("replayed", "superseded", "color", "mode", "height", "clearance"):
-            controller = build_mock_controller([])
-            robot = controller.robot
-            assert isinstance(robot, DemoSession)
-            robot.publish_observation("previous", phase="grasp", handoff_id=None)
-            original = controller.grasp.run
+            with self.subTest(fault=fault):
+                self._check_invalid_grasp(fault)
 
-            def bad_grasp(*args: object) -> GraspResult:
-                ready = original(self.task, robot).ready
-                assert ready is not None
-                if fault == "replayed":
-                    robot.publish_observation("previous", phase="grasp", handoff_id=None)
-                    ready = replace(ready, robot=replace(ready.robot, observation_id="previous"))
-                elif fault == "superseded":
-                    robot.publish_observation("newer", phase="grasp", handoff_id=None)
-                elif fault == "color":
-                    ready = replace(ready, bottle=replace(ready.bottle, color="red"))
-                elif fault == "mode":
-                    ready = replace(ready, robot=replace(ready.robot, mode="live"))
-                else:
-                    rim = (0.5, 0.0, 1.1) if fault == "height" else (0.5, 0.1, 0.97)
-                    ready = replace(ready, cylinder=replace(ready.cylinder, rim_xyz_m=rim))
-                return GraspResult(True, ready)
+    def _check_invalid_grasp(self, fault: str) -> None:
+        controller = build_mock_controller([])
+        robot = controller.robot
+        original = GraspAdapter.run
 
-            with self.subTest(fault=fault), patch.object(controller.grasp, "run", side_effect=bad_grasp), \
-                    patch.object(controller.pour, "run") as pour:
-                result = controller.run(self.task, initial_volume_ml=0)
-                self.assertEqual(result.failed_at, TaskState.VALIDATING)
-                self.assertTrue(robot.stopped)
-                pour.assert_not_called()
+        def bad_grasp(adapter: GraspAdapter, task: Task, stage: StageSession) -> GraspResult:
+            ready = original(adapter, task, stage).ready
+            assert ready is not None
+            if fault == "replayed":
+                ready = replace(ready, robot=replace(ready.robot, observation_id="previous"))
+            elif fault == "superseded":
+                stage.view.get_observation(required=(), timeout_s=1)
+            elif fault == "color":
+                ready = replace(ready, bottle=replace(ready.bottle, color="red"))
+            elif fault == "mode":
+                ready = replace(ready, robot=replace(ready.robot, mode="live"))
+            else:
+                rim = (0.5, 0.0, 1.1) if fault == "height" else (0.5, 0.1, 0.97)
+                ready = replace(ready, cylinder=replace(ready.cylinder, rim_xyz_m=rim))
+            return GraspResult(True, ready)
+
+        with patch.object(GraspAdapter, "run", autospec=True, side_effect=bad_grasp), \
+                patch.object(controller.pour, "run") as pour:
+            result = controller.run(self.task, initial_volume_ml=0)
+            self.assertEqual(result.failed_at, TaskState.VALIDATING)
+            self.assertEqual(robot.phase, "stopped")
+            pour.assert_not_called()
 
     def test_unverified_hold_before_pour(self) -> None:
-        with patch.object(DemoExecutor, "get_state", return_value=PourState(0, True, False, True)), \
+        with patch.object(TrajectoryExecutor, "get_state", return_value=PourState(0, True, False, True)), \
                 patch.object(self.controller.pour, "run") as pour:
             result = self.controller.run(self.task, initial_volume_ml=0)
         self.assertEqual(result.failed_at, TaskState.VALIDATING)
@@ -162,8 +167,8 @@ class TaskControllerTests(unittest.TestCase):
             controller = build_mock_controller([])
             with self.subTest(feedback=feedback), \
                     patch.object(controller.pour, "run", return_value=PourResult(True, 40, 40, 1)), \
-                    patch.object(DemoExecutor, "get_state", side_effect=[upright, feedback]), \
-                    patch.object(controller.reset, "run") as reset:
+                    patch.object(TrajectoryExecutor, "get_state", side_effect=[upright, feedback]), \
+                    patch.object(controller, "reset_factory") as reset:
                 result = controller.run(self.task, initial_volume_ml=0)
                 self.assertEqual(result.failed_at, TaskState.POURING)
                 self.assertEqual(result.after_pour, feedback)
@@ -176,7 +181,7 @@ class TaskControllerTests(unittest.TestCase):
             controller = build_mock_controller([])
             with self.subTest(outcome=outcome), \
                     patch.object(controller.pour, "run", return_value=outcome) as pour, \
-                    patch.object(controller.reset, "run") as reset:
+                    patch.object(controller, "reset_factory") as reset:
                 result = controller.run(self.task, initial_volume_ml=0)
                 self.assertEqual(result.failed_at, TaskState.POURING)
                 self.assertEqual(result.pour, outcome)
@@ -186,7 +191,7 @@ class TaskControllerTests(unittest.TestCase):
     def test_timeout_and_stop_failure_are_both_preserved(self) -> None:
         with patch.object(self.controller.pour, "run", side_effect=TimeoutError("no feedback")) as pour, \
                 patch.object(self.robot, "stop", side_effect=OSError("offline")) as stop, \
-                patch.object(self.controller.reset, "run") as reset:
+                patch.object(self.controller, "reset_factory") as reset:
             result = self.controller.run(self.task, initial_volume_ml=0)
         self.assertEqual(result.error, "no feedback")
         self.assertEqual(result.stop_error, "OSError: offline")
@@ -199,13 +204,15 @@ class TaskControllerTests(unittest.TestCase):
 
     def test_reset_failure_preserves_pour_and_stops(self) -> None:
         failed = ResetResult(False, "reset_blocked")
-        with patch.object(self.controller.reset, "run", return_value=failed) as reset:
+        with patch.object(ExampleReset, "run", autospec=True, return_value=failed) as reset:
             result = self.controller.run(self.task, initial_volume_ml=0)
-        reset.assert_called_once_with(self.robot)
+        reset.assert_called_once()
+        self.assertIsInstance(reset.call_args.args[1], StageSession)
+        self.assertEqual(reset.call_args.args[1].phase, "reset")
         self.assertEqual(result.failed_at, TaskState.RETURNING)
         self.assertEqual(result.pour, PourResult(True, 40, 40, 2))
         self.assertEqual(result.reset, failed)
-        self.assertTrue(self.robot.stopped)
+        self.assertEqual(self.robot.phase, "stopped")
         self.assertFalse(result.success)
         with self.assertRaises(RuntimeError):
             self.controller.run(self.task, initial_volume_ml=0)

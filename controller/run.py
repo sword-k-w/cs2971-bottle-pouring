@@ -1,12 +1,14 @@
 """Run a simulated robot task with scripted readings or a phone camera bridge."""
 
 import argparse
-from dataclasses import asdict
 import json
+import sys
+from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
-import sys
 from typing import get_args
+
+from robot.results import StopResult
 
 from .adapters.mock import build_mock_controller
 from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
@@ -57,10 +59,16 @@ def _prompt(pour: PourResult) -> OperatorAction:
             return choices[choice]
 
 
-def _save(result: TaskResult, path: Path, volume_source: str) -> None:
+def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult | None) -> None:
     record = dict(asdict(result), success=result.success, completed=result.completed,
                   goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0,
-                  volume_source=volume_source)
+                  volume_source=volume_source, stop=None)
+    if stop is not None:
+        record["stop"] = {
+            "session_id": stop.session_id, "reason": stop.reason, "scope": stop.scope,
+            "request_id": stop.request_id, "confirmed": stop.confirmed,
+            "devices": {name: asdict(device) for name, device in stop.devices.items()},
+        }
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
@@ -124,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.stop_error:
             print(f"Stop request failed: {result.stop_error}", file=sys.stderr)
         try:
-            _save(result, args.log, volume_source)
+            _save(result, args.log, volume_source, controller.robot.stop_result)
         except OSError as exc:
             print(f"Could not save task log: {exc}", file=sys.stderr)
             return 1

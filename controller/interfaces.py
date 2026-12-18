@@ -4,8 +4,18 @@ from typing import Any, Protocol, TypedDict, runtime_checkable
 
 from .models import ModelProvider as ModelProvider
 from .types import (
-    Color, GraspResult, Mode, MotionResult, PourReady, PourResult, PourState, ResetResult,
-    SessionPhase, Task, Vector3, VolumeReading,
+    Color,
+    GraspResult,
+    Mode,
+    MotionResult,
+    PourReady,
+    PourResult,
+    PourState,
+    ResetResult,
+    SessionPhase,
+    Task,
+    Vector3,
+    VolumeReading,
 )
 
 
@@ -31,7 +41,7 @@ class RobotSession(Protocol):
     def publish_observation(
         self, observation_id: str, *, phase: SessionPhase, handoff_id: str | None,
     ) -> None:
-        """Publish a new frame from the current phase and handoff only."""
+        """Confirm the latest frame in a staged session. Legacy examples publish it here."""
         ...
 
     def stop(self) -> None:
@@ -100,11 +110,17 @@ class GraspBackend(Protocol):
         ...
 
 
-class PourExecutor(Protocol):
-    """Bound to one handoff and its existing robot session."""
+class HoldMonitor(Protocol):
+    """Read current hold feedback for one handoff without requesting motion."""
 
     @property
     def ready(self) -> PourReady: ...
+
+    def get_state(self) -> PourState: ...
+
+
+class PourExecutor(HoldMonitor, Protocol):
+    """Bound to one handoff and its existing robot session."""
 
     # TODO(张恩同) 在倾倒模块注入 ArmRobot 与 PourReady，完成对准、瓶口补偿和轨迹规划。
     # 将瓶身绝对倾角转换为持瓶臂轨迹，依据实测反馈报告姿态，每轮只回正一次。
@@ -116,8 +132,6 @@ class PourExecutor(Protocol):
         """Return to the verified reference and check the measured state."""
         ...
 
-    def get_state(self) -> PourState: ...
-
     def stop(self) -> None:
         """Request a stop. This does not imply a return to upright."""
         ...
@@ -127,6 +141,17 @@ class VolumeReader(Protocol):
     def read(self) -> VolumeReading:
         """Read a new sample, mapping transport failures to status 'error'."""
         ...
+
+
+class PourStopError(RuntimeError):
+    """A failed pour whose immediate stop request also failed."""
+
+    def __init__(self, result: PourResult, stop_error: Exception) -> None:
+        if result.success or result.issue is not None:
+            raise ValueError("Expected a terminal pour failure")
+        super().__init__(result.error)
+        self.result = result
+        self.stop_error = stop_error
 
 
 class PourController(Protocol):
