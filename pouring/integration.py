@@ -238,6 +238,7 @@ class AdaptivePourController:
                     issue="reading_unavailable", last_known_ml=last_known,
                 )
             if reading.status in ("above_range", "below_range"):
+                executor.stop()
                 return PourResult(
                     False, task.target_ml, None, attempts, reading.status,
                     issue="goal_unreached", last_known_ml=last_known,
@@ -248,9 +249,11 @@ class AdaptivePourController:
             if measured == task.target_ml:
                 return PourResult(True, task.target_ml, measured, attempts)
             if measured > task.target_ml:
+                executor.stop()
                 return PourResult(False, task.target_ml, measured, attempts, "overshoot",
                                   issue="goal_unreached", last_known_ml=last_known)
             if measured < last_known:
+                executor.stop()
                 return PourResult(False, task.target_ml, measured, attempts,
                                   "non_monotonic_reading", issue="goal_unreached",
                                   last_known_ml=last_known)

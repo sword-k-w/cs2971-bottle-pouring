@@ -39,6 +39,13 @@ class FakeVlaBackend:
 
 
 class AdaptivePourControllerTests(unittest.TestCase):
+    def fresh_executor(self):
+        session = DemoSession()
+        ready = DemoGrasp().run(self.task, session).ready
+        assert ready is not None
+        session.transfer(ready, "pour")
+        return session, ready, DemoExecutor(ready, session)
+
     def setUp(self):
         self.task = Task("blue", 40.0)
         self.session = DemoSession()
@@ -86,6 +93,36 @@ class AdaptivePourControllerTests(unittest.TestCase):
         result = self.policy.run(self.task, self.ready, self.executor, reader)
         self.assertEqual(result.error, "tracking_lost")
         reader.read.assert_not_called()
+
+    def test_overshoot_is_goal_failure_not_reading_failure(self):
+        result = self.policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([{"status": "ok", "volume_ml": 41.0}]),
+        )
+        self.assertEqual(result.error, "overshoot")
+        self.assertEqual(result.issue, "goal_unreached")
+
+    def test_range_statuses_stop_without_reusing_history(self):
+        for status in ("above_range", "below_range"):
+            with self.subTest(status=status):
+                _session, ready, executor = self.fresh_executor()
+                result = self.policy.run(
+                    self.task, ready, executor, DemoReader([{"status": status}]),
+                )
+                self.assertEqual(result.error, status)
+                self.assertEqual(result.issue, "goal_unreached")
+                self.assertTrue(executor.stopped)
+
+    def test_decreasing_reading_stops(self):
+        result = self.policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([
+                {"status": "ok", "volume_ml": 20.0},
+                {"status": "ok", "volume_ml": 19.0},
+            ]),
+        )
+        self.assertEqual(result.error, "non_monotonic_reading")
+        self.assertEqual(result.issue, "goal_unreached")
 
     def test_hold_loss_stops(self):
         self.session.state = replace(self.session.state, grip_verified=False)

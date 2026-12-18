@@ -140,3 +140,52 @@ class SourceLevelAnglePlanner:
         """Advance onset search from a visual liquid-flow decision."""
         self.observe(self.detectable_delta_ml if detected else 0.0)
 
+
+class FixedStartAnglePlanner:
+    """Search visually from a configured conservative angle without a level estimate."""
+
+    def __init__(self, start_deg: float = 20.0, step_deg: float = 1.0,
+                 max_angle_deg: float = 35.0) -> None:
+        if not (0 < start_deg <= max_angle_deg and step_deg > 0):
+            raise ValueError("invalid fixed angle search")
+        self.search_base_deg = float(start_deg)
+        self.search_step_deg = float(step_deg)
+        self.max_angle_deg = float(max_angle_deg)
+        self.onset_confirmed = False
+        self._bound_profiles: dict[PourLevel, PourProfile] | None = None
+        self._base_profiles: dict[PourLevel, PourProfile] | None = None
+
+    def probe_profile(self, template: PourProfile) -> PourProfile:
+        return PourProfile(self.search_base_deg, template.hold_s, template.motion_s)
+
+    def observe_flow(self, detected: bool) -> None:
+        if detected:
+            self.onset_confirmed = True
+            self._refresh_formal_profiles()
+            return
+        next_angle = self.search_base_deg + self.search_step_deg
+        if next_angle > self.max_angle_deg:
+            raise RuntimeError("maximum safe adaptive angle reached without visible flow")
+        self.search_base_deg = next_angle
+
+    def formal_profiles(self, base: dict[PourLevel, PourProfile]) -> dict[PourLevel, PourProfile]:
+        """Keep formal pulses at or above the discovered onset-search starting point."""
+        self._base_profiles = dict(base)
+        self._bound_profiles = {}
+        self._refresh_formal_profiles()
+        return self._bound_profiles
+
+    def _refresh_formal_profiles(self) -> None:
+        if self._bound_profiles is None or self._base_profiles is None:
+            return
+        offsets = {PourLevel.FINE: 0.0, PourLevel.MEDIUM: 1.0, PourLevel.COARSE: 2.0}
+        self._bound_profiles.clear()
+        self._bound_profiles.update({
+            level: PourProfile(
+                min(self.max_angle_deg, self.search_base_deg + offsets[level]),
+                profile.hold_s,
+                profile.motion_s,
+            )
+            for level, profile in self._base_profiles.items()
+        })
+

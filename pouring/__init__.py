@@ -31,6 +31,7 @@ from .integration import (
 )
 from .vla_wall_oss import WallOssApiClient, WallOssError, WallOssVlaBackend
 from .x2_wall_oss import X2WallOssRuntime
+from .arm_executor import ArmRobotPourExecutor
 
 __all__ = [
     "PourLevel",
@@ -61,4 +62,5 @@ __all__ = [
     "WallOssError",
     "WallOssVlaBackend",
     "X2WallOssRuntime",
+    "ArmRobotPourExecutor",
 ]

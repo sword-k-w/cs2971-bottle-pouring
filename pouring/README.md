@@ -1,5 +1,7 @@
 # 第一版定量倾倒控制
 
+真机分阶段测试和验收流程见 [`docs/real-robot-pouring-test.md`](../docs/real-robot-pouring-test.md)。
+
 本模块采用混合闭环：VLA可用于回正状态下的小范围预倾倒姿态修正；机械臂随后执行受限短试流，由顶部相机验证液流是否进入量筒。正式定量倾倒仍由确定性的J6脉冲、回正、静置和量筒读数闭环完成。
 
 VLA不能自行宣布对准成功，也不负责决定最终液量。每次VLA修正后必须更新经实测反馈确认的直立参考姿态，并由`ExecutorFlowAligner`重新短试流验证。VLA后端需要实现`VlaMotionBackend.adjust_pour_pose()`；Wall-X或Dream的网络协议和动作播放仍由机器人侧适配器负责。
@@ -72,6 +74,45 @@ backend = WallOssVlaBackend(
 ```
 
 只读推理时把`execute`替换为`lambda chunk: print(chunk) or False`，不要调用`runtime.execute`。真机执行会临时切换到末端位姿模式，只控制`ready.arm`对应的持瓶臂，结束后恢复关节位置模式，并检查目标到位、夹爪未改变和另一臂未移动。
+
+### 统一真机CLI
+
+所有命令都从仓库根目录运行。先设置API key：
+
+```bash
+export WALL_OSS_API_KEY='...'
+```
+
+只采集真实观测，不调用模型、不运动：
+
+```bash
+exp/.venv/bin/python -m pouring.live_cli --arm right observe
+```
+
+真实观测加云端推理，只保存受限action、不运动：
+
+```bash
+exp/.venv/bin/python -m pouring.live_cli --arm right infer
+```
+
+空瓶单帧微调，需要在终端输入`MOVE`：
+
+```bash
+exp/.venv/bin/python -m pouring.live_cli --arm right adjust \
+  --error-x-mm 2 --error-y-mm -1 --execute-steps 1
+```
+
+从量筒上方附近开始执行统一闭环：
+
+```bash
+exp/.venv/bin/python -m pouring.live_cli --arm right pour \
+  --color blue --target-ml 20 \
+  --flow-url http://127.0.0.1:8445/read \
+  --volume-url http://127.0.0.1:8444/read \
+  --start-angle 20 --angle-step 1 --max-angle 35
+```
+
+`pour`默认从20度短试流，每次增加1度；检测到液流落在量筒外时调用WALL-OSS做不超过3毫米的单帧微调，然后重新试流验证。运动命令只适用于已经人工抓稳并大致移动到量筒上方的空瓶/封盖首测。
 
 ## 与统一 controller 的接口
 
