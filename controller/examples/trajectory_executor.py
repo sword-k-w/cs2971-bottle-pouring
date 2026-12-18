@@ -1,0 +1,68 @@
+"""Mock-only PourExecutor for the fixed left-arm fixture. No physical pour model."""
+
+from dataclasses import dataclass, replace
+from math import atan2, cos, degrees, isfinite, radians, sin
+
+from robot.feedback import RobotFeedback
+from robot.interfaces import ArmRobot
+from robot.trajectory import CartesianPoint, CartesianTrajectory
+
+from controller.adapters.stage import StageSession
+from controller.types import MotionResult, PourReady, PourState
+from controller.validation import validate_binding
+
+
+@dataclass(frozen=True)
+class TrajectoryExecutor:
+    devices: ArmRobot
+    ready: PourReady
+
+    def __post_init__(self) -> None:
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        if self.ready.arm != "left" or self.ready.bottle.axis_local != (0, 0, 1):
+            raise ValueError("unsupported_mock_geometry")
+
+    def _state(self, state: RobotFeedback) -> PourState:
+        # Only the mock's +X rotation about the pinch center is modeled.
+        pose = state.arms["left"].tcp_pose
+        x, y, z, w = pose.quaternion_xyzw
+        if y != 0 or z != 0:
+            raise ValueError("unsupported_mock_orientation")
+        angle = degrees(2 * atan2(x, w))
+        return PourState(angle, angle == 0, state.grippers["left"].contact == "CANDIDATE",
+                         state.base.is_moving is False and state.base.is_navigating is False)
+
+    def get_state(self) -> PourState:
+        return self._state(self.devices.get_state(timeout_s=1))
+
+    def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
+        if (not isfinite(angle_deg) or not 0 <= angle_deg <= 180
+                or not isfinite(speed_deg_s) or speed_deg_s <= 0):
+            return MotionResult(False, error="invalid_mock_tilt")
+        obs = self.devices.get_observation(required=(), timeout_s=1)
+        state = self._state(obs.state)
+        if not state.grip_verified or not state.base_stopped:
+            return MotionResult(False, error="mock_hold_changed")
+        ctx = self.devices.create_action_context(
+            observation_id=obs.observation_id, capture_seq=obs.capture_seq, timeout_s=30,
+        )
+        start = obs.state.arms["left"].tcp_pose
+        half = radians(angle_deg) / 2
+        end = replace(start, quaternion_xyzw=(sin(half), 0, 0, cos(half)))
+        duration = abs(angle_deg - state.angle_deg) / speed_deg_s
+        if duration == 0:
+            return MotionResult(True, state)
+        path = CartesianTrajectory("left", (CartesianPoint(0, start), CartesianPoint(duration, end)))
+        check = self.devices.arm.validate_trajectory(path, context=ctx)
+        if not check.valid:
+            return MotionResult(False, error=check.error.code if check.error else "invalid_path")
+        result = self.devices.arm.execute_trajectory(path, context=ctx)
+        if result.status != "SUCCEEDED":
+            return MotionResult(False, error=result.error.code if result.error else result.status)
+        return MotionResult(True, self.get_state())
+
+    def return_upright(self) -> MotionResult:
+        return self.tilt_to(0, 1)
+
+    def stop(self) -> None:
+        self.devices.stop()
