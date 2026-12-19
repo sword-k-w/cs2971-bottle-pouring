@@ -12,6 +12,7 @@ import grpc
 import numpy as np
 
 from common import connect_robot, decode_image, to_dict_safe
+from navigation.station_motion import ObservationMissing
 
 from grasp.x1_real_kinematics import (
     CALIB_DIR,
@@ -174,12 +175,15 @@ class X1RealGraspController:
         body = self.read_live_joints_and_body()
         frames = {}
         for k, msg in msgs.items():
-            arr = decode_image(msg)
+            try:
+                arr = decode_image(msg)
+            except cv2.error:
+                arr = None
             if arr is None:
                 if k.endswith("_wrist"):
                     warnings[k] = "Failed to decode wrist image"
                     continue
-                raise RuntimeError(f"Failed to decode camera {k}")
+                raise ObservationMissing(f"Failed to decode camera {k}")
             frames[k] = arr
             ext = ".png" if k == "head_depth" else ".jpg"
             write_image(f"{k}{ext}", arr)

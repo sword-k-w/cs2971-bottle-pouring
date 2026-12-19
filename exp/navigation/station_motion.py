@@ -2,12 +2,37 @@
 import numpy as np
 from scipy.spatial import cKDTree
 
-from grasp.x1_real_kinematics import pinch_pose
-from safety.official_enclosures import enclosures
+if __package__.startswith("exp."):
+    from ..grasp.x1_real_kinematics import pinch_pose, solve_arm_ik, validate_joint_path
+    from ..safety.official_enclosures import enclosures, finger_gap
+else:
+    from grasp.x1_real_kinematics import pinch_pose, solve_arm_ik, validate_joint_path
+    from safety.official_enclosures import enclosures, finger_gap
+
+SPARSE_RADIUS_M = .012
+SPARSE_MAX_POINTS = 4
 
 
 class Blocked(RuntimeError):
     """A rejected candidate before motion, suitable for replanning."""
+
+
+class ObservationMissing(Blocked):
+    """A fresh read, without issuing a command, may resolve this condition."""
+
+
+class SparseConflict(Blocked):
+    """A sparse depth return needs review before a stationary action."""
+
+
+def support_patch(points, center, radius, tolerance):
+    """Require distributed evidence at the surveyed height, in world coordinates."""
+    offset = points-center
+    patch = ((np.linalg.norm(offset[:, :2], axis=1) < 1.6*radius)
+             & (abs(offset[:, 2]) <= min(tolerance, .005)))
+    if patch.sum() < 3 or np.linalg.norm(np.ptp(offset[patch, :2], axis=0)) < radius:
+        return np.zeros(len(points), bool)
+    return patch
 
 
 def upright(body, payload):
@@ -23,7 +48,7 @@ def upright(body, payload):
 
 class Scene:
     """World-space observed surfaces and the inspected limits of the workspace."""
-    def __init__(self, points, bounds, cables=None):
+    def __init__(self, points, bounds, cables=None, *, contact=None):
         self.cables = cables
         self.points = np.asarray(points, float)
         self.bounds = np.asarray(bounds, float).reshape(2, 3)
@@ -31,6 +56,10 @@ class Scene:
                 or not np.isfinite(self.points).all() or not np.isfinite(self.bounds).all()
                 or np.any(self.bounds[0] >= self.bounds[1])):
             raise Blocked("Insufficient scene observations")
+        # An observed scene can consist entirely of intentional support contact.
+        # Still check workspace bounds and any explicit cylinders in this case.
+        if contact is not None:
+            self.points = self.points[~contact]
         self.tree = cKDTree(self.points)
 
     def clearance(self, shapes, pose, margin, *, moving=None):
@@ -57,8 +86,10 @@ class Scene:
             if orientation is None:
                 gaps = np.linalg.norm(local, axis=1)-half
             else:
-                d = abs(local @ R @ orientation)-half
+                local = local @ R @ orientation
+                d = abs(local)-half
                 gaps = np.linalg.norm(np.maximum(d, 0), axis=1)+np.minimum(d.max(axis=1), 0)
+                gaps = finger_gap(local, name, gaps)
             k = int(gaps.argmin())
             if gaps[k] < best[0]:
                 best = float(gaps[k]), name, self.points[ix[k]].tolist()
@@ -71,6 +102,7 @@ def check_path(scene, pose, states, payload, margin, record, moving=None, cylind
         upright(body, payload)
         shapes = enclosures(body, payload, scene.cables)
         gap, link, point = scene.clearance(shapes, pose, margin, moving=moving)
+        measured = True
         # Supplement depth for transparent objects. These cylinders are expressed
         # in chassis_base_link, as are the sampled bottle spheres.
         for x, y, radius, top in cylinders:
@@ -81,18 +113,21 @@ def check_path(scene, pose, states, payload, margin, record, moving=None, cylind
                 distance = float(np.hypot(radial, max(0., center[2]-top))-r)
                 if distance < gap:
                     gap, link, point = distance, name, [x, y, top]
+                    measured = False
         if gap < minimum:
             minimum = gap
         if gap < margin:
             record("candidate_conflict", link=link, point=point, step=i, gap=gap, margin=margin)
-            raise Blocked(f"Candidate conflict: {link} near {point}, gap {gap:.4f} m < {margin:.4f} m")
+            sparse = measured and scene.tree.query_ball_point(
+                point, SPARSE_RADIUS_M, return_length=True) <= SPARSE_MAX_POINTS
+            error = SparseConflict if sparse else Blocked
+            raise error(f"Candidate conflict: {link} near {point}, gap {gap:.4f} m < {margin:.4f} m")
     record("stationary_path_check", margin=margin, minimum=minimum if np.isfinite(minimum) else None)
 
 
 def cartesian_path(body, plan, scene, payload):
     """Interpolate from the current grasp, not a saved joint vector."""
     from scipy.spatial.transform import Rotation
-    from grasp.x1_real_kinematics import solve_arm_ik, validate_joint_path
     side = plan["arm"]
     seed = np.array(body["q_"+side])
     start, r0 = pinch_pose(side, seed, body["lift_m"])

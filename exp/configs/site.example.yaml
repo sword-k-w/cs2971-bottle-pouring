@@ -27,3 +27,19 @@ independent_stop_verified: false
 operator_present: false
 no_contact: false
 empty_grippers: false
+
+# Required for staged tasks and standalone live --gpt. All measurements must be from this setup and odometry.
+transfer:
+  source_edge_m: null       # [x_left,y_left,x_right,y_right] near long edge, odometry
+  destination_edge_m: null  # same ordering as seen from the intended docking side
+  source_size_m: null       # [long edge length, depth] of the source tray
+  cylinder_odom_m: null     # [rim_x,rim_y,rim_z,outer_radius] in metres
+  position_tol_m: null      # verified position tolerance for alignment and handoff
+  heading_tol_deg: null     # verified docking heading tolerance
+  measurement_basis: ""     # current survey, localization uncertainty and tolerance evidence
+
+  # Additional inputs for exp.staged.cycle.Transfer.astra. Never reuse demo coordinates.
+  staging_xy_m: null         # [x,y] measured staging footprint in odometry
+  transport_tcp_m: null      # [x,y,z] approved carry pose in chassis_base_link
+  destination_route: null    # ordered [x_m,y_m,yaw_rad] waypoints in odometry
+  source_route: null         # return waypoints, same coordinate frame

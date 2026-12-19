@@ -4,7 +4,10 @@ import json
 import cv2
 import numpy as np
 
-from grasp.x1_real_kinematics import HeadRGBDMapper
+if __package__.startswith("exp."):
+    from ..grasp.x1_real_kinematics import HeadRGBDMapper
+else:
+    from grasp.x1_real_kinematics import HeadRGBDMapper
 from .x1_scene_perception import fit_bottle_in_bbox, intersect_pixel_with_z_plane
 
 HUES = {"green": [(39, 89)], "yellow": [(18, 38)], "blue": [(90, 135)],
@@ -23,13 +26,15 @@ def proposals(image, color):
             continue
         width = max(w, .8*h)
         cx = x + w/2
-        top = round(y+h-2.02*width)
+        # Leave room for the clear cap above the liquid. Cropping its top
+        # biases the depth fit toward the front wall of the bottle.
+        top = round(y+h-2.16*width)
         box = [round(cx-.58*width), top, round(cx+.58*width), round(y+h+.09*width)]
         if box[0] >= 0 and top >= 0 and box[2] <= image.shape[1] and box[3] <= image.shape[0]:
             yield box
 
 
-def localize(image, depth, state, support, color, bbox=None, calibration=None):
+def localize(image, depth, state, support, color, bbox=None, calibration=None, *, accept=None):
     mapper = HeadRGBDMapper(calibration) if calibration else HeadRGBDMapper()
     depth_info = json.loads((mapper.calib_dir/"depth-info.json").read_text())
     if depth.shape != (depth_info["height"], depth_info["width"]):
@@ -68,7 +73,8 @@ def localize(image, depth, state, support, color, bbox=None, calibration=None):
                                           state["lift_m"], *state["head_pitch_yaw_rad"])[0]
         if not (box[0] <= foot[0] <= box[2] and box[1] <= foot[1] <= box[3]):
             continue
-        if .09 <= fit["top_z_m"] - support <= .155:
+        if (.09 <= fit["top_z_m"] - support <= .155
+                and (accept is None or accept(fit))):
             fits.append(fit)
     if len(fits) != 1:
         raise ValueError(f"{len(fits)} plausible {color} bottles. Select one with --target manual --bbox.")

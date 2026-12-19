@@ -7,13 +7,22 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
-from grasp.x1_real_kinematics import (
-    HeadRGBDMapper,
-    check_arm_safety,
-    gripper_keypoints_in_base,
-    pinch_pose,
-    solve_arm_ik,
-)
+if __package__.startswith("exp."):
+    from ..grasp.x1_real_kinematics import (
+        HeadRGBDMapper, head_optical_tfs,
+        check_arm_safety,
+        gripper_keypoints_in_base,
+        pinch_pose,
+        solve_arm_ik,
+    )
+else:
+    from grasp.x1_real_kinematics import (
+        HeadRGBDMapper, head_optical_tfs,
+        check_arm_safety,
+        gripper_keypoints_in_base,
+        pinch_pose,
+        solve_arm_ik,
+    )
 
 
 def fit_bottle_in_bbox(
@@ -97,8 +106,6 @@ def intersect_pixel_with_z_plane(
     head_pitch_rad: float,
     head_yaw_rad: float,
 ) -> np.ndarray:
-    from grasp.x1_real_kinematics import head_optical_tfs
-
     uv = np.array([[[float(u), float(v)]]], dtype=float)
     xy_norm = cv2.undistortPoints(uv, mapper.K_rgb, mapper.D_rgb).reshape(2)
     ray_opt = np.array([xy_norm[0], xy_norm[1], 1.0], dtype=float)

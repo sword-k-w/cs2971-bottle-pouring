@@ -61,8 +61,7 @@ def main() -> None:
     runtime = MockRobot()
     devices = runtime.grasp()
     model = MockProvider([mock_selection])
-    # TODO(李文桢) 在抓取模块的联调入口用自己的后端替换 ExampleGrasp，保留 GraspAdapter。
-    # 用实际试提、hold 反馈与同帧测量替代 sample_hold_report 的合成数据。
+    # 公共示例使用合成测量。完整抓取与转运接入见 exp/staged/cycle.py。
     result = GraspAdapter(ExampleGrasp(devices, model)).run(TASK, StageSession(devices))
     if result.ready is None:
         raise RuntimeError(result.error)

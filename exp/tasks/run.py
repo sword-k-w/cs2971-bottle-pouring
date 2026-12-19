@@ -1,4 +1,4 @@
-"""Local Codex session (replay, simulation or X1): send one JSON command on stdin for each ready event."""
+"""X1 execution and replay. Use --gpt for Python-managed Responses API planning."""
 import argparse
 import json
 from pathlib import Path
@@ -56,7 +56,14 @@ def main(argv=None):
     p.add_argument("--table-z", type=float)
     p.add_argument("--support-z", type=float)
     p.add_argument("--bbox", nargs=4, type=int)
+    p.add_argument("--gpt", action="store_true", help="Send task, observations and camera JPEGs to OpenAI for planning")
+    p.add_argument("--target-ml", type=float, help="Shared Task target volume, no pouring")
+    p.add_argument("--return-after-hold", action="store_true", help="Supervised round trip without pouring")
     a = p.parse_args(argv)
+    if a.gpt and (a.geometry or (a.live and not (a.execute and a.site and a.target_ml is not None))):
+        p.error("--gpt requires --observation or --live --execute --site --target-ml")
+    if (a.return_after_hold or a.target_ml is not None) and not (a.gpt and a.live):
+        p.error("--return-after-hold and --target-ml require --gpt --live")
     if a.wrist_audit and (not a.live or a.execute):
         p.error("--wrist-audit requires read-only --live")
     try:
@@ -66,6 +73,9 @@ def main(argv=None):
         if a.live:
             if a.output or a.scene or a.table_z is not None or a.support_z is not None:
                 p.error("Live measurements come from --site and this session only")
+            if a.gpt:
+                from .gpt_control import run_gpt
+                return run_gpt(a, base, prompt)
             from execution.live import launch
             return launch(a, base, prompt)
         if a.execute or a.site:
@@ -85,6 +95,9 @@ def main(argv=None):
             backend = Replay(a.observation, base, scene, a.bbox, a.calibration)
         if a.output:
             a.output.mkdir(parents=True, exist_ok=False)
+        if a.gpt:
+            from .gpt_control import run_gpt
+            return run_gpt(a, base, prompt, replay=backend)
         return serve(backend, a.output, prompt, sys.stdin, sys.stdout)
     except (ValueError, KeyError, OSError, ImportError, yaml.YAMLError) as exc:
         p.error(str(exc))

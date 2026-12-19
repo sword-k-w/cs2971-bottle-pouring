@@ -1,4 +1,4 @@
-# 规划由当前 Codex 会话完成，无需 API 密钥。动作参数逐轮生成。
+# 使用 --gpt 时由 Python 调用 GPT API 逐轮规划。密钥只从环境变量读取。
 target:
   color: blue  # green / yellow / red / blue / manual（首帧需 --bbox）
 grasp:

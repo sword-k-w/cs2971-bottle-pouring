@@ -1,8 +1,8 @@
 # 取瓶量液实验
 
-从仓库根目录执行 `cd exp`。真机工具共享 `.venv/` 和 `common.py`，用 `python -m 包名.模块名` 启动。首次安装 SDK 请看[真机接入与标定手册](docs/README.md)。
+新版总控从仓库根目录运行 `exp/.venv/bin/python -m exp.staged.demo`。下面的独立实验和真机工具从 `exp/` 运行，共享 `.venv/` 和 `common.py`，用 `python -m 包名.模块名` 启动。首次安装 SDK 请看[真机接入与标定手册](docs/README.md)。
 
-**[真机启动](execution/README.md)** · **[Codex 多轮动作规划](tasks/README.md)** · [实验配置](configs/experiment.yaml)
+**[分阶段总控联调](staged/README.md)** · **[独立 X1 与 GPT API](tasks/gpt.md)** · **[真机启动](execution/README.md)** · **[Codex 多轮动作规划](tasks/README.md)** · [实验配置](configs/experiment.yaml)
 
 真机任务提示词：[目标瓶抓取、水平重抓与量筒旁悬停](docs/bottle-transfer-prompt.md)。
 
@@ -10,6 +10,7 @@
 
 | 目录 | 用途 | 主要入口 |
 | --- | --- | --- |
+| [staged](staged/README.md) | 总控联调、持瓶交接和暂停恢复 | `integration.py`、`cycle.py`、`demo.py` |
 | [diagnostics](diagnostics/) | SDK 连通性、状态导出、交互式动作检查 | `check_connect`、`dump_state`、`smoke_test` |
 | [cameras](cameras/) | 实时预览、连拍、量筒标定采图 | `live_cameras`、`capture_cameras`、`cylinder_calib_capture` |
 | [perception](perception/) | RGB-D 配准、四色选瓶、场景定位 | `register_head_rgbd`、`target_selector.py`、`x1_scene_perception` |
@@ -17,7 +18,7 @@
 | [grasp](grasp/) | 真机抓取、运动学与轨迹检查 | `real_grasp_controller`、`x1_real_kinematics.py`（库） |
 | [execution](execution/README.md) | 真机预检、控制权与动作监督，调用 navigation 和 safety | `python -m tasks.run --live HOST:PORT` |
 | [tasks](tasks/README.md) | 多轮动作交接、回放与仿真 | `python -m tasks.run --help` |
-| [planners](planners/) | Codex 指令与参数校验 | `codex.py`、`base.py` |
+| [planners](planners/) | GPT API、指令与参数校验 | `gpt_api.py`、`codex.py`、`base.py` |
 | [wallx](wallx/) | 动作预测、离线对齐检查、执行函数 | `wallx_predict`、`check_action_alignment`、`wallx_arm_execution.py`（库） |
 | [sim](sim/README.md) | USD 场景、MuJoCo 抓取与搬运 | 按仿真指南直接运行 `python sim/脚本名.py` |
 | [docs](docs/) | 实验手册、背景知识、测量表和助教问题清单 | [现场测量表](docs/measurements.md) |

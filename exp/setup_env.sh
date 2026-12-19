@@ -18,7 +18,7 @@ set -euo pipefail
 WHEEL="${1:?用法: bash setup_env.sh <wheel 路径> [python 版本，默认 3.12]}"
 PYVER="${2:-3.12}"
 
-DEPS="grpcio grpcio-tools protobuf betterproto2 PyYAML numpy opencv-python typer av matplotlib toppra scipy msgpack"
+DEPS="grpcio grpcio-tools protobuf betterproto2 PyYAML numpy opencv-python typer av matplotlib toppra scipy msgpack jsonschema>=4.18,<5"
 
 if command -v uv >/dev/null 2>&1; then
     echo "==> 使用 uv（若未安装: curl -LsSf https://astral.sh/uv/install.sh | sh）"

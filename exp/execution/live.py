@@ -79,8 +79,7 @@ def exclusive(out, host):
 
 
 def preflight(c, out, lease):
-    status = c.check_health()
-    stationary(status)
+    status = stationary(c.check_health(), c, allow_idle=True)
     warnings = check_status(status)
     obs = c.capture_step_observation("preflight", output_root=out)
     summary = dict(status=status, body=obs["body"], pose=nav.odom(c).tolist(),
@@ -90,7 +89,7 @@ def preflight(c, out, lease):
     return summary
 
 
-def launch(args, base, prompt):
+def launch(args, base, prompt, *, run_session=None):
     from x2robot.sdk import ChassisControlMode, ChassisControlModeParam
     host = device(args.live)
     if not 0 < args.console_port < 65536:
@@ -122,8 +121,7 @@ def launch(args, base, prompt):
         save(out/"site.json", site)
         with lease:
             lease.check()
-            status = controller.check_health()
-            stationary(status)
+            status = stationary(controller.check_health(), controller, allow_idle=True, lease=lease, record=record)
             if check_status(status) - set(pre["diagnostic_warnings"]):
                 raise RuntimeError("New component error since preflight")
             guard = Supervisor(controller, lease, site, record)
@@ -138,6 +136,8 @@ def launch(args, base, prompt):
             try:
                 guard.stop()
                 backend = Supervised(controller, guard, base, bbox=args.bbox)
+                if run_session is not None:
+                    return run_session(backend, out, prompt)
                 return serve(backend, out, prompt, sys.stdin, sys.stdout)
             finally:
                 guard.stop()

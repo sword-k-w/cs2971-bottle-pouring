@@ -9,7 +9,7 @@ import numpy as np
 
 from grasp.x1_real_kinematics import pinch_pose, validate_joint_path
 from navigation.station_motion import Blocked, cartesian_path
-from execution.supervisor import check_status
+from execution.supervisor import check_status, stationary
 from planners.base import validate, vector
 from .checks import check_real
 
@@ -32,13 +32,7 @@ def move_segment(controller, context, proposal, *, supervisor):
     def read():
         status = controller.check_health(allow_idle=False)
         check_status(status)
-        motion = status["motion"]
-        if motion.get("is_moving") is not False or motion.get("is_navigating") is not False:
-            raise RuntimeError(
-                f"Base not confirmed stationary: is_moving={motion.get('is_moving')!r}, "
-                f"is_navigating={motion.get('is_navigating')!r}, "
-                f"linear_velocity={motion.get('linear_velocity')!r}, "
-                f"angular_velocity={motion.get('angular_velocity')!r}")
+        stationary(status, controller, lease=supervisor.lease, record=supervisor.record)
         state = controller.read_live_joints_and_body()
         for arm in (side, idle):
             vector(state["q_"+arm], 6)

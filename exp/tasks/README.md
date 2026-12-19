@@ -1,8 +1,10 @@
-# Codex 多轮动作规划
+# 多轮动作规划
 
-规划器固定为当前 Codex 会话。Python 常驻进程负责提供观测、校验动作、调用本地 IK 与路径检查、返回反馈。它不启动另一个模型，不调用模型 API。单独在终端启动时，程序会等待输入。
+使用 [Python 总控与 GPT API](gpt.md) 时，启动参数加 `--gpt`。Python 负责会话、状态交接、执行检查和动作下发，无需 Codex 或终端逐条输入。
 
-在 [experiment.yaml](../configs/experiment.yaml) 指定目标颜色、允许的机械臂、重抓比例、任务提示词和距离要求。任务文件相对 `exp/` 解析。Codex 自己决定下一步，无需逐步改 YAML。旧的 `--planner`、`--mode`、`--reply`、`--stage` 和 API 参数已移除。规则候选只用于离线回归测试。
+以下为兼容的手动模式。省略 `--gpt` 时程序通过标准输入接收 JSON，保持原有协议，不调用模型 API。
+
+在 [experiment.yaml](../configs/experiment.yaml) 指定目标颜色、允许的机械臂、重抓比例、任务提示词和距离要求。任务文件相对 `exp/` 解析。Codex 自己决定下一步，无需逐步改 YAML。规则候选只用于离线回归测试。
 
 ## 用历史观测做回放
 

@@ -6,7 +6,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .wrist_geometry import cable_balls, fixed_parts
-from grasp.x1_real_kinematics import jaw_angle_from_motor, pinch_pose
+if __package__.startswith("exp."):
+    from ..grasp.x1_real_kinematics import jaw_angle_from_motor, pinch_pose
+else:
+    from grasp.x1_real_kinematics import jaw_angle_from_motor, pinch_pose
 
 MODEL = json.loads(Path(__file__).with_name("x1-bounds.json").read_text())
 LIMITS = {j["name"]: np.deg2rad([j["low"], j["high"]])
@@ -45,6 +48,25 @@ def _lift_boxes():
 
 
 LIFT_BOXES = tuple(_lift_boxes())
+
+
+def finger_gap(local, name, box_gap):
+    """Lower bound from additional EX001 supporting planes, in box coordinates.
+
+    Both fingers taper in Z and on the outer jaw edge. Each plane contains
+    every mesh vertex (and hence every triangle) on its inner side. Keep
+    the original box for point masking and workspace bounds.
+    """
+    if name in ("left_arm_gripper_left_link_35", "right_arm_gripper_left_link_44"):
+        sign = 1
+    elif name in ("left_arm_gripper_right_link_36", "right_arm_gripper_right_link_45"):
+        sign = -1
+    else:
+        return box_gap
+    x, y, z = local.T
+    taper = (.158*x + abs(z) - .01904) / np.hypot(1., .158)
+    edge = (.16*x + sign*.45*y + abs(z) - .02370) / np.sqrt(1 + .16**2 + .45**2)
+    return np.maximum(box_gap, np.maximum(taper, edge))
 
 
 def frames(body):

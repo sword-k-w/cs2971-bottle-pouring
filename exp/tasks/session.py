@@ -10,7 +10,8 @@ import shutil
 from zoneinfo import ZoneInfo
 import time
 
-from navigation.station_motion import Blocked
+from execution.supervisor import stationary
+from navigation.station_motion import Blocked, ObservationMissing
 from planners.codex import FIELDS, action, pose_context, pose_plan
 from .checks import check_real, check_sim
 from .live import move_segment
@@ -118,9 +119,22 @@ class Supervised:
                 raise ValueError(f"Missing live interlock: {method}")
 
     def capture(self, turn):
-        status = self.controller.check_health(allow_idle=False)
-        obs = self.controller.capture_step_observation("observation", output_root=turn)
-        scene = self.supervisor.measure_scene(obs, status)
+        for attempt in range(3):
+            self.supervisor.check_cancelled()
+            self.supervisor.lease.check()
+            status = stationary(self.controller.check_health(allow_idle=False), self.controller,
+                                lease=self.supervisor.lease, record=self.supervisor.record)
+            try:
+                obs = self.controller.capture_step_observation("observation", output_root=turn)
+                scene = self.supervisor.measure_scene(obs, status)
+                break
+            except ObservationMissing as exc:
+                self.supervisor.record("observation_missing", attempt=attempt+1, reason=str(exc))
+                if attempt == 2:
+                    raise
+                source = turn/"observation"
+                if source.exists():
+                    source.rename(turn/f"missing-{attempt}")
         if not isinstance(scene.get("obstacles_xyr_top_m"), list):
             raise RuntimeError("Missing measured obstacle list")
         save(Path(obs["step_dir"])/"scene.json", scene)
@@ -138,9 +152,7 @@ class Supervised:
             self.bbox = a.get("bbox")
             return dict(status="refresh")
         status = self.controller.check_health(allow_idle=False)
-        motion = status["motion"]
-        if motion.get("is_moving") is not False or motion.get("is_navigating") is not False:
-            raise RuntimeError("Base not stationary")
+        stationary(status, self.controller, lease=self.supervisor.lease, record=self.supervisor.record)
         if self.supervisor.approve_action(context, a) is not True:
             return dict(status="rejected", reason="Live interlock denied action")
         if cmd == "pose":

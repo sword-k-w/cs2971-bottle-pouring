@@ -44,6 +44,14 @@ class Onsite(unittest.TestCase):
         self.c.read_live_joints_and_body.side_effect = body
         self.g = Supervisor(self.c, Mock(), self.site, Mock())
 
+    def test_pose_feedback_returns_builtin_bool_and_checks_both_limits(self):
+        plan = dict(xyz_m=[0., 0., 1.], zyx_deg=[0., 0., 0.])
+        for distance, angle, expected in ((.009, 2.9, True), (.01, 0., False),
+                                          (0., 3.1, False), (float("nan"), 0., False)):
+            with self.subTest(distance=distance, angle=angle):
+                result = dict(xyz_m=[distance, 0., 1.], zyx_deg=[0., angle, 0.])
+                self.assertIs(self.g.verify_result(plan, result), expected)
+
     def test_lease_conflict_and_cleanup(self):
         lease = ConsoleLease("localhost", 8088, Mock())
         lease.call = Mock(return_value={"owned": True})

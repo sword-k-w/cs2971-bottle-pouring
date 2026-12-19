@@ -2,6 +2,8 @@
 
 [ModelProvider](../controller/models/base.py) 为抓取、倾倒和归位模块提供相同的同步接口。模块自行选择调用时机，提供提示词、图片和输出格式，并核实返回值是否符合当前观测。总控继续调用原有的 `grasp.run()`、`pour.run()` 和 `reset.run()`。默认模拟任务不会连接模型服务。
 
+抓取、转运和归位已提供 [GPT-6.3 Astra 接入](../exp/staged/README.md)。`controller.run --gpt` 使用真实模型和模拟设备，每轮按用量计费。
+
 ## 1. 运行离线示例
 
 在仓库根目录使用 Python 3.10 或更高版本。基础 Mock 只需标准库，按顺序消费预设回复。
