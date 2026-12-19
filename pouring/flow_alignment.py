@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from .controller import PourProfile
+from .standalone_motion import failure_message, guard_motion, request_hold
 
 
 @dataclass(frozen=True)
@@ -101,9 +102,9 @@ class FlowSource(Protocol):
 
 
 class AlignmentRobot(Protocol):
-    def pour_pulse(self, profile: PourProfile) -> None: ...
+    def pour_pulse(self, profile: PourProfile) -> tuple[float, ...] | None: ...
 
-    def return_upright(self) -> None: ...
+    def return_upright(self) -> tuple[float, ...] | None: ...
 
     def apply_alignment_correction(self, x_mm: float, y_mm: float) -> None: ...
 
@@ -143,7 +144,22 @@ class FlowAlignmentResult:
 
 
 class FlowAlignmentError(RuntimeError):
-    pass
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.attempts = 0
+        self.stop_error: Exception | None = None
+
+
+def read_probe(source: FlowSource, config: FlowAlignmentConfig) -> FlowReading:
+    """Retry only the observation of this probe, without dispensing more liquid."""
+    for _ in range(config.max_unreadable_retries + 1):
+        try:
+            reading = source.read()
+        except (OSError, ValueError) as exc:
+            raise FlowAlignmentError(f"flow reader failed: {exc}") from exc
+        if reading.status == "ok" and reading.confidence >= config.min_confidence:
+            return reading
+    raise FlowAlignmentError(f"flow remained unreliable: {reading.reason or 'low confidence'}")
 
 
 class FlowAlignmentController:
@@ -169,10 +185,9 @@ class FlowAlignmentController:
     def run(self) -> FlowAlignmentResult:
         total_x = 0.0
         total_y = 0.0
-        unreadable = 0
-        last = FlowReading("unreadable", reason="not_started")
 
-        self.robot.return_upright()
+        with guard_motion(self.robot, FlowAlignmentError):
+            self.robot.return_upright()
         for attempt in range(1, self.config.max_attempts + 1):
             self.log(
                 f"flow alignment probe {attempt}/{self.config.max_attempts}: "
@@ -182,31 +197,19 @@ class FlowAlignmentController:
             try:
                 self.flow_source.reset()
             except (OSError, TimeoutError, ValueError) as exc:
-                self._safe_hold()
-                raise FlowAlignmentError(f"flow reader reset failed: {exc}") from exc
-            self.robot.pour_pulse(self.probe_profile)
-            self.robot.return_upright()
+                raise self._failure(f"flow reader reset failed: {exc}") from exc
+            with guard_motion(self.robot, FlowAlignmentError):
+                self.robot.pour_pulse(self.probe_profile)
+                self.robot.return_upright()
             self.sleep(self.config.settle_s)
 
             try:
-                last = self.flow_source.read()
-            except (OSError, TimeoutError, ValueError) as exc:
-                self._safe_hold()
-                raise FlowAlignmentError(f"flow reader failed: {exc}") from exc
-
-            if last.status == "unreadable" or last.confidence < self.config.min_confidence:
-                unreadable += 1
-                if unreadable > self.config.max_unreadable_retries:
-                    self._safe_hold()
-                    raise FlowAlignmentError(
-                        f"flow remained unreliable: {last.reason or 'low confidence'}"
-                    )
-                continue
-            unreadable = 0
+                last = read_probe(self.flow_source, self.config)
+            except FlowAlignmentError as exc:
+                raise self._failure(str(exc)) from exc
 
             if not last.flow_detected:
-                self._safe_hold()
-                raise FlowAlignmentError(
+                raise self._failure(
                     "probe produced no visible flow; increase onset angle separately"
                 )
             if last.inside_cylinder:
@@ -224,24 +227,23 @@ class FlowAlignmentController:
             next_x = total_x + step_x
             next_y = total_y + step_y
             if math.hypot(next_x, next_y) > self.config.max_total_correction_mm:
-                self._safe_hold()
-                raise FlowAlignmentError("maximum cumulative alignment correction exceeded")
+                raise self._failure("maximum cumulative alignment correction exceeded")
 
             self.log(
                 f"stream missed cylinder: error=({last.error_x_mm:.1f}, "
                 f"{last.error_y_mm:.1f}) mm; correction=({step_x:.1f}, "
                 f"{step_y:.1f}) mm"
             )
-            self.robot.apply_alignment_correction(step_x, step_y)
+            with guard_motion(self.robot, FlowAlignmentError):
+                self.robot.apply_alignment_correction(step_x, step_y)
             total_x = next_x
             total_y = next_y
 
-        self._safe_hold()
-        raise FlowAlignmentError("flow alignment attempt limit reached")
+        raise self._failure("flow alignment attempt limit reached")
 
-    def _safe_hold(self) -> None:
-        self.robot.return_upright()
-        self.robot.hold()
+    def _failure(self, message: str) -> FlowAlignmentError:
+        errors = request_hold(self.robot, return_upright=self.robot.return_upright)
+        return FlowAlignmentError(failure_message(message, errors))
 
 
 def _clamp(value: float, limit: float) -> float:

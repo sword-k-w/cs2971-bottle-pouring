@@ -16,7 +16,7 @@
 
 ## 启动
 
-在联想电脑上使用已经安装的`x2robot` SDK远程读取机器人头部相机：
+连接头部相机需要安装 `grpcio` 和对应的机器人 SDK。以下命令在联想电脑上通过 `x2robot` SDK 远程读取头部相机。
 
 ```bash
 exp/.venv/bin/python -m perception.flow.server \
@@ -37,13 +37,26 @@ curl http://127.0.0.1:8446/read
 
 `/read`使用三态语义：`status=ok, flow_detected=false`表示观测有效且确认无流；
 `status=ok, flow_detected=true`表示检测到液流并可判断落点；`status=unreadable`
-表示相机、量筒定位或当前观测不可靠。量筒口未锁定时`/healthz`和`/reset`
-均返回503，因此控制器不会开始试流。
+表示相机、量筒定位或当前观测不可靠。量筒口未锁定、缺少连续帧或最新观测
+不可用时，`/healthz` 和 `/reset` 均返回 503。试流期间出现相机超时或
+不可读帧后，本轮结果保持为 `unreadable`。画面恢复后需重新调用 `/reset` 开始新一轮。
 
-经过离线验证的依赖组合为OpenCV 4.12.0和NumPy 2.2.6：
+每次试流前调用 `POST /reset` 开始新一轮。服务按相机接收时间隔离各轮图像。
+`--retain-seconds` 默认为 3 秒，既约束最新观测的有效期，也约束试流期间的观测间隔。
+从重置到第一帧或相邻两帧的接收间隔超过该值时，本轮结果保持为 `unreadable`，
+即使间隔内没有读取请求，后续画面也无法将本轮结果恢复为无流。只要相机持续提供有效观测，
+本轮最后一次液流落点就会保留到下一次重置，回正后的无流画面不会覆盖该落点。
+`age_ms` 表示所返回观测的实际年龄。最新观测过期时，读取结果为 `unreadable`。
+
+检测器检查标定椭圆是否完整落在图像内，并检查量筒口附近的灰度对比度。
+默认要求四个象限中至少三个的灰度第 95 百分位与第 5 百分位之差不小于 12。
+该阈值仅通过合成图像验证，现场需复核光照及遮挡影响。该检查无法确认标定是否发生偏移。
+
+液流模块的离线测试只依赖 OpenCV 和 NumPy，在仓库根目录运行以下命令。
 
 ```bash
 python -m pip install 'opencv-python==4.12.0.88' 'numpy==2.2.6'
+python -m unittest discover -s perception/flow/tests
 ```
 
 定位器同时兼容`HoughLinesP`常见的`(N,1,4)`和`(N,4)`输出，并避免使用

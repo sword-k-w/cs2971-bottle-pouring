@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2, cos, degrees, isfinite, radians, sin, sqrt
+from math import atan2, cos, degrees, hypot, isfinite, radians, sin, sqrt
 
 from controller.adapters.stage import StageSession
 from controller.types import MotionResult, PourReady, PourState
 from controller.validation import validate_binding
+from robot.errors import RobotError
+from robot.feedback import RobotFeedback
 from robot.interfaces import ArmRobot
 from robot.trajectory import CartesianPoint, CartesianTrajectory
 from robot.types import Pose
@@ -25,40 +27,49 @@ class ArmRobotPourExecutor:
 
     def __post_init__(self) -> None:
         validate_binding(StageSession(self.devices), self.ready, "pour")
-        if self.timeout_s <= 0 or self.upright_tolerance_deg <= 0:
+        if not all(isfinite(v) and v > 0 for v in (self.timeout_s, self.upright_tolerance_deg)):
             raise ValueError("invalid_executor_limits")
-        state = self.devices.get_state(timeout_s=1)
-        self._reference = state.arms[self.ready.arm].tcp_pose
+        feedback = self.devices.get_state(timeout_s=1)
+        self._reference = self._upright_pose(feedback)
         self._cycle_already_upright = False
 
+    def _check_feedback(self, feedback: RobotFeedback) -> None:
+        if (feedback.session_id != self.ready.robot.session_id or feedback.health != "OK"
+                or not feedback.stationary
+                or feedback.grippers[self.ready.arm].contact != "CANDIDATE"):
+            raise ValueError("unverified_hold")
+
+    def _upright_pose(self, feedback: RobotFeedback) -> Pose:
+        """Verify the bottle axis independently of any stored zero angle."""
+        self._check_feedback(feedback)
+        pose = feedback.arms[self.ready.arm].tcp_pose
+        self._check_axis(pose)
+        return pose
+
+    def _check_axis(self, pose: Pose) -> None:
+        x, y, z = _rotate(pose.quaternion_xyzw, self.ready.bottle.axis_local)
+        if degrees(atan2(hypot(x, y), z)) > self.upright_tolerance_deg:
+            raise ValueError("unverified_upright_hold")
+
     def get_state(self) -> PourState:
-        feedback = self.devices.get_state(timeout_s=1)
-        arm = feedback.arms[self.ready.arm]
-        gripper = feedback.grippers[self.ready.arm]
-        angle = self._angle(arm.tcp_pose)
-        if abs(angle) <= self.upright_tolerance_deg:
-            angle = 0.0
-        return PourState(
-            angle,
-            angle == 0.0,
-            gripper.contact == "CANDIDATE" and gripper.is_moving is False,
-            feedback.base.is_moving is False and feedback.base.is_navigating is False,
-        )
+        return self._state_from_feedback(self.devices.get_state(timeout_s=1))
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         if (not isfinite(angle_deg) or not 0 <= angle_deg <= 180
                 or not isfinite(speed_deg_s) or speed_deg_s <= 0):
             return MotionResult(False, error="invalid_tilt")
         observation = self.devices.get_observation(required=(), timeout_s=1)
-        before = self._state_from_feedback(observation.state)
-        if not before.grip_verified or not before.base_stopped:
-            return MotionResult(False, error="hold_changed")
+        try:
+            before = self._state_from_feedback(observation.state)
+        except ValueError as exc:
+            return MotionResult(False, error=str(exc))
         start = observation.state.arms[self.ready.arm].tcp_pose
         duration = abs(angle_deg - before.angle_deg) / speed_deg_s
         if duration == 0:
             return MotionResult(True, before)
-        tilted = self._pose_at_angle(start, angle_deg)
-        points = [CartesianPoint(0, start), CartesianPoint(duration, tilted)]
+        # Return to the measured pose exactly, without accumulating round-off.
+        target = self._reference if angle_deg == 0 else self._pose_at_angle(start, angle_deg)
+        points = [CartesianPoint(0, start), CartesianPoint(duration, target)]
         if self.complete_cycle_trajectory and angle_deg > 0:
             points.append(CartesianPoint(duration * 2, self._reference))
         trajectory = CartesianTrajectory(self.ready.arm, tuple(points))
@@ -73,8 +84,15 @@ class ArmRobotPourExecutor:
         result = self.devices.arm.execute_trajectory(trajectory, context=context)
         if result.status != "SUCCEEDED":
             return MotionResult(False, error=result.error.code if result.error else result.status)
+        try:
+            after = self.get_state()
+        except ValueError as exc:
+            return MotionResult(False, error=str(exc))
+        expected = 0.0 if self.complete_cycle_trajectory else angle_deg
+        if abs(after.angle_deg - expected) > self.upright_tolerance_deg:
+            return MotionResult(False, error="target_angle_unverified")
         self._cycle_already_upright = self.complete_cycle_trajectory and angle_deg > 0
-        return MotionResult(True, self.get_state())
+        return MotionResult(True, after)
 
     def return_upright(self) -> MotionResult:
         if self._cycle_already_upright:
@@ -86,34 +104,35 @@ class ArmRobotPourExecutor:
         return self.tilt_to(0.0, 30.0)
 
     def update_upright_reference(self) -> MotionResult:
-        state = self.get_state()
-        if not state.grip_verified or not state.base_stopped:
-            return MotionResult(False, error="hold_changed")
-        feedback = self.devices.get_state(timeout_s=1)
-        self._reference = feedback.arms[self.ready.arm].tcp_pose
+        try:
+            feedback = self.devices.get_state(timeout_s=1)
+            pose = self._upright_pose(feedback)
+        except (OSError, RobotError, RuntimeError, ValueError) as exc:
+            return MotionResult(False, error=f"reference_update_failed: {exc}")
+        self._reference = pose
         self._cycle_already_upright = False
         return MotionResult(True, PourState(0.0, True, True, True))
 
     def stop(self) -> None:
         self.devices.stop()
 
-    def _state_from_feedback(self, feedback) -> PourState:
-        arm = feedback.arms[self.ready.arm]
-        gripper = feedback.grippers[self.ready.arm]
-        angle = self._angle(arm.tcp_pose)
+    def _state_from_feedback(self, feedback: RobotFeedback) -> PourState:
+        self._check_feedback(feedback)
+        pose = feedback.arms[self.ready.arm].tcp_pose
+        angle = self._angle(pose)
         if abs(angle) <= self.upright_tolerance_deg:
+            self._check_axis(pose)
             angle = 0.0
-        return PourState(
-            angle, angle == 0.0,
-            gripper.contact == "CANDIDATE" and gripper.is_moving is False,
-            feedback.base.is_moving is False and feedback.base.is_navigating is False,
-        )
+        return PourState(angle, angle == 0.0, True, True)
 
     def _angle(self, pose: Pose) -> float:
         relative = _multiply(_conjugate(self._reference.quaternion_xyzw), pose.quaternion_xyzw)
         x, y, z, w = relative
         if abs(y) > 1e-5 or abs(z) > 1e-5:
             raise ValueError("unsupported_tilt_axis")
+        # Equivalent quaternions q and -q must report the same angle.
+        if w < 0:
+            x, w = -x, -w
         return degrees(2 * atan2(x, w))
 
     def _pose_at_angle(self, start: Pose, angle_deg: float) -> Pose:

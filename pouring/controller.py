@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Protocol
 
+from .standalone_motion import failure_message, guard_motion, request_hold
 from .volume_client import VolumeReading
 
 
@@ -71,9 +72,9 @@ class VolumeSource(Protocol):
 
 
 class RobotPourer(Protocol):
-    def pour_pulse(self, profile: PourProfile) -> None: ...
+    def pour_pulse(self, profile: PourProfile) -> tuple[float, ...] | None: ...
 
-    def return_upright(self) -> None: ...
+    def return_upright(self) -> tuple[float, ...] | None: ...
 
     def hold(self) -> None: ...
 
@@ -126,7 +127,7 @@ class PouringController:
         readings: list[float] = []
         pending_pulse_baseline: float | None = None
 
-        self.robot.return_upright()
+        self._return_upright()
 
         while pulse_count <= self.config.max_pulses:
             if pulse_count > 0:
@@ -135,23 +136,20 @@ class PouringController:
             try:
                 reading = self.volume_source.read()
             except (OSError, TimeoutError, ValueError) as exc:
-                self._safe_hold()
-                raise PouringError(f"volume reader failed: {exc}") from exc
+                raise self._failure(f"volume reader failed: {exc}") from exc
 
             self.log(self._format_reading(reading))
 
             if reading.status == "above_range":
-                self._safe_hold()
-                raise PouringError("volume is above the supported range")
+                raise self._failure("volume is above the supported range")
 
             if reading.status in ("unreadable", "below_range"):
                 abnormal_retries += 1
                 if abnormal_retries > self.config.max_unreadable_retries:
-                    self._safe_hold()
-                    raise PouringError(
+                    raise self._failure(
                         f"volume remained unavailable: {reading.reason or reading.status}"
                     )
-                self.robot.return_upright()
+                self._return_upright()
                 self.sleep(self.config.settle_s)
                 continue
             elif reading.status == "ok" and reading.volume_ml is not None:
@@ -159,13 +157,12 @@ class PouringController:
                 if current_volume + self.config.monotonic_tolerance_ml < last_volume:
                     abnormal_retries += 1
                     if abnormal_retries > self.config.max_unreadable_retries:
-                        self._safe_hold()
-                        raise PouringError("volume readings remained non-monotonic")
+                        raise self._failure("volume readings remained non-monotonic")
                     self.log(
                         "ignoring non-monotonic reading "
                         f"{current_volume:.1f} mL after {last_volume:.1f} mL"
                     )
-                    self.robot.return_upright()
+                    self._return_upright()
                     self.sleep(self.config.settle_s)
                     continue
                 abnormal_retries = 0
@@ -176,17 +173,15 @@ class PouringController:
                     try:
                         self.profile_planner.observe(poured_delta)
                     except RuntimeError as exc:
-                        self._safe_hold()
-                        raise PouringError(str(exc)) from exc
+                        raise self._failure(str(exc)) from exc
                     self.log(f"last pulse delta: {poured_delta:.2f} mL")
                     pending_pulse_baseline = None
             else:
-                self._safe_hold()
-                raise PouringError(f"unsupported reading: {reading}")
+                raise self._failure(f"unsupported reading: {reading}")
 
             remaining = target_ml - current_volume
             if remaining <= self.config.stop_margin_ml:
-                self.robot.return_upright()
+                self._return_upright()
                 return PouringResult(
                     target_ml=target_ml,
                     final_volume_ml=current_volume,
@@ -208,13 +203,13 @@ class PouringController:
                 f"remaining={remaining:.1f} mL, angle={profile.angle_deg:.1f} deg, "
                 f"hold={profile.hold_s:.2f} s"
             )
-            self.robot.pour_pulse(profile)
-            self.robot.return_upright()
+            with guard_motion(self.robot, PouringError):
+                self.robot.pour_pulse(profile)
+                self.robot.return_upright()
             pending_pulse_baseline = current_volume
             pulse_count += 1
 
-        self._safe_hold()
-        raise PouringError(
+        raise self._failure(
             f"maximum pulse count reached; last reliable volume={last_volume:.1f} mL"
         )
 
@@ -225,10 +220,13 @@ class PouringController:
             return PourLevel.MEDIUM
         return PourLevel.COARSE
 
-    def _safe_hold(self) -> None:
-        self.robot.clear_action_queue()
-        self.robot.return_upright()
-        self.robot.hold()
+    def _return_upright(self) -> None:
+        with guard_motion(self.robot, PouringError):
+            self.robot.return_upright()
+
+    def _failure(self, message: str) -> PouringError:
+        errors = request_hold(self.robot, return_upright=self.robot.return_upright)
+        return PouringError(failure_message(message, errors))
 
     @staticmethod
     def _format_reading(reading: VolumeReading) -> str:

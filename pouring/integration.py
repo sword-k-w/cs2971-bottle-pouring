@@ -2,21 +2,39 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import degrees, isfinite
 from time import sleep
 from typing import Protocol
 
-from controller.interfaces import PourExecutor, RobotSession, VolumeReader
-from controller.types import MotionResult, PourReady, PourResult, PourState, Task, VolumeReading
+from controller.interfaces import (
+    PourExecutor,
+    PourStopError,
+    RobotSession,
+    VolumeReader,
+)
+from controller.types import (
+    MotionResult,
+    PourReady,
+    PourResult,
+    PourState,
+    Task,
+    VolumeReading,
+)
 
 from .controller import DEFAULT_PROFILES, PourLevel, PourProfile
 from .flow_alignment import (
-    FlowAlignmentConfig, FlowAlignmentError, FlowAlignmentResult, FlowReading, FlowSource,
+    FlowAlignmentConfig,
+    FlowAlignmentError,
+    FlowAlignmentResult,
+    FlowSource,
+    read_probe,
 )
-from .robot import X2JointPourer
+from .robot import X2_RPC_TIMEOUT_S, X2JointPourer
 from .source_level import SourceLevelAnglePlanner
+from .standalone_motion import describe_failure, request_hold
 
 
 @dataclass(frozen=True)
@@ -139,6 +157,23 @@ def _verified_upright(state: PourState) -> bool:
             and state.grip_verified is True and state.base_stopped is True)
 
 
+def _hold_error(executor: PourExecutor, reason: str = "hold_changed") -> str | None:
+    try:
+        return None if _verified_upright(executor.get_state()) else reason
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - unknown feedback requires stop
+        return f"{reason}: {describe_failure(exc)}"
+
+
+def _return_after_hold(
+    executor: PourExecutor, hold_s: float, sleep_fn: Callable[[float], None],
+) -> MotionResult:
+    if isinstance(executor, X2PourExecutor):
+        return executor.return_upright(hold_s=hold_s, sleep_fn=sleep_fn)
+    if hold_s:
+        sleep_fn(hold_s)
+    return executor.return_upright()
+
+
 class AdaptivePourController:
     """Shared-controller implementation using bounded pulses and fresh readings."""
 
@@ -192,15 +227,17 @@ class AdaptivePourController:
             try:
                 aligned = self.aligner.run(executor)
             except FlowAlignmentError as exc:
-                return PourResult(False, task.target_ml, None, attempts,
-                                  f"flow_alignment_failed: {exc}")
+                result = PourResult(False, task.target_ml, None, attempts + exc.attempts,
+                                    f"flow_alignment_failed: {exc}")
+                if exc.stop_error is not None:
+                    raise PourStopError(result, exc.stop_error) from exc
+                return result
             attempts += aligned.attempts
             needs_read = True
 
         while needs_read or attempts < self.config.max_attempts:
-            state = self._state_or_stop(executor)
-            if state is None:
-                return PourResult(False, task.target_ml, None, attempts, "hold_changed")
+            if error := _hold_error(executor):
+                return self._stop_failed(executor, task.target_ml, attempts, error)
 
             if not needs_read:
                 remaining = task.target_ml - last_known
@@ -209,35 +246,36 @@ class AdaptivePourController:
                 speed = profile.angle_deg / profile.motion_s
                 tilt = executor.tilt_to(profile.angle_deg, speed)
                 if not tilt.success:
-                    executor.stop()
-                    return PourResult(False, task.target_ml, None, attempts,
-                                      tilt.error or "tilt_failed")
-                if profile.hold_s:
-                    self.sleep(profile.hold_s)
-                upright = executor.return_upright()
+                    return self._stop_failed(
+                        executor, task.target_ml, attempts, tilt.error or "tilt_failed",
+                    )
+                upright = _return_after_hold(executor, profile.hold_s, self.sleep)
                 if (not upright.success or upright.state is None
-                        or upright.state.upright is not True
-                        or upright.state.angle_deg != 0.0):
-                    executor.stop()
-                    return PourResult(False, task.target_ml, None, attempts,
-                                      upright.error or "return_upright_failed")
+                        or not _verified_upright(upright.state)):
+                    return self._stop_failed(
+                        executor, task.target_ml, attempts, upright.error or "return_upright_failed",
+                    )
                 if self.config.settle_s:
                     self.sleep(self.config.settle_s)
 
             needs_read = False
-            reading = self._read(reader)
-            for _ in range(self.config.read_retries):
-                if reading.status not in ("unreadable", "error"):
-                    break
+            # All samples, including corrections, follow the same terminal checks.
+            regressed = False
+            for _ in range(self.config.read_retries + 1):
                 reading = self._read(reader)
-
-            if reading.status in ("unreadable", "error"):
+                if reading.status in ("above_range", "below_range"):
+                    break
+                if reading.status == "ok" and reading.volume_ml is not None:
+                    if last_known is None or reading.volume_ml >= last_known:
+                        break
+                    regressed = True
+            else:
                 return self._verified_failure(
                     executor,
                     target_ml=task.target_ml,
                     measured_ml=None,
                     attempts=attempts,
-                    error=reading.reason or reading.status,
+                    error="non_monotonic_reading" if regressed else reading.reason or reading.status,
                     issue="reading_unavailable", last_known_ml=last_known,
                 )
             if reading.status in ("above_range", "below_range"):
@@ -263,32 +301,6 @@ class AdaptivePourController:
                     error="overshoot",
                     issue="goal_unreached", last_known_ml=last_known,
                 )
-            if measured < last_known:
-                for _ in range(self.config.read_retries):
-                    reread = self._read(reader)
-                    if (reread.status == "ok" and reread.volume_ml is not None
-                            and reread.volume_ml >= last_known):
-                        reading = reread
-                        measured = reread.volume_ml
-                        break
-                else:
-                    return self._verified_failure(
-                        executor,
-                        target_ml=task.target_ml,
-                        measured_ml=None,
-                        attempts=attempts,
-                        error="non_monotonic_reading",
-                        issue="reading_unavailable", last_known_ml=last_known,
-                    )
-                if measured > task.target_ml:
-                    return self._verified_failure(
-                        executor,
-                        target_ml=task.target_ml,
-                        measured_ml=measured,
-                        attempts=attempts,
-                        error="overshoot",
-                        issue="goal_unreached", last_known_ml=last_known,
-                    )
             last_known = measured
 
         return self._verified_failure(
@@ -309,11 +321,11 @@ class AdaptivePourController:
         attempts: int,
         error: str,
         issue: str,
-        last_known_ml: float,
+        last_known_ml: float | None,
     ) -> PourResult:
         """Return a recoverable outcome only while the verified upright hold remains valid."""
-        if self._state_or_stop(executor) is None:
-            return PourResult(False, target_ml, None, attempts, "hold_changed")
+        if hold_error := _hold_error(executor):
+            return self._stop_failed(executor, target_ml, attempts, hold_error)
         return PourResult(
             False,
             target_ml,
@@ -324,17 +336,16 @@ class AdaptivePourController:
             last_known_ml=last_known_ml,
         )
 
-    def _state_or_stop(self, executor: PourExecutor) -> PourState | None:
+    @staticmethod
+    def _stop_failed(
+        executor: PourExecutor, target_ml: float, attempts: int, error: str,
+    ) -> PourResult:
+        result = PourResult(False, target_ml, None, attempts, error)
         try:
-            state = executor.get_state()
-        except Exception:
             executor.stop()
-            return None
-        if (state.upright is not True or state.angle_deg != 0.0
-                or state.grip_verified is not True or state.base_stopped is not True):
-            executor.stop()
-            return None
-        return state
+        except Exception as exc:
+            raise PourStopError(result, exc) from exc
+        return result
 
     def _read(self, reader: VolumeReader) -> VolumeReading:
         try:
@@ -379,60 +390,59 @@ class ExecutorFlowAligner:
         self.progress = progress
 
     def run(self, executor: PourExecutor) -> FlowAlignmentResult:
+        self._attempts = 0
+        try:
+            return self._align(executor)
+        except (Exception, KeyboardInterrupt) as exc:
+            # An SDK call, operator interruption or VLA adjustment can fail
+            # outside the normal MotionResult path.
+            failure = (exc if isinstance(exc, FlowAlignmentError)
+                       else FlowAlignmentError(describe_failure(exc)))
+            failure.attempts = self._attempts
+            try:
+                executor.stop()
+            except Exception as stop_error:  # noqa: BLE001 - preserve both failures for the owner
+                failure.stop_error = stop_error
+            if failure is exc:
+                raise
+            raise failure from exc
+
+    def _align(self, executor: PourExecutor) -> FlowAlignmentResult:
         total_x = 0.0
         total_y = 0.0
-        unreliable = 0
-        last = FlowReading("unreadable", reason="not_started")
         active_profile = (
             self.angle_planner.probe_profile(self.probe_profile)
             if self.angle_planner is not None else self.probe_profile
         )
         onset_angle = None
 
-        if not self._upright(executor):
-            raise FlowAlignmentError("unverified_upright_hold")
+        if error := _hold_error(executor, "unverified_upright_hold"):
+            raise FlowAlignmentError(error)
         for attempt in range(1, self.config.max_attempts + 1):
             try:
                 self.flow_source.reset()
             except (OSError, TimeoutError, ValueError) as exc:
-                self._stop(executor)
                 raise FlowAlignmentError(f"flow reader reset failed: {exc}") from exc
 
             speed = active_profile.angle_deg / active_profile.motion_s
+            self._attempts = attempt
             motion = executor.tilt_to(active_profile.angle_deg, speed)
             if not motion.success:
-                self._stop(executor)
                 raise FlowAlignmentError(motion.error or "probe_tilt_failed")
-            if active_profile.hold_s:
-                self.sleep(active_profile.hold_s)
-            returned = executor.return_upright()
+            returned = _return_after_hold(executor, active_profile.hold_s, self.sleep)
             if (not returned.success or returned.state is None
-                    or returned.state.upright is not True):
-                self._stop(executor)
+                    or not _verified_upright(returned.state)):
                 raise FlowAlignmentError(returned.error or "probe_return_failed")
             if self.config.settle_s:
                 self.sleep(self.config.settle_s)
 
-            try:
-                last = self.flow_source.read()
-            except (OSError, TimeoutError, ValueError) as exc:
-                self._stop(executor)
-                raise FlowAlignmentError(f"flow reader failed: {exc}") from exc
-            if last.status == "unreadable" or last.confidence < self.config.min_confidence:
-                unreliable += 1
-                if unreliable > self.config.max_unreadable_retries:
-                    self._stop(executor)
-                    raise FlowAlignmentError("flow remained unreliable")
-                continue
-            unreliable = 0
+            last = read_probe(self.flow_source, self.config)
             if not last.flow_detected:
                 if self.angle_planner is None:
-                    self._stop(executor)
                     raise FlowAlignmentError("probe produced no visible flow")
                 try:
                     self.angle_planner.observe_flow(False)
                 except RuntimeError as exc:
-                    self._stop(executor)
                     raise FlowAlignmentError(str(exc)) from exc
                 active_profile = self.angle_planner.probe_profile(self.probe_profile)
                 if self.progress:
@@ -456,7 +466,6 @@ class ExecutorFlowAligner:
             next_x = total_x + step_x
             next_y = total_y + step_y
             if (next_x * next_x + next_y * next_y) ** 0.5 > self.config.max_total_correction_mm:
-                self._stop(executor)
                 raise FlowAlignmentError("maximum cumulative alignment correction exceeded")
             request = AlignmentRequest(
                 ready=executor.ready,
@@ -468,30 +477,18 @@ class ExecutorFlowAligner:
             try:
                 correction = self.corrector.correct(request, executor)
             except (OSError, RuntimeError, ValueError) as exc:
-                self._stop(executor)
                 raise FlowAlignmentError(f"alignment correction failed: {exc}") from exc
             if not correction.success or not correction.reference_updated:
-                self._stop(executor)
                 raise FlowAlignmentError(
                     f"alignment correction failed: {correction.error or 'unknown outcome'}"
                 )
-            if not self._upright(executor):
-                self._stop(executor)
-                raise FlowAlignmentError("hold_changed_after_correction")
+            if error := _hold_error(executor, "hold_changed_after_correction"):
+                raise FlowAlignmentError(error)
             total_x, total_y = next_x, next_y
             if self.progress:
                 self.progress(f"flow correction x={step_x:.1f} y={step_y:.1f} mm")
 
-        self._stop(executor)
         raise FlowAlignmentError("flow alignment attempt limit reached")
-
-    def _upright(self, executor: PourExecutor) -> bool:
-        try:
-            state = executor.get_state()
-        except Exception:
-            return False
-        return (state.upright is True and state.angle_deg == 0.0
-                and state.grip_verified is True and state.base_stopped is True)
 
     def _clamp(self, value: float) -> float:
         return max(-self.config.max_step_mm, min(self.config.max_step_mm, value))
@@ -507,10 +504,6 @@ class ExecutorFlowAligner:
             f"Observed stream offset in the cylinder image frame: x={x_mm:.1f} mm, "
             f"y={y_mm:.1f} mm. The result will be verified by another short probe."
         )
-
-    @staticmethod
-    def _stop(executor: PourExecutor) -> None:
-        executor.stop()
 
 
 class X2PourExecutor:
@@ -542,6 +535,7 @@ class X2PourExecutor:
         self.ready = ready
         self.pourer = pourer
         self.hold_probe = hold_probe
+        self._last_probe_s = 0.0
         self.upright_tolerance_deg = upright_tolerance_deg
         self.control_epoch = control_epoch
         self.stopped = False
@@ -552,64 +546,116 @@ class X2PourExecutor:
             not self.stopped
             and self.session.session_id == self.ready.robot.session_id
             and self.session.handoff_id == self.ready.robot.handoff_id
+            and self.session.mode == self.ready.robot.mode
             and self.session.phase in phases
             and getattr(self.session, "control_epoch", None) == self.control_epoch
         )
 
-    def get_state(self) -> PourState:
+    def _sample(
+        self, measured: tuple[float, ...] | None = None,
+    ) -> tuple[PourState, tuple[float, ...]]:
         if not self._bound(allow_paused=True):
             raise RuntimeError("executor_handoff_mismatch")
-        measured = tuple(float(v) for v in self.pourer.arm.get_joint_states().position)
+        if measured is None:
+            sample = self.pourer.arm.get_joint_states(timeout=X2_RPC_TIMEOUT_S)
+            measured = tuple(float(v) for v in sample.position)
+        if len(measured) != 6 or not all(isfinite(v) for v in measured):
+            raise ValueError("invalid_joint_feedback")
         index = self.pourer.config.joint_index
         delta = measured[index] - self.pourer.upright[index]
         angle = degrees(delta) * self.pourer.config.direction
         if abs(angle) <= self.upright_tolerance_deg:
             angle = 0.0
+        started = time.monotonic()
         grip_verified, base_stopped = self.hold_probe()
-        return PourState(angle, angle == 0.0, grip_verified, base_stopped)
+        self._last_probe_s = time.monotonic() - started
+        if not self._bound(allow_paused=True):
+            raise RuntimeError("executor_handoff_mismatch")
+        return PourState(angle, angle == 0.0, grip_verified, base_stopped), measured
+
+    def get_state(self) -> PourState:
+        return self._sample()[0]
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
-        if (not self._bound() or not isfinite(angle_deg) or angle_deg < 0
+        if (not self._bound() or not isfinite(angle_deg) or not 0 <= angle_deg <= 180
                 or not isfinite(speed_deg_s) or speed_deg_s <= 0):
             return MotionResult(False, error="invalid_tilt_or_handoff")
-        before = self.get_state()
-        if not before.grip_verified or not before.base_stopped:
-            return MotionResult(False, error="hold_changed")
-        self.pourer.pour_pulse(PourProfile(angle_deg, 0.0, max(0.05, angle_deg / speed_deg_s)))
-        state = self.get_state()
-        if not state.grip_verified or not state.base_stopped:
-            return MotionResult(False, error="hold_changed")
-        return MotionResult(True, state)
+        if angle_deg == 0:
+            return self.return_upright()
+        profile = PourProfile(angle_deg, 0.0, max(0.05, angle_deg / speed_deg_s))
+        return self._move(lambda: self.pourer.pour_pulse(profile), angle_deg)
 
-    def return_upright(self) -> MotionResult:
+    def return_upright(
+        self, *, hold_s: float = 0.0, sleep_fn: Callable[[float], None] = sleep,
+    ) -> MotionResult:
+        return self._move(self.pourer.return_upright, 0.0, hold_s=hold_s, sleep_fn=sleep_fn)
+
+    def _move(
+        self, dispatch: Callable[[], tuple[float, ...] | None], target: float,
+        *, hold_s: float = 0.0, sleep_fn: Callable[[float], None] = sleep,
+    ) -> MotionResult:
         if not self._bound():
             return MotionResult(False, error="executor_handoff_mismatch")
-        self.pourer.return_upright()
-        state = self.get_state()
-        if not state.grip_verified or not state.base_stopped:
+        try:
+            if target == 0:
+                # Schedule the fresh grip/base check near the end of the hold.
+                # The last probe estimates latency only, never the current state.
+                window = min(self._last_probe_s, hold_s)
+                if hold_s > window:
+                    sleep_fn(hold_s - window)
+                if not self._bound():
+                    return MotionResult(False, error="executor_handoff_mismatch")
+                started = time.monotonic()
+                grip, stopped = self.hold_probe()
+                remaining = window - (time.monotonic() - started)
+                if grip is True and stopped is True and remaining > 0:
+                    sleep_fn(remaining)
+            else:
+                before = self.get_state()
+                grip, stopped = before.grip_verified, before.base_stopped
+            if grip is not True or stopped is not True:
+                return MotionResult(False, error="hold_changed")
+            if not self._bound():
+                return MotionResult(False, error="executor_handoff_mismatch")
+            # Use the very sample that verified all six joints. Older adapters
+            # with no returned sample still require a fresh feedback read.
+            measured = dispatch()
+            state, _ = self._sample(measured if isinstance(measured, tuple) else None)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - SDK transport boundary
+            return MotionResult(False, error=f"joint_motion_failed: {describe_failure(exc)}")
+        if state.grip_verified is not True or state.base_stopped is not True:
             return MotionResult(False, error="hold_changed")
-        if not state.upright:
-            return MotionResult(False, error="not_upright")
+        if abs(state.angle_deg - target) > self.upright_tolerance_deg:
+            return MotionResult(False, error="target_angle_unverified")
         return MotionResult(True, state)
 
     def update_upright_reference(self) -> MotionResult:
-        """Adopt measured joints after an external upright VLA adjustment."""
+        """Check the previous joint reference before adopting this same sample."""
         if not self._bound():
             return MotionResult(False, error="executor_handoff_mismatch")
-        grip_verified, base_stopped = self.hold_probe()
-        if not grip_verified or not base_stopped:
-            return MotionResult(False, error="hold_changed")
         try:
-            self.pourer.update_upright_reference()
-            state = self.get_state()
-        except (OSError, RuntimeError, ValueError) as exc:
-            return MotionResult(False, error=f"reference_update_failed: {exc}")
-        if not _verified_upright(state):
-            return MotionResult(False, error="reference_update_unverified")
+            state, measured = self._sample()
+            if not _verified_upright(state) or not self._bound():
+                return MotionResult(False, error="reference_update_unverified")
+            self.pourer.update_upright_reference(measured)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - SDK transport boundary
+            return MotionResult(False, error=f"reference_update_failed: {describe_failure(exc)}")
         return MotionResult(True, state)
 
     def stop(self) -> None:
+        if self.stopped:
+            return
+        if not self._bound(allow_paused=True):
+            raise RuntimeError("executor_handoff_mismatch")
         self.stopped = True
-        self.pourer.clear_action_queue()
-        self.pourer.hold()
-        self.session.stop()
+        errors = []
+        try:
+            if self.session.phase == "pour":
+                errors = request_hold(self.pourer)
+        finally:
+            try:
+                self.session.stop()
+            except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report every stop failure
+                errors.append(f"session.stop: {describe_failure(exc)}")
+        if errors:
+            raise RuntimeError(", ".join(errors))

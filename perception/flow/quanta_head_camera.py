@@ -33,6 +33,7 @@ class QuantaHeadCamera:
         self._stop = threading.Event()
         self._condition = threading.Condition()
         self._latest = None
+        self.last_received_s: float | None = None
         self._call = None
         self._fatal = None
         self._thread = threading.Thread(target=self._receive, daemon=True)
@@ -50,12 +51,13 @@ class QuantaHeadCamera:
                     for message in call:
                         if self._stop.is_set():
                             return
+                        received = time.monotonic()
                         image = cv2.imdecode(
                             np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR
                         )
                         if image is not None:
                             with self._condition:
-                                self._latest = (image, time.monotonic())
+                                self._latest = (image, received)
                                 self._condition.notify_all()
                         failures = 0
                 except grpc.RpcError as exc:
@@ -97,7 +99,9 @@ class QuantaHeadCamera:
                     raise RuntimeError(f"Quanta head camera failed: {self._fatal}")
                 if self._latest is not None:
                     image, received = self._latest
+                    self._latest = None
                     if time.monotonic() - received < 0.5:
+                        self.last_received_s = received
                         return True, image.copy()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
