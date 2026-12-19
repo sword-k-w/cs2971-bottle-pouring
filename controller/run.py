@@ -6,11 +6,12 @@ import sys
 from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
+from time import sleep
 from typing import get_args
 
 from robot.results import StopResult
 
-from .adapters.mock import build_mock_controller
+from .adapters.mock import build_adaptive_controller
 from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
 from .monitor import monitor_progress
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
@@ -115,8 +116,9 @@ def main(argv: list[str] | None = None) -> int:
         elif records is None:
             records = _default_records(task)
         log = TaskLog(on_event=_show)
-        controller = build_mock_controller(
+        controller = build_adaptive_controller(
             records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
+            sleep_fn=sleep if reader is not None else lambda _: None,
             scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
         )
         with monitor_progress(log, lambda msg: print(msg, file=sys.stderr, flush=True),

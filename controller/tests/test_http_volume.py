@@ -1,16 +1,17 @@
 """Local HTTP integration. The real bridge runs without a phone, hdc or CV packages."""
 
+import json
+import socket
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-import json
 from pathlib import Path
-import socket
 from tempfile import TemporaryDirectory
-import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from controller.adapters.mock import build_mock_controller
-from controller.adapters.volume import HttpVolumeReader, _decode_response, main as read_once
+from controller.adapters.volume import HttpVolumeReader, _decode_response
+from controller.adapters.volume import main as read_once
 from controller.run import main as run_task
 from controller.types import VolumeReading
 from perception.volume.hdc_camera import HdcCameraServer
@@ -59,7 +60,7 @@ class HttpVolumeTests(unittest.TestCase):
         camera.capture.side_effect = [ConnectionError("USB disconnected"), b"photo"]
         with TemporaryDirectory() as tmp, HdcCameraServer(camera, control_port=0) as bridge, \
                 patch("perception.volume.read_volume", return_value=Reading("cv", "ok", 40)), \
-                patch("controller.examples.pour_example.sleep") as settle, \
+                patch("controller.run.sleep") as wait, \
                 patch("builtins.input", side_effect=["RESTART"]), \
                 redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             log = Path(tmp) / "tasks.jsonl"
@@ -77,8 +78,7 @@ class HttpVolumeTests(unittest.TestCase):
         self.assertEqual(first["volume_source"], "http")
         self.assertEqual(second["volume_source"], "http")
         self.assertEqual(camera.capture.call_count, 2)
-        self.assertEqual(settle.call_count, 2)
-        settle.assert_called_with(2.0)
+        self.assertEqual(wait.call_args_list.count(call(2.0)), 2)
 
     def test_timeout_and_refused_connection_have_no_volume(self) -> None:
         with socket.socket() as listener:

@@ -22,16 +22,18 @@ python -m unittest discover -s controller/tests -v
 ## 1. 总控调用方式
 
 ```python
-from controller.adapters.mock import build_mock_controller
+from controller.adapters.mock import build_adaptive_controller
 from controller.types import Task
 
 task = Task(color="blue", target_ml=40.0)
-controller = build_mock_controller([{"status": "ok", "volume_ml": 40.0}])
+controller = build_adaptive_controller([{"status": "ok", "volume_ml": 40.0}])
 result = controller.run(task, initial_volume_ml=0.0)
 assert result.success
 ```
 
-[build_mock_controller](../controller/adapters/mock.py) 负责组装默认模拟任务。直接构造 `TaskController` 时，传入 `robot=RuntimeSession(runtime)`、`pour`、`reader` 和以下四个工厂。总控在取得对应阶段的设备接口后才调用工厂。构造期间不得发出动作。
+[build_adaptive_controller](../controller/adapters/mock.py) 为总控组装模拟任务，使用 `AdaptivePourController` 和 `ArmRobotPourExecutor`。默认根据液量分档倾倒，联调试流时可以传入 `aligner=ExecutorFlowAligner(...)`。同文件的 `build_mock_controller()` 保留 `DemoPour` 和 `TrajectoryExecutor`，供总控独立测试使用。
+
+直接构造 `TaskController` 时，传入 `robot=RuntimeSession(runtime)`、`pour`、`reader` 和以下四个工厂。总控在取得对应阶段的设备接口后才调用工厂。构造期间不得发出动作。
 
 | 工厂 | 返回接口 | 创建时机 |
 | --- | --- | --- |
@@ -163,16 +165,16 @@ assert result.success and result.ready is not None
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
-[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。
+[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。总控装配时设置 `retry_read_errors=False`，将 `error` 直接交给总控处理。独立使用 `AdaptivePourController` 时默认允许对 `error` 补读。
 
 连接或读取超时返回 `error` 和 `read_timeout`，连接失败返回 `bridge_unavailable` 及异常类型。非 200 响应保留 HTTP 状态码和桥接服务返回的错误原因，例如 `http_503: USB disconnected`。非法读数返回 `invalid_read_response`。以上情况均保留 `volume_ml=None`。
 
 ```python
-from controller.adapters.mock import build_mock_controller
+from controller.adapters.mock import build_adaptive_controller
 from controller.adapters.volume import HttpVolumeReader
 
 reader = HttpVolumeReader("http://127.0.0.1:8444/read", timeout_s=15)
-controller = build_mock_controller(reader=reader, settle_s=2.0)
+controller = build_adaptive_controller(reader=reader, settle_s=2.0)
 ```
 
 构造适配器不会发起采图。单次读数和总控命令见[手机读数联调](architecture.md#手机读数联调)。

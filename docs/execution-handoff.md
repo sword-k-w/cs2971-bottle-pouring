@@ -49,7 +49,7 @@
 | 负责人 | 起点 | 运行命令 |
 | --- | --- | --- |
 | [李文桢](#李文桢) | [抓取](../controller/examples/robot_grasp.py)和[归位](../controller/examples/robot_reset.py) | `python -m controller.examples.robot_grasp` 和 `python -m controller.examples.robot_reset` |
-| [张恩同](#张恩同) | [倾倒](../controller/examples/robot_pour.py)和[模拟轨迹执行器](../controller/examples/trajectory_executor.py) | `python -m controller.examples.robot_pour` |
+| [张恩同](#张恩同) | [倾倒](../controller/examples/robot_pour.py)和[倾倒轨迹执行器](../pouring/arm_executor.py) | `python -m controller.examples.robot_pour` |
 | [王健豪](#王健豪) | [总控](../controller/state_machine.py)和[跨模块测试](../controller/tests/test_staged_controller.py) | `python -m controller.examples.robot_task`、`python -m unittest discover -s controller/tests -v` |
 
 ### 李文桢
@@ -62,7 +62,7 @@
 ### 张恩同
 
 - [ ] **倾倒执行**。用 `prepare_pour()` 提供的 `ArmRobot` 和 `PourReady` 构造自己的 `PourExecutor`。负责精确对准、瓶口补偿、倾斜、保持、回正与状态查询，复用公共轨迹接口。保留原 `pour_pulse()` 时由外层回正一次，完整周期轨迹已回正时不得再调用 `return_upright()`。
-- [ ] **倾倒策略**。在联调入口同时替换 `DemoPour` 和 `TrajectoryExecutor`，保留 [sample_reader()](../controller/examples/module_fixtures.py)。实现 `PourController.run()`，静置后读取 `VolumeReader`，限制补读次数和等待时间，按[结果约定](module-boundaries.md#结果与恢复)返回 `PourResult`。如使用[模型建议](model-provider.md)，在策略构造时注入 `ModelProvider`，核对请求与当前观测。
+- [ ] **倾倒策略**。[联调入口](../controller/adapters/mock.py) 已配套使用 `AdaptivePourController` 与 `ArmRobotPourExecutor`。使用 [sample_reader()](../controller/examples/module_fixtures.py) 验证 `PourController.run()`，静置后读取 `VolumeReader`，限制补读次数和等待时间，按[结果约定](module-boundaries.md#结果与恢复)返回 `PourResult`。如使用[模型建议](model-provider.md)，在策略构造时注入 `ModelProvider`，核对请求与当前观测。
 - [ ] **实验恢复**。支持暂停恢复时实现 `resume_from_hold()`。使用新绑定的执行器先补读，沿用累计倾倒次数。补读成功前不得再次倾倒。
 - [ ] **验收**。覆盖正常、超量、量程外、遮挡、持续倒退和回正失败。每轮只回正一次。读数未知时不沿用历史值加液，动作失败不能归类为读数不可用。
 

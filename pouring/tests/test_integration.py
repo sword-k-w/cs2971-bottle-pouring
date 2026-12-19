@@ -7,13 +7,16 @@ from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.pour_example import DemoExecutor
 from controller.examples.volume_example import DemoReader
 from controller.types import MotionResult, PourResult, PourState, Task
-from pouring.integration import (
-    AdaptivePourConfig, AdaptivePourController, AlignmentRequest, ExecutorFlowAligner,
-    VlaAlignmentCorrector, X2PourExecutor,
-)
-from pouring.controller import PourProfile
+from pouring.controller import DEFAULT_PROFILES, PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
-from pouring.controller import DEFAULT_PROFILES
+from pouring.integration import (
+    AdaptivePourConfig,
+    AdaptivePourController,
+    AlignmentRequest,
+    ExecutorFlowAligner,
+    VlaAlignmentCorrector,
+    X2PourExecutor,
+)
 from pouring.source_level import SourceLevelAnglePlanner, SourceLevelReading
 
 
@@ -73,6 +76,12 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.attempts, 0)
         tilt.assert_not_called()
+
+    def test_standalone_policy_still_retries_reader_errors_by_default(self):
+        reader = DemoReader([{"status": "error"}, {"status": "ok", "volume_ml": 40}])
+        result = self.policy.run(self.task, self.ready, self.executor, reader)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.attempts, 1)
 
     def test_unreadable_retry_does_not_tilt_again(self):
         with unittest.mock.patch.object(
