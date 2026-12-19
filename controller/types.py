@@ -7,10 +7,14 @@ from dataclasses import dataclass
 from math import hypot, isclose, isfinite
 from typing import Literal, get_args
 
-Arm = Literal["left", "right"]
+# Preserve the public controller.types imports used by task adapters.
+from robot.types import (
+    Arm as Arm, Mode as Mode, SessionPhase as SessionPhase, Vector3 as Vector3,
+)
+
 Color = Literal["red", "green", "blue", "yellow"]
-Mode = Literal["mock", "live"]
-Vector3 = tuple[float, float, float]
+Scenario = Literal["experiment", "test"]
+PourIssue = Literal["reading_unavailable", "goal_unreached"]
 ReadingStatus = Literal["ok", "below_range", "above_range", "unreadable", "error"]
 
 
@@ -42,7 +46,7 @@ class Task:
 
     def __post_init__(self) -> None:
         if self.color not in get_args(Color) or not _positive(self.target_ml):
-            raise ValueError("Expected a competition color and a positive target_ml")
+            raise ValueError("Expected a valid bottle color and a positive target_ml")
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,7 @@ class CylinderState:
 class RobotState:
     mode: Mode
     session_id: str
+    handoff_id: str
     observation_id: str
     holding: bool
     base_stopped: bool
@@ -100,7 +105,8 @@ class PourReady:
         r = self.robot
         if self.arm not in get_args(Arm) or r.mode not in get_args(Mode):
             raise ValueError("Expected a concrete arm and session mode")
-        if not r.session_id or not r.observation_id:
+        if not all(isinstance(key, str) and key.strip()
+                   for key in (r.session_id, r.handoff_id, r.observation_id)):
             raise ValueError("Missing handoff source")
         if not all(flag is True for flag in (r.holding, r.base_stopped, r.grip_verified, r.upright)):
             raise ValueError("Handoff requires a stationary base and verified upright hold")
@@ -116,6 +122,15 @@ class GraspResult:
         _check_result(self.success, self.error)
         if self.success != (self.ready is not None):
             raise ValueError("Only a successful grasp provides PourReady")
+
+
+@dataclass(frozen=True)
+class ResetResult:
+    success: bool
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        _check_result(self.success, self.error)
 
 
 @dataclass(frozen=True)
@@ -166,6 +181,9 @@ class PourResult:
     measured_ml: float | None
     attempts: int
     error: str | None = None
+    # Only explicit, verified end-of-cycle outcomes permit further handling.
+    issue: PourIssue | None = None
+    last_known_ml: float | None = None
 
     def __post_init__(self) -> None:
         _check_result(self.success, self.error)
@@ -176,3 +194,12 @@ class PourResult:
                 raise ValueError("Successful pour requires a final reading")
         elif not _number(self.measured_ml) or self.measured_ml < 0:
             raise ValueError("Invalid measured volume")
+        if self.issue is not None:
+            if self.success or self.attempts == 0 or self.issue not in get_args(PourIssue):
+                raise ValueError("Expected an unsuccessful pour with at least one attempt")
+            if self.issue == "reading_unavailable" and self.measured_ml is not None:
+                raise ValueError("An unavailable reading cannot provide a final volume")
+        if self.last_known_ml is not None and (
+            not _number(self.last_known_ml) or self.last_known_ml < 0
+        ):
+            raise ValueError("Invalid previous volume")

@@ -1,40 +1,85 @@
 """A fixed, synthetic hold observation, independent of any grasp planner."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from uuid import uuid4
 
-from controller.interfaces import GraspController, RobotSession
-from controller.types import (
-    BottleState, CylinderState, GraspResult, Mode, PourReady, RobotState, Task,
-)
+from controller.adapters.grasp import GraspAdapter
+from controller.adapters.session import MockSession
+from controller.interfaces import GraspController, GraspFailure, HoldReport, RobotSession
+from controller.types import Color, Task
+
+DemoSession = MockSession
 
 
 @dataclass
-class DemoSession:
-    session_id: str = "offline-demo"
-    mode: Mode = "mock"
-    stopped: bool = False
+class DemoGraspBackend:
+    """Produce a synthetic hold and its next observation in one Python call."""
 
-    def stop(self) -> None:
-        self.stopped = True
+    progress: Callable[[str], None] | None = None
 
-
-class DemoGrasp:
-    def run(self, task: Task, robot: RobotSession) -> GraspResult:
+    def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         if robot.mode != "mock":
-            return GraspResult(False, error="mock_session_required")
-        ready = PourReady(
-            arm="left",
-            bottle=BottleState(
-                color=task.color, height_m=0.12, radius_m=0.03, grasp_offset_m=0.04,
-                mouth_xyz_m=(0.5, 0.1, 1.0), axis_local=(0.0, 0.0, 1.0),
-            ),
-            cylinder=CylinderState(rim_xyz_m=(0.5, 0.0, 0.97), outer_radius_m=0.02),
-            robot=RobotState(
-                mode=robot.mode, session_id=robot.session_id, observation_id="demo-frame-1",
-                holding=True, base_stopped=True, grip_verified=True, upright=True,
-            ),
-        )
-        return GraspResult(True, ready=ready)
+            return {"error": "mock_session_required"}
+        if robot.phase != "grasp":
+            return {"error": "grasp_control_required"}
+        if self.progress:
+            self.progress("grip_verified")
+        # Only the legacy MockSession needs manual publication. See robot_grasp.py for device views.
+        hold_request_id = uuid4().hex
+        hold_observation_id = uuid4().hex
+        observation_id = uuid4().hex
+        robot.publish_observation(observation_id, phase="grasp", handoff_id=None)
+        if self.progress:
+            self.progress("holding_at_cylinder")
+
+        return sample_hold_report(robot.session_id, color, hold_request_id,
+                                  hold_observation_id, observation_id)
+
+
+def sample_hold_report(
+    session_id: str, color: Color, hold_request_id: str,
+    hold_observation_id: str, observation_id: str,
+) -> HoldReport:
+    """Synthetic verified left-arm hold shared by both offline execution paths."""
+    return {
+        "session_id": session_id,
+        "hold_request_id": hold_request_id,
+        "hold_observation_id": hold_observation_id,
+        "request": {
+            "environment": "mock",
+            "request_id": uuid4().hex,
+            "previous": {
+                "command": {"cmd": "hold", "request_id": hold_request_id, "tag": "hold"},
+                "result": {"status": "feedback_verified", "feedback": {"holding": True}},
+                "executed": True,
+            },
+            "context": {
+                "target": color, "arm": "auto", "frame": "chassis_base_link",
+                "observation_id": observation_id,
+                "robot_status": {"motion": {"is_moving": False, "is_navigating": False}},
+                "scene": {
+                    "holding": True,
+                    "payload": {
+                        "arm": "left", "height": 0.12, "radius": 0.03, "offset": 0.04,
+                        "axis_local": [0.0, 0.0, 1.0], "trial_verified": True,
+                    },
+                },
+            },
+        },
+        # TODO(李文桢) 用同一帧观测核实瓶色、瓶口与量筒口位置、量筒外半径、
+        # 夹持稳定性和瓶身姿态。无法核实时返回 GraspFailure。
+        "measurements": {
+            "observation_id": observation_id, "bottle_color": color,
+            "mouth_xyz_m": [0.5, 0.1, 1.0], "rim_xyz_m": [0.5, 0.0, 0.97],
+            "outer_radius_m": 0.02, "grip_verified": True, "upright": True,
+        },
+    }
+
+
+class DemoGrasp(GraspAdapter):
+    def __init__(self, progress: Callable[[str], None] | None = None) -> None:
+        super().__init__(DemoGraspBackend(progress))
 
 
 if __name__ == "__main__":

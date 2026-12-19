@@ -1,0 +1,89 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from pouring.controller import DEFAULT_PROFILES, PourLevel, PourProfile
+from pouring.live_cli import build_parser, main
+from pouring.source_level import FixedStartAnglePlanner
+
+
+class LiveCliTests(unittest.TestCase):
+    def test_observe_requires_no_motion_flag(self):
+        args = build_parser().parse_args(["--arm", "right", "observe"])
+        self.assertEqual(args.command, "observe")
+        self.assertFalse(hasattr(args, "execute_steps"))
+
+    def test_pour_defaults_are_conservative(self):
+        args = build_parser().parse_args([
+            "--arm", "right", "pour", "--target-ml", "20", "--color", "blue",
+            "--flow-url", "http://flow/read", "--volume-url", "http://volume/read",
+        ])
+        self.assertEqual(args.start_angle, 20.0)
+        self.assertEqual(args.angle_step, 1.0)
+        self.assertEqual(args.execute_steps, 1)
+        self.assertEqual(args.action_hz, 5.0)
+
+    def test_fixed_planner_advances_and_builds_formal_profiles(self):
+        planner = FixedStartAnglePlanner(20, 2, 30)
+        template = PourProfile(1, 0.2, 1.0)
+        self.assertEqual(planner.probe_profile(template).angle_deg, 20)
+        planner.observe_flow(False)
+        self.assertEqual(planner.probe_profile(template).angle_deg, 22)
+        profiles = planner.formal_profiles(DEFAULT_PROFILES)
+        self.assertEqual(profiles[PourLevel.FINE].angle_deg, 22)
+        self.assertEqual(profiles[PourLevel.COARSE].angle_deg, 24)
+        planner.observe_flow(False)
+        planner.observe_flow(True)
+        self.assertEqual(profiles[PourLevel.FINE].angle_deg, 24)
+        self.assertEqual(profiles[PourLevel.COARSE].angle_deg, 26)
+
+    def run_interrupted_pour(self, *, stop_fails):
+        robot = Mock()
+        robot.left_gripper.get_position.return_value.position = 0.2
+        twist = robot.chassis.get_odometry.return_value.twist.twist
+        twist.linear.x = twist.linear.y = twist.angular.z = 0.0
+        pourer = Mock()
+        pourer.config.arm = "left"
+        pourer.config.joint_index = 5
+        pourer.config.direction = 1
+        pourer.upright = (0.0,) * 6
+        pourer.arm.get_joint_states.return_value.position = pourer.upright
+        if stop_fails:
+            pourer.hold.side_effect = OSError("hold disconnected")
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "result.json"
+            with patch("pouring.live_cli._confirm"), \
+                    patch("pouring.live_cli.connect_x2robot", return_value=robot), \
+                    patch("pouring.live_cli._api"), \
+                    patch("pouring.live_cli.X2JointPourer", return_value=pourer), \
+                    patch("pouring.live_cli.FlowHttpClient") as flow, redirect_stdout(io.StringIO()):
+                flow.return_value.reset.side_effect = KeyboardInterrupt()
+                status = main([
+                    "--arm", "left", "--output", str(output), "pour", "--target-ml", "40",
+                    "--color", "blue", "--flow-url", "http://flow/read", "--volume-url", "http://volume/read",
+                ])
+            self.assertEqual(status, 1)
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("KeyboardInterrupt", report["error"])
+            pourer.hold.assert_called_once()
+            pourer.pour_pulse.assert_not_called()
+            return report
+
+    def test_live_report_separates_interruption_and_failed_stop(self):
+        report = self.run_interrupted_pour(stop_fails=True)
+        self.assertEqual(report["stop_status"], "unconfirmed")
+        self.assertIn("hold disconnected", report["stop_error"])
+
+    def test_live_report_only_claims_a_hold_request(self):
+        report = self.run_interrupted_pour(stop_fails=False)
+        self.assertEqual(report["stop_status"], "hold_requested")
+        self.assertIsNone(report["stop_error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

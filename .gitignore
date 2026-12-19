@@ -1,4 +1,25 @@
 .DS_Store
 
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local Python environments and package artifacts
+.venv/
+venv/
+env/
+*.whl
+
+# Local reference documents; project documentation remains tracked
+/docs/WALL-OSS-*.pdf
+/docs/system-design.md
+
 # 内部任务参考照片，不作为学生资料发布
 /六轴机械臂/任务照片/原始材料.jpg
+
+# Local offline task history
+/logs/controller.jsonl
