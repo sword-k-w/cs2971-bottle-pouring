@@ -52,6 +52,18 @@ class TaskControllerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.controller.run(self.task, initial_volume_ml=0)
 
+    def test_overshoot_keeps_handoff_and_completes_return(self) -> None:
+        controller = build_mock_controller([])
+        miss = PourResult(False, 40, 43, 1, "overshoot", "goal_unreached")
+        with patch.object(controller.pour, "run", return_value=miss), \
+                patch.object(ExampleReset, "run", autospec=True, side_effect=ExampleReset.run) as reset:
+            result = controller.run(self.task, initial_volume_ml=0)
+        self.assertTrue(result.completed)
+        self.assertFalse(result.goal_reached)
+        self.assertEqual(result.pour, miss)
+        self.assertEqual(result.reset, ResetResult(True))
+        reset.assert_called_once()
+
     def test_no_skipping_or_leaving_terminal_state(self) -> None:
         log = TaskLog()
         with self.assertRaises(RuntimeError):

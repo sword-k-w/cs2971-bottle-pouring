@@ -13,6 +13,7 @@ class MockSession:
         self.session_id = uuid4().hex if session_id is None else session_id
         self.mode = mode
         self._phase: SessionPhase = "grasp"
+        self._control_epoch = 1
         self._ready: PourReady | None = None
         self._observation_id: str | None = None
         self.state = PourState(0.0, upright=True, grip_verified=False, base_stopped=True)
@@ -20,6 +21,10 @@ class MockSession:
     @property
     def phase(self) -> SessionPhase:
         return self._phase
+
+    @property
+    def control_epoch(self) -> int:
+        return self._control_epoch
 
     @property
     def stopped(self) -> bool:
@@ -74,9 +79,11 @@ class MockSession:
             else:
                 validate_hold(self.state)
         self._phase = phase
+        self._control_epoch += 1
 
     def stop(self) -> None:
         # Stopping revokes the handoff. It never releases the bottle or commands a return.
         self._phase = "stopped"
+        self._control_epoch += 1
         self._ready = None
         self._observation_id = None
