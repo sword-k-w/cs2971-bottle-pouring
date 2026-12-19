@@ -56,11 +56,12 @@ class TaskControllerTests(unittest.TestCase):
         controller = build_mock_controller([])
         miss = PourResult(False, 40, 43, 1, "overshoot", "goal_unreached")
         with patch.object(controller.pour, "run", return_value=miss), \
-                patch.object(controller.reset, "run", wraps=controller.reset.run) as reset:
+                patch.object(ExampleReset, "run", autospec=True, side_effect=ExampleReset.run) as reset:
             result = controller.run(self.task, initial_volume_ml=0)
         self.assertTrue(result.completed)
         self.assertFalse(result.goal_reached)
         self.assertEqual(result.pour, miss)
+        self.assertEqual(result.reset, ResetResult(True))
         reset.assert_called_once()
 
     def test_no_skipping_or_leaving_terminal_state(self) -> None:

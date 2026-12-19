@@ -11,9 +11,8 @@ from pathlib import Path
 
 import cv2
 
-from .detector import FlowDetection, FlowDetector, FlowDetectorConfig
 from .cylinder_locator import AutomaticCylinderLocator
-from .quanta_head_camera import QuantaHeadCamera
+from .detector import FlowDetection, FlowDetector, FlowDetectorConfig
 
 
 class DetectionBuffer:
@@ -21,38 +20,86 @@ class DetectionBuffer:
         self.retain_s = retain_s
         self._lock = threading.Lock()
         self._latest_observation: tuple[float, FlowDetection] | None = None
+        self._probe_started_s: float | None = None
+        self._invalid_probe: FlowDetection | None = None
         self._latest_flow: tuple[float, FlowDetection] | None = None
 
-    def update(self, detection: FlowDetection) -> None:
+    def update(self, detection: FlowDetection, *, received_s: float | None = None) -> None:
+        received = time.monotonic() if received_s is None else received_s
         with self._lock:
-            item = (time.monotonic(), detection)
+            # A slow detection may complete after the next POST /reset.
+            if self._probe_started_s is not None and received < self._probe_started_s:
+                return
+            previous = self._latest_observation
+            if previous is not None and received < previous[0]:
+                return
+            if self._probe_started_s is not None and self._invalid_probe is None:
+                # A late frame cannot prove what happened while the camera was silent.
+                last = previous[0] if previous is not None else self._probe_started_s
+                if received - last > self.retain_s:
+                    self._invalid_probe = FlowDetection(
+                        "unreadable", False, False, None, None, 0.0, reason="observation_gap",
+                    )
+            item = (received, detection)
             self._latest_observation = item
-            if detection.flow_detected:
+            if detection.status != "ok":
+                self._latest_flow = None
+                if self._probe_started_s is not None:
+                    self._invalid_probe = detection
+            elif detection.flow_detected:
                 self._latest_flow = item
 
     def payload(self) -> dict:
         with self._lock:
-            flow = self._latest_flow
+            if self._invalid_probe is not None:
+                return self._invalid_probe.as_payload()
+            now = time.monotonic()
             observation = self._latest_observation
-        now = time.monotonic()
-        item = flow if flow is not None and now - flow[0] <= self.retain_s else observation
-        if item is None or now - item[0] > self.retain_s:
-            return {
-                "status": "unreadable",
-                "flow_detected": False,
-                "inside_cylinder": False,
-                "confidence": 0.0,
-                "reason": "no_recent_observation",
-            }
+            active = self._probe_started_s is not None
+            if observation is None or now - observation[0] > self.retain_s:
+                missing = FlowDetection(
+                    "unreadable", False, False, None, None, 0.0, reason="no_recent_observation",
+                )
+                if active and (observation is not None or now - self._probe_started_s > self.retain_s):
+                    self._invalid_probe = missing
+                return missing.as_payload()
+
+            # Fresh idle frames after upright return do not erase this probe's flow.
+            # Outside a probe, /read is a rolling camera preview.
+            flow = self._latest_flow
+            item = flow if flow and (active or now - flow[0] <= self.retain_s) else observation
         captured, detection = item
         payload = detection.as_payload()
         payload["age_ms"] = round((now - captured) * 1000, 1)
         return payload
 
+    def _ready(self) -> bool:
+        latest = self._latest_observation
+        return (latest is not None and latest[1].status == "ok"
+                and time.monotonic() - latest[0] <= self.retain_s)
+
+    def ready(self) -> bool:
+        with self._lock:
+            return self._ready()
+
+    def begin_probe(self) -> bool:
+        """Check camera readiness and discard the previous probe atomically."""
+        with self._lock:
+            if not self._ready():
+                return False
+            self._clear()
+            self._probe_started_s = time.monotonic()
+            return True
+
+    def _clear(self) -> None:
+        self._latest_observation = None
+        self._latest_flow = None
+        self._invalid_probe = None
+        self._probe_started_s = None
+
     def clear(self) -> None:
         with self._lock:
-            self._latest_observation = None
-            self._latest_flow = None
+            self._clear()
 
 
 class FlowWorker:
@@ -87,6 +134,11 @@ class FlowWorker:
             while not self.stop.is_set():
                 ok, frame = self.camera.read(timeout_s=1.0)
                 if not ok:
+                    self.buffer.update(FlowDetection(
+                        "unreadable", False, False, None, None, 0.0, reason="camera_timeout",
+                    ))
+                    if self.detector is not None:
+                        self.detector.reset()
                     continue
                 if self.detector is None:
                     rim, debug = self.locator.process(frame)
@@ -110,8 +162,9 @@ class FlowWorker:
                         f"center=({rim.cx:.1f}, {rim.cy:.1f}), "
                         f"radii=({rim.rx:.1f}, {rim.ry:.1f}), score={rim.score:.2f}"
                     )
+                received = getattr(self.camera, "last_received_s", time.monotonic())
                 detection, debug = self.detector.process(frame)
-                self.buffer.update(detection)
+                self.buffer.update(detection, received_s=received)
                 self._write_debug(debug)
         except Exception as exc:
             self.fatal = exc
@@ -139,7 +192,7 @@ def make_handler(buffer: DetectionBuffer, worker: FlowWorker):
                     self._json(200, buffer.payload())
                 return
             if self.path == "/healthz":
-                ready = worker.fatal is None and worker.detector is not None
+                ready = worker.fatal is None and worker.detector is not None and buffer.ready()
                 self._json(
                     200 if ready else 503,
                     {
@@ -153,10 +206,9 @@ def make_handler(buffer: DetectionBuffer, worker: FlowWorker):
 
         def do_POST(self):
             if self.path == "/reset":
-                if worker.fatal is not None or worker.detector is None:
+                if worker.fatal is not None or worker.detector is None or not buffer.begin_probe():
                     self._json(503, {"ok": False, "reason": "flow_observation_not_ready"})
                     return
-                buffer.clear()
                 self._json(200, {"ok": True})
                 return
             self._json(404, {"error": "not found"})
@@ -232,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         detector = None
         locator = AutomaticCylinderLocator()
+    from .quanta_head_camera import QuantaHeadCamera
+
     camera = QuantaHeadCamera(None if args.server == "local" else args.server)
     buffer = DetectionBuffer(args.retain_seconds)
     worker = FlowWorker(

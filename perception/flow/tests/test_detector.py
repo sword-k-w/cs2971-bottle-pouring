@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -20,6 +21,25 @@ class FlowDetectorTests(unittest.TestCase):
             min_stream_pixels=10,
         )
         self.background = np.zeros((200, 200, 3), dtype=np.uint8)
+        cv2.ellipse(self.background, (100, 100), (40, 20), 0, 0, 360, (180, 180, 180), 2)
+
+    def test_blank_or_obscured_frame_is_not_evidence_of_no_flow(self):
+        detector = FlowDetector(self.config)
+        covered = self.background.copy()
+        covered[:, :115] = 0
+        for frame in (np.zeros_like(covered), np.full_like(covered, 255), covered):
+            detector.process(self.background)
+            result, _ = detector.process(frame)
+            self.assertEqual(result.status, "unreadable")
+            self.assertEqual(result.confidence, 0)
+            self.assertEqual(detector.process(self.background)[0].status, "unreadable")
+            valid, _ = detector.process(self.background)
+            self.assertEqual(valid.status, "ok")
+            self.assertFalse(valid.flow_detected)
+
+    def test_clipped_rim_is_unreadable(self):
+        detector = FlowDetector(replace(self.config, cylinder_cx=20))
+        self.assertEqual(detector.process(self.background)[0].status, "unreadable")
 
     def detect_line(self, end):
         detector = FlowDetector(self.config)
