@@ -449,7 +449,14 @@ class _Lift(_Reader[LiftState]):
     def move_to(self, height_m: float, *, context: ActionContext) -> ExecutionResult[LiftState]:
         def plan(s: RobotFeedback) -> tuple[RobotFeedback, LiftState]:
             target = replace(s.lift, height_m=height_m)
-            return replace(s, lift=target), target
+            # Both arms ride on the lift. Joint angles remain fixed during this move.
+            dz = height_m - s.lift.height_m
+            arms = {}
+            for side, arm in s.arms.items():
+                x, y, z = arm.tcp_pose.position_m
+                pose = replace(arm.tcp_pose, position_m=(x, y, z + dz))
+                arms[side] = replace(arm, tcp_pose=pose)
+            return replace(s, lift=target, arms=arms), target
 
         return self._view._runtime._execute(self._view._grant, context, "lift", plan)
 

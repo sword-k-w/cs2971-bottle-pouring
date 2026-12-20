@@ -77,6 +77,8 @@ def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult |
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["mock"], default="mock")
+    parser.add_argument("--gpt", action="store_true",
+                        help="Use paid Astra planning for staged mock grasp, transfer and reset")
     parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
     parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
     parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
@@ -107,6 +109,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    planner = None
+    if args.gpt:
+        from exp.staged.planning import AstraProvider
+        from exp.staged.demo import mock_transfer
+        from exp.staged.integration import build_controller
+        from robot.mock import MockRobot
+        from .examples.volume_example import DemoReader
+        try:
+            planner = AstraProvider()
+        except ValueError as exc:
+            parser.error(str(exc))
+        print("将通过 OpenAI API 逐轮调用 GPT-6.3 Astra，按用量计费。机器人和头腕图像均为模拟数据。")
     records = args.readings
     volume_source = "http" if reader is not None else "mock"
     while True:
@@ -115,10 +129,19 @@ def main(argv: list[str] | None = None) -> int:
         elif records is None:
             records = _default_records(task)
         log = TaskLog(on_event=_show)
-        controller = build_mock_controller(
-            records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
-            scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
-        )
+        options = dict(scenario=args.scenario, operator=_prompt if args.interactive else None, log=log)
+        if planner is not None:
+            transfer = mock_transfer(model=planner, color=task.color)
+            transfer.progress = log.progress
+            controller = build_controller(
+                MockRobot(), transfer,
+                reader=reader if reader is not None else DemoReader(records),
+                settle_s=2.0 if reader is not None else 0.0, **options,
+            )
+        else:
+            controller = build_mock_controller(
+                records, reader=reader, settle_s=2.0 if reader is not None else 0.0, **options,
+            )
         with monitor_progress(log, lambda msg: print(msg, file=sys.stderr, flush=True),
                               warn_s=args.warn_s, check_s=args.check_s):
             result = controller.run(task, initial_volume_ml=0.0)

@@ -53,8 +53,11 @@ python -m unittest discover -s controller/tests -v
 │   ├── model-provider.md          # 模型服务接入与异常处理
 │   ├── course-overview.md         # 课程总 README（赛道总览、时间线、评分说明）
 │   └── quantum-x1-pro-manual.pdf  # 量子一号 Pro 产品说明手册
+├── exp/                           # 真机实验、示范采集与仿真
 └── wall-x/                        # wall-x 开源全链路框架（git submodule）
 ```
+
+实验环境、脚本入口和数据位置见 [实验指南](exp/README.md)。
 
 ## 协作约定
 

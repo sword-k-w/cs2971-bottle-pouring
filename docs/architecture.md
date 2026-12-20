@@ -4,6 +4,8 @@
 
 [controller](../controller/) 提供[总控状态机](../controller/state_machine.py)、[离线组装入口](../controller/adapters/mock.py)、[手机读数适配器](../controller/adapters/volume.py)和[公共接口](interfaces.md)。抓取、倾倒和归位均为模拟动作。液量默认使用预设值，也可从手机相机桥实时读取。
 
+抓取与归位模块的[分阶段联调入口](../exp/staged/README.md)接入两次试提、转运和原位放瓶。原有 [X1 实验宿主](../exp/tasks/gpt.md)独立运行。
+
 ## 任务流程
 
 正常流程中，总控依次调用各阶段一次。`PourController.run()` 在一次调用内完成多轮倾倒，根据液面读数决定是否继续，并控制每轮的倾角、速度、持续时间和回正后的静置时间。
