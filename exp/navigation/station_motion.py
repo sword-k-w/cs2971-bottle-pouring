@@ -35,14 +35,18 @@ def support_patch(points, center, radius, tolerance):
     return patch
 
 
-def upright(body, payload):
+def upright(body, payload, *, release_goal=None):
     if not payload:
         return
     arm = payload["arm"]
     _, rot = pinch_pose(arm, body["q_"+arm], body["lift_m"])
     if rot.apply(payload["axis_local"])[2] < np.cos(np.deg2rad(3)):
         raise Blocked("Bottle tilt exceeds 3 degrees")
-    if abs(body[f"grip_{arm}_rad"]-payload["grip"]) > .04:
+    opening = body[f"grip_{arm}_rad"]
+    if release_goal is not None:
+        if not payload["grip"] - .04 <= opening <= release_goal + .045:
+            raise RuntimeError("Grip outside commanded release range")
+    elif abs(opening-payload["grip"]) > .04:
         raise RuntimeError("Grip changed, check for slip")
 
 

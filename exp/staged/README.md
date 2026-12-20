@@ -49,9 +49,13 @@ assert result.success and result.reset.success, result.error
 
 瓶口和量筒口坐标以 `chassis_base_link` 为基准，单位为米。TCP 表示指垫中心，`axis_local` 表示夹爪局部坐标系中从瓶底指向瓶口的单位向量。原瓶位、暂放点和路线以同一里程计原点为基准，路点格式为 `[x_m, y_m, yaw_rad]`。现场测量见 [site.example.yaml](../configs/site.example.yaml)，间隙和高度差见 [experiment.yaml](../configs/experiment.yaml)。示例数值仅适用于模拟。
 
+去程、返程都在升降柱升高前对准 `transport_tcp_m`。固定关节升降时，机身坐标系中的指垫中心随升降柱等量移动。行驶前按实测升降差修正目标高度，仍要求升降柱在 0.50 m 上下 5 mm 内、指垫中心与修正目标的距离不超过 10 mm。
+
 ### 暂停与恢复
 
-实验模式提供 `operator` 回调时，液量无法确认可进入暂停。每次检查从 `ready.arm` 指定的左臂或右臂读取夹爪反馈，用当前 TCP 姿态和 `axis_local` 计算瓶身倾角，沿用倾倒执行器的回正容差。暂停期间不申请运动权限。
+正式测试（`--scenario test`）首次收到读数服务的 `error` 即上报总控中止，不会用后续正常读数掩盖断连。短时遮挡（`unreadable`）仍可保持直立补读。实验模式保留有限重试，提供 `operator` 回调时，液量无法确认可进入暂停。
+
+每次检查从 `ready.arm` 指定的左臂或右臂读取夹爪反馈，用当前 TCP 姿态和 `axis_local` 计算瓶身倾角，沿用倾倒执行器的回正容差。暂停期间不申请运动权限。
 
 - `check` 重新确认会话、交接、停稳、夹持和直立状态。
 - `resume` 复核后重新绑定倾倒执行器，先补读再决定是否继续，保留累计倾倒次数。

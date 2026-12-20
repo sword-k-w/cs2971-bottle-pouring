@@ -49,6 +49,7 @@ class AdaptivePourConfig:
     profiles: dict[PourLevel, PourProfile] = field(
         default_factory=lambda: dict(DEFAULT_PROFILES)
     )
+    retry_read_errors: bool = True
 
     def __post_init__(self) -> None:
         if not 0 < self.fine_margin_ml < self.medium_margin_ml:
@@ -263,6 +264,12 @@ class AdaptivePourController:
             regressed = False
             for _ in range(self.config.read_retries + 1):
                 reading = self._read(reader)
+                if reading.status == "error" and not self.config.retry_read_errors:
+                    return self._verified_failure(
+                        executor, target_ml=task.target_ml, measured_ml=None, attempts=attempts,
+                        error=reading.reason or reading.status, issue="reading_unavailable",
+                        last_known_ml=last_known,
+                    )
                 if reading.status in ("above_range", "below_range"):
                     break
                 if reading.status == "ok" and reading.volume_ml is not None:

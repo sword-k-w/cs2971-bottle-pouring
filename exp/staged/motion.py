@@ -179,7 +179,11 @@ class Motion:
         """Bound each proposed turn/translation by the surveyed segment and fresh odometry."""
         if not self.payload or not self.payload["trial_verified"]:
             raise Blocked("trial_required")
+        x_tcp, y_tcp, z_tcp = self.cfg["transport_tcp_m"]
         self.pose("transport", self.cfg["transport_tcp_m"], travel=True)
+        # Fixed joints carry the TCP with the lift. Keep the configured target
+        # as the reference so a displaced arm cannot redefine its own goal.
+        start_height = self.capture().state.lift.height_m
         self.lift(.50)
         for waypoint in self.cfg[station+"_route"]:
             x, y, yaw = waypoint
@@ -187,8 +191,9 @@ class Motion:
             while True:
                 obs = self.capture()
                 state = obs.state
+                expected = (x_tcp, y_tcp, z_tcp + (state.lift.height_m - start_height))
                 if (abs(state.lift.height_m-.50) > .005 or
-                        dist(state.arms[self.side].tcp_pose.position_m, self.cfg["transport_tcp_m"]) > .01):
+                        dist(state.arms[self.side].tcp_pose.position_m, expected) > .01):
                     raise Blocked("transport_pose_changed")
                 px, py, heading = state.base.odometry
                 distance = hypot(x-px, y-py)

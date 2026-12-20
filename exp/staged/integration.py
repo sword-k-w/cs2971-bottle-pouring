@@ -8,7 +8,7 @@ from controller.adapters.runtime_session import RuntimeSession
 from controller.adapters.stage import StageSession
 from controller.interfaces import VolumeReader
 from controller.state_machine import TaskController
-from controller.types import PourReady, PourState
+from controller.types import PourReady, PourState, Scenario
 from controller.validation import validate_binding
 from pouring.arm_executor import ArmRobotPourExecutor
 from pouring.integration import AdaptivePourConfig, AdaptivePourController
@@ -40,7 +40,7 @@ class PausedHoldMonitor:
 
 
 def build_controller(runtime: StagedRuntime, transfer: Transfer, *, reader: VolumeReader,
-                     settle_s: float = 0., **kwargs) -> TaskController:
+                     settle_s: float = 0., scenario: Scenario = "experiment", **kwargs) -> TaskController:
     """Use one task's transfer for both factories, including early return from pause."""
     return TaskController(
         robot=RuntimeSession(runtime),
@@ -48,7 +48,10 @@ def build_controller(runtime: StagedRuntime, transfer: Transfer, *, reader: Volu
         reset_factory=transfer.reset_factory,
         executor_factory=ArmRobotPourExecutor,
         hold_factory=PausedHoldMonitor,
-        pour=AdaptivePourController(AdaptivePourConfig(settle_s=settle_s)),
+        pour=AdaptivePourController(AdaptivePourConfig(
+            settle_s=settle_s, retry_read_errors=scenario != "test",
+        )),
+        scenario=scenario,
         reader=reader,
         **kwargs,
     )

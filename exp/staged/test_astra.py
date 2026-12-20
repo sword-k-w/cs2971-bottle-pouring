@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from controller.examples.module_fixtures import TASK
+from controller.examples.volume_example import DemoReader
 from controller.run import main
 from robot.mock import MockRobot
 
@@ -32,6 +33,31 @@ def read(body):
 
 @patch.dict(os.environ, OPENAI_API_KEY="secret-test-key", OPENAI_MODEL="wrong-model")
 class AstraTests(unittest.TestCase):
+    def test_formal_disconnect_aborts_but_occlusion_allows_reread(self):
+        for gpt in (True, False):
+            for failure in ("disconnected", "unreadable"):
+                with self.subTest(gpt=gpt, failure=failure), TemporaryDirectory() as tmp, \
+                        patch.object(GPTPlanner, "_post", side_effect=lambda body: response(read(body)[1])), \
+                        patch.object(DemoReader, "read", autospec=True, side_effect=DemoReader.read) as reads, \
+                        redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                    log = Path(tmp)/"run.jsonl"
+                    args = ["--scenario", "test", "--color", "blue", "--target-ml", "40",
+                            "--log", str(log), "--readings", failure, "25", "40"]
+                    code = main((["--gpt"] if gpt else []) + args)
+                    result = json.loads(log.read_text())
+                    if failure == "disconnected":
+                        self.assertEqual(code, 1)
+                        self.assertEqual(reads.call_count, 1)
+                        self.assertEqual(result["error"], "camera_disconnected")
+                        self.assertEqual(result["events"][-1]["state"], "ABORTED")
+                        self.assertEqual(result["pour"]["attempts"], 1)
+                        self.assertIsNone(result["reset"])
+                    else:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(reads.call_count, 3)
+                        self.assertEqual(result["pour"]["attempts"], 2)
+                        self.assertTrue(result["reset"]["success"])
+
     def test_controller_roundtrip(self):
         requests = []
         def post(body):

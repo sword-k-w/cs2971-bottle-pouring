@@ -133,6 +133,7 @@ class Supervisor:
         self.margin = max(.04, site["margin_m"])
         self.bounds = site["verified_bounds_m"]
         self.payload = self.transport = self.bottle = None
+        self.release_goal = None  # An attempted release remains unresolved until verify_action.
         self.support = site["support_z_m"]
         self.warnings = None
         self.survey = self.origin = self.uptime = None
@@ -180,7 +181,8 @@ class Supervisor:
                                 *b["head_pitch_yaw_rad"]]).all():
                 raise RuntimeError("Invalid body feedback")
         try:
-            upright(b, self.payload)
+            # Intentional separation changes the grip, but never disables tilt monitoring.
+            upright(b, self.payload, release_goal=self.release_goal)
         except Blocked as exc:
             raise RuntimeError("Measured bottle tilt") from exc
         return b
@@ -228,6 +230,7 @@ class Supervisor:
         return self.read()
 
     def approve_action(self, context, a):
+        self.require_resolved_release()
         self.check_cancelled()
         if self.holding and a["cmd"] != "sense":
             raise Blocked("Holding position. Motion disabled.")
@@ -378,8 +381,23 @@ class Supervisor:
         return bool(np.linalg.norm(np.subtract(plan["xyz_m"], result["xyz_m"])) < .01
                     and (desired*actual.inv()).magnitude() < np.deg2rad(3))
 
+    def require_resolved_release(self):
+        if self.release_goal is not None:
+            raise RuntimeError("Unconfirmed release: motion disabled, manual takeover required")
+
     def verify_action(self, context, a, result):
-        self.read()
+        body = self.read()
+        if self.release_goal is not None:
+            side = self.payload["arm"]
+            opening = body[f"grip_{side}_rad"]
+            if (a["cmd"] != "open" or a["arm"] != side or a["rad"] != self.release_goal
+                    or result.get("contact_candidate") is not False
+                    or not near(opening, self.release_goal, .045)
+                    or opening <= self.payload["grip"] + .04):
+                raise RuntimeError("Gripper release not verified")
+            self.support = self.placement_z
+            self.payload = None
+            self.release_goal = None
         return True
 
     def transport_check(self, body):
@@ -455,6 +473,7 @@ class Supervisor:
         return dict(measured_m=measured["lift_m"])
 
     def gripper(self, a):
+        self.require_resolved_release()
         from x2robot.sdk import GripperPosition
         side = a["arm"]
         b = self.read()
@@ -480,15 +499,13 @@ class Supervisor:
                                lambda n: n.startswith(side+"_arm_gripper"), side=side)
         motor = getattr(self.c.robot, side+"_gripper")
         self.current()
-        if not closing and self.payload and self.payload["arm"] == side:
-            # Verified support precedes intentional release. Stop treating finger
-            # separation as slip, including during the first opening increment.
-            self.payload = None
-            self.support = self.placement_z
+        releasing = not closing and self.payload is not None and self.payload["arm"] == side
         for state in list(sample(b, key, goal, .075 if closing else .16))[1:]:
             self.read()
             target = state[key]
             self.check_cancelled()
+            if releasing:
+                self.release_goal = goal
             require_success(motor.set_position(GripperPosition(position=target), timeout=1.))
             time.sleep(.36 if closing else .24)
             measured = self.read()[key]
@@ -510,6 +527,7 @@ class Supervisor:
         return dict(contact_candidate=False, measured=measured)
 
     def execute_auxiliary(self, context, a):
+        self.require_resolved_release()
         cmd = a["cmd"]
         if cmd == "hold":
             if not self.payload or not self.payload["trial_verified"]:
@@ -538,6 +556,8 @@ class Supervisor:
         if cmd == "confirm_grip":
             if not self.payload:
                 raise Blocked("No contact candidate")
+            if self.payload["trial_verified"]:
+                raise Blocked("Trial lift already confirmed for this grip")
             side = self.payload["arm"]
             b = self.read()
             pos, _ = pinch_pose(side, b["q_"+side], b["lift_m"])

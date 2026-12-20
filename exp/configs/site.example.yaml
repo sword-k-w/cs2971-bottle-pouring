@@ -40,6 +40,6 @@ transfer:
 
   # Additional inputs for exp.staged.cycle.Transfer.astra. Never reuse demo coordinates.
   staging_xy_m: null         # [x,y] measured staging footprint in odometry
-  transport_tcp_m: null      # [x,y,z] approved carry pose in chassis_base_link
+  transport_tcp_m: null      # [x,y,z] in chassis_base_link before raising the lift for travel
   destination_route: null    # ordered [x_m,y_m,yaw_rad] waypoints in odometry
   source_route: null         # return waypoints, same coordinate frame

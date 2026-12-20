@@ -44,6 +44,11 @@ class StagedTests(unittest.TestCase):
                           ("pose", "close", "open", "lift", "drive")],
                          [a.request_id for a in actions if a.phase != "pour"])
         self.assertEqual([r["step"] for r in turns].count("confirm_grip"), 2)
+        for step in ("drive_destination", "drive_source"):
+            drive = next(r for r in turns if r["step"] == step)
+            state = drive["state"]
+            self.assertAlmostEqual(state["lift_m"], .50)
+            np.testing.assert_allclose(state["arms"][drive["arm"]]["xyz_m"], [.35, .15, 1.10])
         self.assertEqual(turns[-1]["step"], "verify_return")
         self.assertTrue(all(r.images for r in requests))
         np.testing.assert_allclose(t.perceive.at, t.plan.slot)
@@ -59,6 +64,26 @@ class StagedTests(unittest.TestCase):
         self.assertTrue(result.success, result.error)
         self.assertEqual(result.ready.arm, "right")
         self.assertEqual(result.pour.attempts, 2)
+
+    def test_transport_drift_prevents_drive_on_either_leg(self):
+        for phase in ("grasp", "reset"):
+            with self.subTest(phase=phase):
+                class DriftRobot(MockRobot):
+                    def _sample(self, grant, timeout_s):
+                        state = super()._sample(grant, timeout_s)
+                        if grant.phase == phase and state.lift.height_m == .50:
+                            arm = state.arms["left"]
+                            x, y, z = arm.tcp_pose.position_m
+                            tcp = replace(arm.tcp_pose, position_m=(x, y, z+.02))
+                            return replace(state, arms={**state.arms, "left": replace(arm, tcp_pose=tcp)})
+                        return state
+
+                transfer = mock_transfer()
+                result = build_controller(DriftRobot(), transfer).run(TASK, initial_volume_ml=0)
+                self.assertEqual(result.error, "transport_pose_changed")
+                self.assertEqual(result.ready is not None, phase == "reset")
+                turns = [json.loads(req.prompt) for req in transfer.model.requests]
+                self.assertFalse(any(t["phase"] == phase and t["allowed"][0] == "drive" for t in turns))
 
     def test_invalid_first_request_no_dispatch(self):
         for reply in (ModelTimeout("timeout"), "{}", dict(request_id="old", action=dict(cmd="lift", height=.4))):

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -16,7 +17,7 @@ from execution.supervisor import Supervisor
 from execution.transfer import verify_handoff, validate_transfer, verify_placement
 from navigation.station_motion import Blocked
 from planners.gpt_api import GPTPlanner
-from tasks.gpt_control import GraspController, ReturnController, PythonSession, Task, monitored
+from tasks.gpt_control import GraspController, ReturnController, PythonSession, Task, monitored, run_gpt
 from tasks.run import main, settings
 
 
@@ -135,9 +136,11 @@ class Workflow(unittest.TestCase):
                             axis_local=[0.,0.,1.], grip=.4)
 
     def capture(self, folder):
+        staged = self.guard.support == self.site["table_z_m"]
         return dict(self.base, observation_id=folder.name, body=self.body, stage="agent",
                     scene=dict(odom=self.pose, obstacles_xyr_top_m=[], holding=self.guard.holding),
-                    bottle=dict(center_xy_m=[.6,0.], height_m=.12, support_z_m=.76)), None
+                    bottle=dict(center_xy_m=[.6, .6 if staged else 0.], height_m=.12,
+                                support_z_m=self.guard.support)), None
 
     def apply(self, c, a):
         g = self.guard
@@ -153,6 +156,7 @@ class Workflow(unittest.TestCase):
                 self.pose = [0.,0.,0.]
         if a["cmd"] == "open":
             g.payload = None
+            g.support = g.placement_z
         if a["cmd"] == "hold":
             g.holding = g.stopped = True
         return dict(status="feedback_verified", feedback={})
@@ -193,6 +197,50 @@ class Workflow(unittest.TestCase):
         self.guard.stop.assert_called_once()
         self.backend.apply.assert_not_called()
         self.assertEqual(self.planner.propose.call_count,1)
+
+    def test_duplicate_confirmation_cannot_replace_regrasp(self):
+        stable = dict(cmd="confirm_grip", stable=True)
+        self.script(dict(cmd="close", arm="right"), stable, stable,
+                    dict(cmd="pose", arm="right", xyz=[.6,.1,.9], pitch=0, yaw=0, obstacles=[]),
+                    dict(cmd="hold"))
+        result = GraspController().run(self.task, self.robot)
+        self.assertFalse(result.success)
+        self.assertEqual(self.robot.grasps, 1)
+        self.assertFalse(self.guard.holding)
+        self.assertEqual(self.backend.apply.call_count, 2)
+
+    def test_unknown_release_monitored_even_if_stop_and_first_read_fail(self):
+        args = SimpleNamespace(live="mock:1", execute=True, site="mock", target_ml=40)
+        def launch(args, base, prompt, *, run_session):
+            return run_session(self.backend, self.out, prompt)
+        def workflow(task, robot):
+            self.guard.payload = self.payload
+            self.guard.release_goal = 1.
+            raise TimeoutError("opening")
+        self.guard.stop.side_effect = RuntimeError("stop not confirmed")
+        self.guard.read = Mock(side_effect=[TimeoutError("missing"), self.body])
+        with patch("execution.live.launch", side_effect=launch), \
+                patch("execution.live.site_config", return_value=self.site), \
+                patch("planners.gpt_api.GPTPlanner", return_value=self.planner), \
+                patch("tasks.gpt_control.time.sleep", side_effect=[None, KeyboardInterrupt]), \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            run_gpt(args, self.base, "test", workflow=workflow)
+        self.assertEqual(self.guard.read.call_count, 2)
+        self.assertIs(self.guard.payload, self.payload)
+        self.backend.apply.assert_not_called()
+        self.planner.propose.assert_not_called()
+
+    def test_regrasp_requires_release_and_localization_at_staging_point(self):
+        self.robot.phase = "grasp"
+        self.robot.grasps = 1
+        self.robot.slot = [.6, 0., .76]
+        context, _ = self.capture(self.out)
+        for staging in (None, [.6, .6, .75]):
+            self.robot.staging_slot = staging
+            with self.subTest(staging=staging), self.assertRaises(Blocked):
+                self.robot.apply(context, dict(cmd="close", arm="right"))
+        self.backend.apply.assert_not_called()
 
     def test_reject_forged_release_and_unknown_rim(self):
         self.guard.payload = self.payload

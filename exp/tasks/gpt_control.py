@@ -47,6 +47,7 @@ class PythonSession:
         self.lock = threading.Lock()
         self.phase = "new"
         self.ready = self.task = self.slot = self.placed = None
+        self.staging_slot = self.pending_grip = None
         self.count = self.grasps = 0
         self.released = self.retreated = False
         self.last_image = None
@@ -99,6 +100,8 @@ class PythonSession:
         commands = list(FIELDS)
         if self.phase == "grasp":
             commands.remove("finish")
+            if self.pending_grip is None:
+                commands.remove("confirm_grip")
             if self.grasps < 2:
                 commands.remove("hold")
             else:
@@ -149,12 +152,20 @@ class PythonSession:
         if cmd == "close":
             if not c.get("bottle") or payload:
                 raise Blocked("Need current target localization")
-            if not self.slot:
-                slot = xyz_world([*c["bottle"]["center_xy_m"], g.support], pose).tolist()
+            bottle = c["bottle"]
+            center = xyz_world([*bottle["center_xy_m"], bottle["support_z_m"]], pose)
+            if not self.grasps:
+                slot = center.tolist()
                 along, depth = tray_coordinates(cfg, np.array(slot[:2]))
                 width, length = cfg["source_size_m"]
                 if abs(along) >= width/2 or not 0 < depth < length:
                     raise Blocked("Target outside measured source tray")
+            elif (self.grasps != 1 or self.staging_slot is None
+                  or np.linalg.norm(center-self.staging_slot) > cfg["position_tol_m"]):
+                raise Blocked("Regrasp requires the bottle at its verified staging location")
+        if cmd == "confirm_grip":
+            if not payload or payload is not self.pending_grip or payload["trial_verified"]:
+                raise Blocked("Trial confirmation requires a new close with contact")
         if a.get("set_down") or dropping:
             if not returning and self.grasps != 1:
                 raise Blocked("Only one staging release before handoff")
@@ -169,6 +180,8 @@ class PythonSession:
         if cmd == "drive" and (payload or self.grasps) and not returning and self.grasps < 2:
             raise Blocked("Horizontal regrasp required before transport")
         if cmd == "hold":
+            if self.grasps != 2 or self.staging_slot is None:
+                raise Blocked("Staging release and second trial lift required")
             verify_handoff(g, c)
         if cmd == "finish":
             self.verify_return(c)
@@ -176,14 +189,24 @@ class PythonSession:
         self.check()
         result = self.backend.apply(c, a)
         if result["status"] == "feedback_verified":
-            if slot and g.payload:
-                self.slot = slot
+            if cmd == "close":
+                self.pending_grip = g.payload
+                if slot and g.payload:
+                    self.slot = slot
             if cmd == "confirm_grip":
+                if g.payload is not self.pending_grip or not g.payload["trial_verified"]:
+                    raise RuntimeError("Missing trial lift feedback")
                 self.grasps += 1
+                self.pending_grip = None
             if cmd in ("pose", "lift", "drive", "close", "open"):
                 self.placed = placement if a.get("set_down") else None
-            if dropping and returning:
-                self.released = True
+            if dropping:
+                if g.payload is not None:
+                    raise RuntimeError("Missing release feedback")
+                if returning:
+                    self.released = True
+                else:
+                    self.staging_slot = placement
             if returning and self.released and cmd == "pose" and a["arm"] == self.ready.arm:
                 self.retreated = True
         return result
@@ -250,6 +273,7 @@ class PythonSession:
                 result = self.apply(c, a)
             except Blocked as exc:
                 if self.guard:
+                    self.guard.require_resolved_release()
                     self.guard.stop()
                 result = dict(status="rejected", reason=str(exc))
             record = dict(command=a, result=result, executed=self.mode == "live" and
@@ -330,6 +354,27 @@ def api_prompt(prompt):
     return prompt[start:end] if 0 <= start < end else prompt
 
 
+def monitor_payload(guard):
+    """Keep the session open for supervised takeover, even after partial opening."""
+    if not guard.payload:
+        return
+    print("Payload held or release unknown. Take over locally before exiting.", flush=True)
+    feedback_lost = False
+    while guard.payload:
+        try:
+            guard.read()
+        except Exception as exc:
+            if not feedback_lost:
+                print(f"Hold feedback unavailable ({type(exc).__name__}). Manual takeover required.",
+                      file=sys.stderr, flush=True)
+            feedback_lost = True
+        else:
+            if feedback_lost:
+                print("Feedback restored. Still waiting for manual takeover.", flush=True)
+            feedback_lost = False
+        time.sleep(.5)
+
+
 def run_gpt(args, base, prompt, replay=None, *, workflow=None):
     from planners.gpt_api import GPTPlanner
     if base["target"] == "manual":
@@ -361,14 +406,11 @@ def run_gpt(args, base, prompt, replay=None, *, workflow=None):
                 print(dump(asdict(result)), flush=True)
             return 0 if result.success else 1
         finally:
-            if robot.phase != "held":
-                robot.stop()
-            if backend.supervisor.payload:
-                print("Holding payload. Local monitoring active. Arrange supervised takeover before exit.",
-                      flush=True)
-                while backend.supervisor.payload:
-                    backend.supervisor.read()
-                    time.sleep(.5)
+            try:
+                if robot.phase != "held":
+                    robot.stop()
+            finally:
+                monitor_payload(backend.supervisor)
 
     return launch(args, base, prompt, run_session=run)
 

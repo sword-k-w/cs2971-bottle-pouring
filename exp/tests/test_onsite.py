@@ -109,6 +109,69 @@ class Onsite(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             upright(dict(b, grip_right_rad=.8), payload)
 
+    def prepare_release(self):
+        self.g.payload = dict(arm="right", grip=.4, offset=.04, axis_local=[0, 0, 1],
+                              trial_verified=True, start_z=.76)
+        self.g.current = Mock(side_effect=self.g.read)
+        self.g._check_stationary = Mock()
+        self.measured = body()
+        self.c.read_live_joints_and_body.side_effect = lambda: self.measured.copy()
+        def move(target, **kwargs):
+            self.measured["grip_right_rad"] = target.position
+            return SimpleNamespace(is_success=True)
+        self.c.robot.right_gripper.set_position.side_effect = move
+        return dict(cmd="open", arm="right", rad=1., supported=True)
+
+    @patch("execution.supervisor.pinch_pose", return_value=([.6, 0., .79], None))
+    @patch("execution.supervisor.time.sleep")
+    def test_unknown_release_keeps_load_and_locks_motion(self, sleep, pinch):
+        for failure in ("timeout", "partial", "stuck", "final_read"):
+            with self.subTest(failure=failure):
+                self.g = Supervisor(self.c, Mock(), self.site, Mock())
+                action = self.prepare_release()
+                load = self.g.payload
+                motor = self.c.robot.right_gripper.set_position
+                motor.reset_mock()
+                move = motor.side_effect
+                def send(target, **kwargs):
+                    if failure == "timeout" or (failure == "partial" and motor.call_count == 2):
+                        raise TimeoutError("unknown release")
+                    if failure == "stuck":
+                        return SimpleNamespace(is_success=True)
+                    return move(target)
+                motor.side_effect = send
+                with self.assertRaises((RuntimeError, TimeoutError)):
+                    result = self.g.gripper(action)
+                    if failure == "final_read":
+                        self.measured["grip_right_rad"] = .5
+                    self.g.verify_action({}, action, result)
+                self.assertIs(self.g.payload, load)
+                self.assertEqual(self.g.support, self.site["support_z_m"])
+                self.g.read()
+                with self.assertRaisesRegex(RuntimeError, "release"):
+                    self.g.approve_action({}, dict(cmd="drive"))
+                if failure in ("timeout", "partial"):
+                    self.assertEqual(motor.call_count, 1 if failure == "timeout" else 2)
+
+    @patch("execution.supervisor.pinch_pose", return_value=([.6, 0., .79], None))
+    @patch("execution.supervisor.time.sleep")
+    def test_release_requires_final_feedback(self, sleep, pinch):
+        action = self.prepare_release()
+        result = self.g.gripper(action)
+        self.assertIsNotNone(self.g.payload)
+        self.assertTrue(self.g.verify_action({}, action, result))
+        self.assertIsNone(self.g.payload)
+        self.assertEqual(self.g.support, self.site["table_z_m"])
+
+    @patch("execution.supervisor.pinch_pose", return_value=([.6, 0., .79], None))
+    def test_only_one_confirmation_per_contact(self, pinch):
+        self.prepare_release()
+        self.g.payload["trial_verified"] = False
+        action = dict(cmd="confirm_grip", stable=True)
+        self.g.execute_auxiliary({}, action)
+        with self.assertRaises(Blocked):
+            self.g.execute_auxiliary({}, action)
+
     def test_swept_turn_and_observation_bounds(self):
         # Endpoints clear, elevated obstacle halfway through rotation.
         shape = ([(np.array([.7, 0., .95]), .04, "wrist")], [])
