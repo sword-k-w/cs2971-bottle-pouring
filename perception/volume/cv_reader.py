@@ -447,9 +447,17 @@ def _detect_liquid_level(image: np.ndarray, model: _CylinderModel):
 
     # --- Step 3B: Bottom-up Air->Liquid upper boundary y_top(u) ---
     dye_thresh = max(7.0, 0.22 * chroma_liq)
-    # Blue liquid shares hue with cool empty-glass reflection and blue graduation ink,
-    # so raise only Step 3B's scan threshold for strongly blue liquids (db < -0.65).
-    scan_thresh = max(7.0, 0.34 * chroma_liq) if db < -0.65 else dye_thresh
+    scan_thresh = dye_thresh
+    if db < -0.65:
+        # Cool lighting gives empty glass a nonzero blue tint; measure it above 50 mL
+        # and interpolate 22% above that baseline so warm/neutral scenes stay at 0.22.
+        r_50_hi = int(round(y_side_50 - 0.5 * pitch)) - y_top
+        if r_50_hi > 0:
+            top_band = dye_smooth[:r_50_hi, inner_cols]
+            if top_band.size:
+                air_dye = float(np.percentile(top_band, 25))
+                if 0.0 < air_dye < 0.22 * chroma_liq:
+                    scan_thresh = max(7.0, air_dye + 0.22 * (chroma_liq - air_dye))
     start_row = min(len(ys) - 1, max(0, int(round(y_5_front + 2.4 * pitch)) - y_top))
     sustain = max(3, int(round(0.95 * pitch)))
     grad_w = max(2, int(round(0.28 * pitch)))
