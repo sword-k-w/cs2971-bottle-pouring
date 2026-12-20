@@ -1,0 +1,98 @@
+"""Live task assembly over one X1 connection.
+
+``build_live_controller`` wires the public [X1Runtime](../../robot/x1_runtime.py)
+into the same ``TaskController`` the mock assembly builds, so the controller
+machinery (stages, validation, stop handling) is identical offline and live.
+
+Business modules keep their own entries: the defaults remain the offline
+examples, which reject live sessions explicitly. The live grasp, hold monitor
+and reset modules plug in through the same factories; the pour executor runs
+on the public ``ArmRobot`` interface with the measured-only site policy.
+
+Usage::
+
+    runtime, controller = build_live_controller(connection, ...)
+    with runtime:  # connect, preflight, acquire; stop and release on exit
+        result = controller.run(task, initial_volume_ml=0)
+"""
+
+from collections.abc import Callable, Iterable, Mapping
+from time import monotonic, sleep
+
+from pouring.arm_executor import ArmRobotPourExecutor
+from pouring.integration import (
+    AdaptivePourConfig,
+    AdaptivePourController,
+    ExecutorFlowAligner,
+)
+from robot.interfaces import ArmRobot, Robot, RobotView
+from robot.supervision import SupervisionLimits, SupervisionPolicy
+from robot.x1_backend import X1Connection
+from robot.x1_offline import AdapterLimits, PinchPose
+from robot.x1_runtime import InverseKinematics, X1Runtime, X1RuntimeConfig
+
+from ..examples.robot_grasp import ExampleGrasp, mock_selection
+from ..examples.robot_reset import ExampleReset
+from ..examples.trajectory_executor import MockHoldMonitor
+from ..examples.volume_example import DemoReader
+from ..interfaces import HoldMonitor, PourExecutor, ResetController, VolumeReader
+from ..models import MockProvider
+from ..state_machine import Operator, TaskController, TaskLog
+from ..types import PourReady, Scenario
+from .grasp import GraspAdapter
+from .runtime_session import RuntimeSession
+
+# The live grasp module is the grasp owner's adapter; the defaults below stay
+# the offline examples so a live session fails fast instead of pretending.
+GraspFactory = Callable[[Robot], GraspAdapter]
+HoldFactory = Callable[[RobotView, PourReady], HoldMonitor]
+ResetFactory = Callable[[Robot, PourReady], ResetController]
+
+
+def build_live_controller(
+    connection: X1Connection, *, pinch_pose: PinchPose, ik: InverseKinematics,
+    adapter_limits: AdapterLimits, supervision_limits: SupervisionLimits,
+    policy: SupervisionPolicy, config: X1RuntimeConfig,
+    records: Iterable[Mapping[str, object]] | None = None,
+    reader: VolumeReader | None = None, settle_s: float = 0.0,
+    scenario: Scenario = "experiment", operator: Operator | None = None,
+    log: TaskLog | None = None, model: MockProvider | None = None,
+    aligner: ExecutorFlowAligner | None = None,
+    sleep_fn: Callable[[float], None] = sleep,
+    grasp_factory: GraspFactory | None = None,
+    hold_factory: HoldFactory | None = None,
+    reset_factory: ResetFactory | None = None,
+    max_attempts: int = AdaptivePourConfig.max_attempts,
+    clock: Callable[[], float] = monotonic,
+) -> tuple[X1Runtime, TaskController]:
+    """Return the runtime and controller. The caller owns the runtime context."""
+    log = log or TaskLog()
+    if records is not None:
+        if reader is not None:
+            raise ValueError("Choose either records or a volume reader")
+        reader = DemoReader(records)
+    if reader is None:
+        raise ValueError("Missing volume reader or records")
+    provider = model or MockProvider([mock_selection])
+    runtime = X1Runtime(
+        connection, pinch_pose=pinch_pose, ik=ik, adapter_limits=adapter_limits,
+        supervision_limits=supervision_limits, policy=policy, config=config, clock=clock,
+    )
+
+    def pour_executor(devices: ArmRobot, ready: PourReady) -> PourExecutor:
+        return ArmRobotPourExecutor(devices, ready, measured_only=True)
+
+    pour = AdaptivePourController(
+        AdaptivePourConfig(settle_s=settle_s, max_attempts=max_attempts, retry_read_errors=False),
+        aligner=aligner, sleep_fn=sleep_fn, progress=log.progress,
+    )
+    controller = TaskController(
+        robot=RuntimeSession(runtime, measured_only=True),
+        grasp_factory=grasp_factory or (lambda devices: GraspAdapter(
+            ExampleGrasp(devices, provider, progress=log.progress))),
+        executor_factory=pour_executor,
+        hold_factory=hold_factory or MockHoldMonitor,
+        reset_factory=reset_factory or ExampleReset,
+        pour=pour, reader=reader, log=log, scenario=scenario, operator=operator,
+    )
+    return runtime, controller

@@ -125,7 +125,7 @@ class X1Runtime:
 
     @property
     def session_id(self) -> str:
-        return self._control_manager.grant.session_id
+        return self._session.session_id
 
     @property
     def handoff_id(self) -> str | None:

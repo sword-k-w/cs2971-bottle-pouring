@@ -24,6 +24,7 @@ class ArmRobotPourExecutor:
     complete_cycle_trajectory: bool = False
     timeout_s: float = 30.0
     upright_tolerance_deg: float = 0.5
+    measured_only: bool = False
 
     def __post_init__(self) -> None:
         validate_binding(StageSession(self.devices), self.ready, "pour")
@@ -34,9 +35,19 @@ class ArmRobotPourExecutor:
         self._cycle_already_upright = False
 
     def _check_feedback(self, feedback: RobotFeedback) -> None:
-        if (feedback.session_id != self.ready.robot.session_id or feedback.health != "OK"
-                or not feedback.stationary
-                or feedback.grippers[self.ready.arm].contact != "CANDIDATE"):
+        if feedback.session_id != self.ready.robot.session_id or feedback.health != "OK":
+            raise ValueError("unverified_hold")
+        if self.measured_only:
+            # Unknown standstill and unknown contact pass under the site policy;
+            # only measured bad states block.
+            devices = (*feedback.arms.values(), *feedback.grippers.values(), feedback.base,
+                       feedback.lift, feedback.head)
+            if feedback.base.is_navigating is True or any(d.is_moving is True for d in devices):
+                raise ValueError("unverified_hold")
+            if feedback.grippers[self.ready.arm].contact == "NONE":
+                raise ValueError("unverified_hold")
+        elif (not feedback.stationary
+              or feedback.grippers[self.ready.arm].contact != "CANDIDATE"):
             raise ValueError("unverified_hold")
 
     def _upright_pose(self, feedback: RobotFeedback) -> Pose:

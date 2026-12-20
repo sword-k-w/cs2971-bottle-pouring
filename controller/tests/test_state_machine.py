@@ -73,14 +73,12 @@ class TaskControllerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             log.transition(TaskState.RETURNING)
 
-    def test_initialization_rejects_live_unknown_or_nonempty_cylinder_and_invalid_range(self) -> None:
-        for target, initial, live in (
-            (40, 0, True), (40, None, False), (40, 5, False), (4, 0, False), (51, 0, False),
-        ):
+    def test_initialization_rejects_nonempty_cylinder_and_invalid_range(self) -> None:
+        # Live sessions pass initialization; the live assembly covers them separately.
+        for target, initial in ((40, None), (40, 5), (4, 0), (51, 0)):
             runtime = MockRobot()
             controller = build_mock_controller([], runtime=runtime)
-            with self.subTest(target=target, initial=initial, live=live), \
-                    patch.object(runtime, "mode", "live" if live else "mock"), \
+            with self.subTest(target=target, initial=initial), \
                     patch.object(controller, "grasp_factory") as grasp:
                 result = controller.run(Task("blue", target), initial_volume_ml=initial)
                 self.assertEqual(result.failed_at, TaskState.INITIALIZING)

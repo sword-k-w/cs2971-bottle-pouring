@@ -21,8 +21,9 @@ _View = TypeVar("_View", bound=RobotView)
 class RuntimeSession:
     """Keep management with the controller. Give modules only the returned view and stage."""
 
-    def __init__(self, runtime: StagedRuntime) -> None:
+    def __init__(self, runtime: StagedRuntime, *, measured_only: bool = False) -> None:
         self._runtime = runtime
+        self._measured_only = measured_only
         self._session_id = runtime.session_id
         self._stage: StageSession | None = None
         self._task: Task | None = None
@@ -76,9 +77,17 @@ class RuntimeSession:
         state = devices.get_state(timeout_s=1)
         if state.session_id != self._session_id or state.health != "OK":
             raise ValueError("unverified_initial_feedback")
-        if self._runtime.motion_state != "IDLE" or not state.stationary:
+        if self._runtime.motion_state != "IDLE":
             raise ValueError("stationary_robot_required")
-        if not state.empty_grippers:
+        if self._measured_only:
+            # Only measured bad states block; unknown standstill and contact pass.
+            all_devices = (*state.arms.values(), *state.grippers.values(), state.base,
+                           state.lift, state.head)
+            if state.base.is_navigating is True or any(d.is_moving is True for d in all_devices):
+                raise ValueError("stationary_robot_required")
+        elif not state.stationary:
+            raise ValueError("stationary_robot_required")
+        if not self._measured_only and not state.empty_grippers:
             raise ValueError("empty_grippers_required")
         self._previous_observation = stage.observation_id
         self._task = task

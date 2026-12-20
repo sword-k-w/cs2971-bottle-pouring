@@ -29,8 +29,8 @@ class RuntimeSessionTests(unittest.TestCase):
             for task, initial in ((TASK, None), (TASK, 1), (Task("blue", 51), 0)):
                 with self.subTest(task=task, initial=initial), self.assertRaises(ValueError):
                     session.start_grasp(task, initial_volume_ml=initial)
-            with patch.object(self.runtime, "mode", "live"), self.assertRaisesRegex(
-                ValueError, "mock_session_required"
+            with patch.object(self.runtime, "mode", "sim"), self.assertRaisesRegex(
+                ValueError, "unknown_session_mode"
             ):
                 session.start_grasp(TASK, initial_volume_ml=0)
             grasp.assert_not_called()
