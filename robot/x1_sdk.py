@@ -13,9 +13,11 @@ Mapping summary (see each method):
 - read_frame -> HeadCameraStub / arm camera stubs + JPEG/depth decode
 - acquire    -> onboard console lease (HTTP) + work mode + joint-position mode
 - heartbeat  -> console control/heartbeat with the lease token
-- stop       -> arm/head controller reset; [VERIFY] no dedicated stop exists
-                for grippers, lift and base (whole-robot emergency_stop remains
-                the fallback on the robot side)
+- stop       -> console stop-motion request (/api/stop), deduplicated across
+                devices; the vendor emergency stop latches at the firmware and
+                is a separate last resort (emergency())
+- recover    -> recovery-only console lease + /api/recover, falling back to the
+                whole-robot enable /api/motors/recover (verified on site)
 - commands   -> set_joint_positions / set_position / set_lift_position /
                 set_pose / set_control_mode + move_to_relative_position
 - release    -> console control/release; [VERIFY] work-mode hand-back
@@ -28,7 +30,8 @@ import dataclasses
 import json
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
-from math import degrees, isfinite
+from math import isfinite
+from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 
@@ -37,7 +40,7 @@ from .errors import RobotError
 from .feedback import SensorFrame
 from .results import Device
 
-ConsoleCall = Callable[[str, str, str | None], dict[str, Any]]
+ConsoleCall = Callable[[str, str, str | None, dict[str, Any] | None], dict[str, Any]]
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -52,7 +55,7 @@ def _as_json(msg: Any) -> dict[str, Any]:
 class X1SdkConnection:
     """Live X1Connection. Build only on the real host, under authorization."""
 
-    def __init__(self, server: str, *, console_port: int = 8080, console: ConsoleCall | None = None,
+    def __init__(self, server: str, *, console_port: int = 8088, console: ConsoleCall | None = None,
                  sdk: Any = None, grpc: Any = None, x2robot: Any = None, cv2: Any = None,
                  numpy: Any = None, clock: Callable[[], float] = monotonic,
                  clock_id: str = "x1") -> None:
@@ -71,6 +74,8 @@ class X1SdkConnection:
         self._stubs: dict[str, Any] = {}
         self._robot: Any = None
         self._token: str | None = None
+        self._stop_lock = Lock()
+        self._stop_sent = False
 
     # -- session -----------------------------------------------------------
 
@@ -207,7 +212,14 @@ class X1SdkConnection:
     # -- ownership ---------------------------------------------------------
 
     def acquire(self, timeout_s: float) -> None:
-        self._console("status", "GET")
+        status = self._console("status", "GET")
+        # Mirror the team's ConsoleLease.available() preconditions.
+        if (status.get("connected") is not True or status.get("owned") is not False
+                or status.get("estopped") is not False or status.get("fault")
+                or status.get("recovery_only")
+                or (status.get("drive") or {}).get("active")
+                or (status.get("job") or {}).get("state") in ("pending", "running")):
+            raise RobotError("console_unavailable")
         result = self._console("control/acquire", "POST")
         token = result.get("token")
         if not token or not isinstance(token, str):
@@ -230,6 +242,39 @@ class X1SdkConnection:
     def heartbeat(self, timeout_s: float) -> None:
         self._console("control/heartbeat", "POST", self._token)
 
+    def recover(self, timeout_s: float) -> None:
+        """Clear a latched emergency stop under a recovery-only console lease.
+
+        Verified on the real robot: the SDK-level recovery RPC is rejected by
+        the firmware; the console's whole-robot enable (motors/recover with an
+        explicit scope confirmation) restores the controllers instead.
+        """
+        result = self._console("control/acquire", "POST")
+        token = result.get("token")
+        if not token or not isinstance(token, str):
+            raise RobotError("console_lease_denied")
+        self._token = token
+        try:
+            try:
+                self._console("recover", "POST", token)
+            except RobotError:
+                pass  # firmware-level rejection; the whole-robot flow below restores
+            if self._console_estopped():
+                self._console("motors/recover", "POST", token,
+                              body={"confirmed_scope": "whole_robot"})
+            if self._console_estopped():
+                raise RobotError("recovery_incomplete")
+        finally:
+            self._console("control/release", "POST", token)
+            self._token = None
+
+    def _console_estopped(self) -> bool:
+        try:
+            status = self._console("status", "GET")
+        except RobotError:
+            return True
+        return status.get("estopped") is True
+
     def release(self, timeout_s: float) -> None:
         if self._token is not None:
             self._console("control/release", "POST", self._token)
@@ -239,15 +284,19 @@ class X1SdkConnection:
     # -- commands ----------------------------------------------------------
 
     def stop(self, device: Device, timeout_s: float) -> bool:
-        stubs = self._stubs
-        if device in ("left_arm", "right_arm", "head"):
-            result = stubs[device].reset(timeout=timeout_s)
-            self._check(result, "stop_rejected")
+        # The console's regular stop-motion request. The vendor emergency stop
+        # latches at the firmware level and needs the whole-robot enable flow,
+        # so it stays a separate last resort (see emergency()).
+        with self._stop_lock:
+            if self._stop_sent:
+                return True
+            self._console("stop", "POST", self._token)
+            self._stop_sent = True
             return True
-        # [VERIFY] grippers, lift and base have no dedicated stop in the
-        # installed SDK surface; the whole-robot emergency_stop stays the
-        # fallback on the robot side.
-        raise RobotError("stop_unverified")
+
+    def emergency(self, timeout_s: float) -> None:
+        """Vendor emergency stop via the console. Latches until on-site recovery."""
+        self._console("estop", "POST", self._token)
 
     def move_joint(self, side: str, positions: tuple[float, ...], timeout_s: float) -> None:
         sdk, _ = self._load_modules()
@@ -273,12 +322,12 @@ class X1SdkConnection:
         self._check(result, "lift_command_rejected")
 
     def set_head(self, yaw_rad: float, pitch_rad: float, timeout_s: float) -> None:
-        # [VERIFY] the SDK head pose takes degrees.
+        # Verified on the real robot: the SDK head pose takes radians.
         finite(yaw_rad, "yaw_rad")
         finite(pitch_rad, "pitch_rad")
         sdk, _ = self._load_modules()
         result = self._stubs["head"].set_pose(
-            sdk.HeadPose(pitch=degrees(pitch_rad), yaw=degrees(yaw_rad)), timeout=timeout_s)
+            sdk.HeadPose(pitch=pitch_rad, yaw=yaw_rad), timeout=timeout_s)
         self._check(result, "head_command_rejected")
 
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None:
@@ -298,14 +347,20 @@ class X1SdkConnection:
         if result is False or getattr(result, "is_success", True) is False:
             raise RobotError(code)
 
-    def _console(self, path: str, method: str, token: str | None = None) -> dict[str, Any]:
+    def _console(self, path: str, method: str, token: str | None = None,
+                 body: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._console_client is not None:
-            return self._console_client(path, method, token)
+            return self._console_client(path, method, token, body)
         connection = HTTPConnection(self._console_host, self._console_port, timeout=5)
         try:
-            headers = {"x-control-token": token} if token else {}
-            connection.request(method, "/api/" + path, body=b"{}" if method == "POST" else None,
-                               headers=headers)
+            headers = {}
+            if token:
+                headers["x-control-token"] = token
+            if method == "POST":
+                headers["Content-Type"] = "application/json"
+            payload = json.dumps(body).encode() if body is not None else \
+                (b"{}" if method == "POST" else None)
+            connection.request(method, "/api/" + path, body=payload, headers=headers)
             response = connection.getresponse()
             if response.status != 200:
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")

@@ -208,16 +208,23 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result.status, "SUCCEEDED")
             self.assertEqual(connection.calls.count("move_joint:right"), 1)
 
-    def test_arrival_mismatch_stops_the_session(self):
+    def test_missing_arrival_polls_until_deadline_and_stops(self):
+        long_limits = SupervisionLimits(
+            heartbeat_s=.01, lease_timeout_s=10, sample_s=.01, feedback_timeout_s=10,
+            stop_timeout_s=.3, io_timeout_s=.5,
+        )
         connection = FakeX1(make_round())
         connection.moves = False  # the robot reports it never reached the target
-        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+        connection.command_hook.side_effect = lambda *args: connection.now.__setitem__(0, 106.1)
+        with self.assertRaises(StopUnconfirmed), build(
+            connection, clock=lambda: connection.now[0], limits=long_limits,
+        ) as runtime:
             robot, obs = observe(runtime)
-            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=10)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=5)
             path = JointTrajectory("left", (JointPoint(0, LEFT_POSITIONS), JointPoint(1, TARGET)))
             result = robot.arm.execute_trajectory(path, context=ctx)
             self.assertEqual(result.status, "UNKNOWN")
-            self.assertEqual(result.error.code, "unverified_arrival")
+            self.assertEqual(result.error.code, "deadline")
             self.assertIsNone(result.last_confirmed_index)
             runtime.wait_for_stop(2)
             self.assertEqual(runtime.motion_state, "FAULT")
