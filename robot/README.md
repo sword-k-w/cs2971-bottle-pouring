@@ -82,6 +82,14 @@ python3 -m unittest robot.tests.test_x1_offline -v
 python3 -m unittest robot.tests.test_x1_backend -v
 ```
 
+## 真机分阶段运行时
+
+[X1Runtime](x1_runtime.py) 把 `StagedRuntime`/`Robot` 接口装到监督会话上，业务模块用与 `MockRobot` 相同的接口驱动机器人：一个动作就是一次阻塞的 SDK 命令，经 `run_step` 下发与核实。轨迹逐点执行——每点先发关节目标，再按实测关节核对到达（`arrival_tolerance_rad`），未到达即触发会话停止；笛卡尔轨迹用注入的逆运动学（现场装配传组内运动学实现）。夹爪、升降、头部、底盘各有单段命令与到达核对。观测逐路读帧，缺必需帧则整次报错。动作成功只要求"未实测到运动"，与实测优先政策一致。退出未完成的会话会停止机器人，证据未确认时抛出 `StopUnconfirmed`，总控须按现场政策处理。
+
+```bash
+python3 -m unittest robot.tests.test_x1_runtime -v
+```
+
 ## 选择调用接口
 
 从 [robot.interfaces](interfaces.py) 导入业务模块所需的最小接口，由组装入口注入。实现方可按结构满足协议，无需继承。

@@ -34,7 +34,7 @@ from typing import Literal, Protocol
 
 from ._checks import text
 from .errors import RobotError
-from .feedback import RobotFeedback
+from .feedback import RobotFeedback, SensorFrame
 from .results import Device, DeviceStop, Failure
 from .x1_offline import AdapterLimits, PinchPose, X1OfflineAdapter
 
@@ -42,19 +42,30 @@ from .x1_offline import AdapterLimits, PinchPose, X1OfflineAdapter
 # connect      -> channel setup and read-only handshake
 # read_state   -> sequential getters for status, joints, head, lift, odometry
 #                 (host receive times; whether any call is atomic is unverified)
+# read_frame   -> one camera frame per source; device timestamp if the SDK
+#                 reports one, host receive time otherwise
 # acquire      -> set_work_mode(SDK) plus the console lease, exclusive
 # heartbeat    -> ownership verification, never a take-over
 # stop         -> per-device stop request, independent of the command path
 # move_joint   -> set_joint_positions for one arm, single segment
+# set_gripper  -> gripper position command, blocking until completion
+# set_lift     -> lift position command, blocking until completion
+# set_head     -> head pose command, blocking until completion
+# move_base    -> relative chassis command, blocking until completion
 # release      -> lease and work-mode hand-back
 # close        -> channel teardown, safe after partial setup
 
 
 class X1Connection(Protocol):
-    """Thin, session-scoped surface over the vendor SDK. Honors every timeout."""
+    """Thin, session-scoped surface over the vendor SDK. Honors every timeout.
+
+    Device commands block until the SDK reports completion or the timeout
+    expires, then raise on any failure. The runtime never queues segments.
+    """
 
     def connect(self, timeout_s: float) -> None: ...
     def read_state(self, timeout_s: float) -> Mapping[str, Mapping]: ...
+    def read_frame(self, source: str, timeout_s: float) -> SensorFrame: ...
     def acquire(self, timeout_s: float) -> None:
         """Return only on exclusive acquisition. Roll back partial work on failure."""
         ...
@@ -65,8 +76,12 @@ class X1Connection(Protocol):
         """Send one stop request. Return whether the request was actually sent."""
         ...
     def move_joint(self, side: str, positions: tuple[float, ...], timeout_s: float) -> None:
-        """Submit one single-arm joint segment. Used by the device layer."""
+        """One single-arm joint segment. The device layer verifies arrival."""
         ...
+    def set_gripper(self, side: str, opening_rad: float, timeout_s: float) -> None: ...
+    def set_lift(self, height_m: float, timeout_s: float) -> None: ...
+    def set_head(self, yaw_rad: float, pitch_rad: float, timeout_s: float) -> None: ...
+    def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None: ...
     def release(self, timeout_s: float) -> None: ...
     def close(self, timeout_s: float) -> None:
         """Also safe after partial connection. Report incomplete cleanup."""

@@ -189,7 +189,14 @@ class SupervisedSession:
                 raise ConnectionLost("lease_expired")
             self._lease_until = until
 
-    def _accept(self, state: RobotFeedback) -> None:
+    def sample(self, timeout_s: float) -> RobotFeedback:
+        """Read one accepted sample synchronously, alongside the monitor threads."""
+        budget(timeout_s)
+        if not self._opened or self._closed:
+            raise RobotError("not_in_session")
+        return self._accept(self._backend.feedback(min(timeout_s, self._limits.io_timeout_s)))
+
+    def _accept(self, state: RobotFeedback) -> RobotFeedback:
         devices = {
             "left_arm": state.arms["left"], "right_arm": state.arms["right"],
             "left_gripper": state.grippers["left"], "right_gripper": state.grippers["right"],
@@ -223,6 +230,7 @@ class SupervisedSession:
                     if lost:
                         raise RobotError("hold_lost")
             self._feedback, self._feedback_until = state, until
+            return state
 
     def _sample(self) -> None:
         self._accept(self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s)))
