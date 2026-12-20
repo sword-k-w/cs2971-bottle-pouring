@@ -3,17 +3,13 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from controller.adapters.mock import build_mock_controller
+from controller.adapters.mock import build_adaptive_controller
 from controller.examples.module_fixtures import TASK
 from controller.types import MotionResult, VolumeReading
 from pouring.arm_executor import ArmRobotPourExecutor
 from pouring.controller import PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
-from pouring.integration import (
-    AdaptivePourConfig,
-    AdaptivePourController,
-    ExecutorFlowAligner,
-)
+from pouring.integration import ExecutorFlowAligner
 from pouring.source_level import FixedStartAnglePlanner
 from robot.mock import MockRobot
 
@@ -27,11 +23,10 @@ class TaskIntegrationTests(unittest.TestCase):
             for value in readings
         ]
         runtime = MockRobot(on_dispatch=self.actions.append, unconfirmed=unconfirmed)
-        controller = build_mock_controller(reader=self.reader, runtime=runtime, operator=operator)
-        controller.pour = AdaptivePourController(
-            AdaptivePourConfig(settle_s=0, max_attempts=limit), aligner=aligner, sleep_fn=lambda _: None,
+        controller = build_adaptive_controller(
+            reader=self.reader, runtime=runtime, operator=operator,
+            max_attempts=limit, aligner=aligner, sleep_fn=lambda _: None,
         )
-        controller.executor_factory = ArmRobotPourExecutor
         return controller.run(TASK, initial_volume_ml=0)
 
     def test_corrected_target_never_dispatches_an_extra_tilt(self):
@@ -59,6 +54,36 @@ class TaskIntegrationTests(unittest.TestCase):
         operator.assert_called_once()
         self.assertEqual(result.pour.attempts, 2)
         self.assertEqual(self.reader.read.call_count, 4)
+
+    def test_resume_rebinds_and_reads_before_any_new_tilt(self):
+        events = []
+        runtime = MockRobot(on_dispatch=lambda action: events.append(action.phase))
+        samples = iter([VolumeReading("error"), VolumeReading("ok", 25), VolumeReading("ok", 40)])
+
+        def read():
+            events.append("read")
+            return next(samples)
+
+        controller = build_adaptive_controller(
+            reader=Mock(read=read), runtime=runtime, operator=lambda _: "resume", sleep_fn=lambda _: None,
+        )
+        with patch.object(controller, "executor_factory", wraps=controller.executor_factory) as bind:
+            result = controller.run(TASK, initial_volume_ml=0)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.pour.attempts, 2)
+        first, resumed = bind.call_args_list
+        self.assertIsNot(first.args[0], resumed.args[0])
+        self.assertIs(first.args[1], resumed.args[1])
+        self.assertEqual(events, ["grasp", "pour", "pour", "read", "read", "pour", "pour",
+                                  "read", "reset"])
+
+    def test_finish_from_pause_resets_without_another_read_or_tilt(self):
+        result = self.run_task(["error", 40], operator=lambda _: "finish")
+        self.assertTrue(result.completed, result.error)
+        self.assertFalse(result.goal_reached)
+        self.assertEqual(result.pour.attempts, 1)
+        self.reader.read.assert_called_once()
+        self.assertEqual([c.phase for c in self.actions], ["grasp", "pour", "pour", "reset"])
 
     def test_motion_and_stop_failures_are_preserved(self):
         for method in ("tilt_to", "return_upright"):

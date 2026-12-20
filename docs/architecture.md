@@ -61,11 +61,13 @@ python -m controller.run --color blue --target-ml 40 --scenario test --interacti
 python -m controller.run --color blue --target-ml 40 --scenario test --readings 43
 ```
 
-`--readings` 按读取顺序接收体积值（4～51 mL）或 `below_range`、`above_range`、`unreadable`、`disconnected`、`error`。未指定读数来源时，目标大于 28.5 mL 的任务依次返回 28.5 mL、不可读、目标值，其他任务第一次就返回目标值。示例最多倾倒两次，遇到 `unreadable` 原地补读一次。模拟读数仅用于验证流程。
+`--readings` 按读取顺序接收体积值（4～51 mL）或 `below_range`、`above_range`、`unreadable`、`disconnected`、`error`。未指定读数来源时，目标大于 28.5 mL 的任务依次返回 28.5 mL、不可读、目标值，其他任务第一次就返回目标值。模拟读数仅用于验证流程。
+
+总控使用 [AdaptivePourController](../pouring/integration.py) 按剩余液量选择倾倒档位，默认最多倾倒 20 次。每次回正后读量，遇到 `unreadable` 或液量倒退时原地补读一次，两种情况共用本轮补读次数。`disconnected` 对应相机断连，和其他 `error` 一样直接进入读数故障处理。
 
 **读数故障与人工复位**
 
-读数故障发生后，总控先检查会话、交接快照和持瓶状态。任一检查失败时进入 `ERROR`，请求停止，禁止归位和直接重开。日志的 `error` 记录校验失败原因，`pour.error` 保留读数故障原因。检查通过后再按场景处理。
+读数故障发生后，总控先检查会话、交接快照和持瓶状态。任一检查失败时进入 `ERROR`，请求停止，禁止归位和直接重开。日志的 `error` 记录校验失败原因。若倾倒模块在返回读数故障前发现持瓶状态异常，`pour.error` 记录持瓶故障。检查通过后再按场景处理。
 
 - 实验场景（`experiment`）启用 `--interactive` 后，回正并核实持瓶状态才能进入暂停菜单。输入 `1` 检查会话与持瓶状态，`2` 确认现场后先补读再决定是否继续倾倒，`3` 核实状态后提前归位，`4` 终止本次任务。补读沿用已倾倒次数。
 - 正式测试（`test`）遇到相机断连或补读后仍不可读时直接终止本次任务。两种场景省略 `--interactive` 时均直接终止并退出，不等待输入。
@@ -137,6 +139,6 @@ python -m controller.run --color blue --target-ml 40 --interactive \
 
 ## 三条联调路径
 
-1. **离线验证**。[总控入口](../controller/run.py)使用[模拟抓取](../controller/examples/robot_grasp.py)、[轨迹执行器](../controller/examples/trajectory_executor.py)、[预设液面读数](../controller/examples/volume_example.py)和[模拟归位](../controller/examples/robot_reset.py)验证调用顺序与异常处理。
+1. **离线验证**。[总控入口](../controller/run.py)使用[模拟抓取](../controller/examples/robot_grasp.py)、[倾倒轨迹执行器](../pouring/arm_executor.py)、[预设液面读数](../controller/examples/volume_example.py)和[模拟归位](../controller/examples/robot_reset.py)验证调用顺序与异常处理。
 2. **固定位置真机实验**。待执行层具备倾倒能力后，现场将单瓶和量筒摆在工作位，使用同一真机会话完成空爪预检、抓取、试提和悬停验证。用实测 `PourReady` 替换合成数据，省去跨托盘转运。
 3. **完整任务**。接入真实抓取与转运，复用同一个倾倒控制器。核实回正和持瓶状态后交回归位流程。遵守[现场安全规范](../assignment.md)，保留监护、急停、碰撞和控制权检查。

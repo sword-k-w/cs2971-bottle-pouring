@@ -63,7 +63,6 @@ class MockRobot:
             raise ValueError("Unknown device")
         self._on_dispatch = on_dispatch
         self._stop: StopResult | None = None
-        self._device: Device | None = None
 
     @property
     def motion_state(self) -> MotionState:
@@ -152,14 +151,15 @@ class MockRobot:
 
     def _moving_sample(self, state: RobotFeedback) -> RobotFeedback:
         """Do not expose the pending target or report an active device as stopped."""
-        if self._device == "base":
+        device = self._control.active_device
+        if device == "base":
             return replace(state, base=replace(state.base, is_moving=True))
-        if self._device == "head":
+        if device == "head":
             return replace(state, head=replace(state.head, is_moving=True))
-        if self._device == "lift":
+        if device == "lift":
             return replace(state, lift=replace(state.lift, is_moving=True))
-        side: Arm = "left" if self._device in ("left_arm", "left_gripper") else "right"
-        if self._device in ("left_arm", "right_arm"):
+        side: Arm = "left" if device in ("left_arm", "left_gripper") else "right"
+        if device in ("left_arm", "right_arm"):
             arm = replace(state.arms[side], is_moving=True)
             return replace(state, arms={**state.arms, side: arm})
         gripper = replace(state.grippers[side], is_moving=True)
@@ -212,7 +212,7 @@ class MockRobot:
     def _stop_base(self, grant: Grant) -> StopResult:
         with self._control.lock:
             self._control.require(grant)
-            active = self._control.active if self._device == "base" else None
+            active = self._control.active if self._control.active_device == "base" else None
             result = StopResult(grant.session_id, "base_stop", {"base": self._evidence("base")},
                                 active.request_id if active else None, "base")
             if not result.confirmed:
@@ -249,7 +249,6 @@ class MockRobot:
             except Exception:
                 control.complete(context)
                 raise
-            self._device = device
             control.dispatch(context)
 
         dispatch_failed = False
@@ -257,7 +256,7 @@ class MockRobot:
         try:
             if self._on_dispatch is not None:
                 self._on_dispatch(context)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any exception after dispatch leaves the outcome unknown
             dispatch_failed = True
             self._stop_all("dispatch_failed", outcome_unknown=True)
 

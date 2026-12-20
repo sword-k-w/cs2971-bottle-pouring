@@ -282,7 +282,8 @@ class AdaptivePourController:
                     target_ml=task.target_ml,
                     measured_ml=None,
                     attempts=attempts,
-                    error="non_monotonic_reading" if regressed else reading.reason or reading.status,
+                    error="non_monotonic_reading" if regressed
+                    else reading.reason or reading.status,
                     issue="reading_unavailable", last_known_ml=last_known,
                 )
             if reading.status in ("above_range", "below_range"):
