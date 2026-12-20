@@ -4,10 +4,17 @@ Backends must enforce ownership, phase, timeouts and single-use requests at disp
 Protocol conformance alone does not authorize a motion.
 """
 
-from typing import Collection, Protocol
+from collections.abc import Collection
+from typing import Protocol
 
 from .feedback import (
-    ArmState, BaseState, GripperState, HeadState, LiftState, Observation, RobotFeedback,
+    ArmState,
+    BaseState,
+    GripperState,
+    HeadState,
+    LiftState,
+    Observation,
+    RobotFeedback,
 )
 from .results import ExecutionResult, StopResult, TrajectoryResult, ValidationResult
 from .trajectory import Trajectory
@@ -98,6 +105,10 @@ class RobotView(Protocol):
     @property
     def observation_id(self) -> str | None: ...
 
+    def confirms_observation(self, observation_id: str) -> bool:
+        """True only for the latest capture made under this active grant."""
+        ...
+
     @property
     def arm(self) -> ArmReader: ...
 
@@ -166,3 +177,31 @@ class RobotRuntime(Protocol):
     def stop(self, *, reason: str) -> StopResult:
         """Revoke motion authority and collect whole-robot stop evidence independently."""
         ...
+
+
+class StagedRuntime(RobotRuntime, Protocol):
+    """Session owner only. Each transition revokes the previous device view."""
+
+    @property
+    def session_id(self) -> str: ...
+
+    @property
+    def mode(self) -> Mode: ...
+
+    @property
+    def phase(self) -> SessionPhase: ...
+
+    @property
+    def handoff_id(self) -> str | None: ...
+
+    def grasp(self) -> Robot: ...
+
+    def handoff(self, *, arm: Arm, handoff_id: str, observation_id: str) -> ArmRobot: ...
+
+    def pause(self) -> RobotView: ...
+
+    def resume(self) -> ArmRobot: ...
+
+    def reset(self) -> Robot: ...
+
+    def finish(self) -> None: ...

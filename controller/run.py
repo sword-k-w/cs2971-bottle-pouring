@@ -1,14 +1,17 @@
 """Run a simulated robot task with scripted readings or a phone camera bridge."""
 
 import argparse
-from dataclasses import asdict
 import json
+import sys
+from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
-import sys
+from time import sleep
 from typing import get_args
 
-from .adapters.mock import build_mock_controller
+from robot.results import StopResult
+
+from .adapters.mock import build_adaptive_controller
 from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
 from .monitor import monitor_progress
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
@@ -57,10 +60,16 @@ def _prompt(pour: PourResult) -> OperatorAction:
             return choices[choice]
 
 
-def _save(result: TaskResult, path: Path, volume_source: str) -> None:
+def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult | None) -> None:
     record = dict(asdict(result), success=result.success, completed=result.completed,
                   goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0,
-                  volume_source=volume_source)
+                  volume_source=volume_source, stop=None)
+    if stop is not None:
+        record["stop"] = {
+            "session_id": stop.session_id, "reason": stop.reason, "scope": stop.scope,
+            "request_id": stop.request_id, "confirmed": stop.confirmed,
+            "devices": {name: asdict(device) for name, device in stop.devices.items()},
+        }
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
@@ -69,6 +78,8 @@ def _save(result: TaskResult, path: Path, volume_source: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["mock"], default="mock")
+    parser.add_argument("--gpt", action="store_true",
+                        help="Use paid Astra planning for staged mock grasp, transfer and reset")
     parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
     parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
     parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
@@ -99,6 +110,19 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    planner = None
+    if args.gpt:
+        from exp.staged.demo import mock_transfer
+        from exp.staged.integration import build_controller
+        from exp.staged.planning import AstraProvider
+        from robot.mock import MockRobot
+
+        from .examples.volume_example import DemoReader
+        try:
+            planner = AstraProvider()
+        except ValueError as exc:
+            parser.error(str(exc))
+        print("将通过 OpenAI API 逐轮调用 GPT-6.3 Astra，按用量计费。机器人和头腕图像均为模拟数据。")
     records = args.readings
     volume_source = "http" if reader is not None else "mock"
     while True:
@@ -107,10 +131,21 @@ def main(argv: list[str] | None = None) -> int:
         elif records is None:
             records = _default_records(task)
         log = TaskLog(on_event=_show)
-        controller = build_mock_controller(
-            records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
-            scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
-        )
+        if planner is not None:
+            transfer = mock_transfer(model=planner, color=task.color)
+            transfer.progress = log.progress
+            controller = build_controller(
+                MockRobot(), transfer,
+                reader=reader if reader is not None else DemoReader(records),
+                settle_s=2.0 if reader is not None else 0.0,
+                scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
+            )
+        else:
+            controller = build_adaptive_controller(
+                records, reader=reader, settle_s=2.0 if reader is not None else 0.0,
+                sleep_fn=sleep if reader is not None else lambda _: None,
+                scenario=args.scenario, operator=_prompt if args.interactive else None, log=log,
+            )
         with monitor_progress(log, lambda msg: print(msg, file=sys.stderr, flush=True),
                               warn_s=args.warn_s, check_s=args.check_s):
             result = controller.run(task, initial_volume_ml=0.0)
@@ -124,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.stop_error:
             print(f"Stop request failed: {result.stop_error}", file=sys.stderr)
         try:
-            _save(result, args.log, volume_source)
+            _save(result, args.log, volume_source, controller.robot.stop_result)
         except OSError as exc:
             print(f"Could not save task log: {exc}", file=sys.stderr)
             return 1

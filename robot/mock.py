@@ -13,13 +13,26 @@ from ._checks import finite, text
 from .control import ControlManager, Grant, budget
 from .errors import ObservationError, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import (
-    ArmState, BaseState, DeviceState, GripperState, HeadState, LiftState, Observation,
-    RobotFeedback, SensorFrame,
+    ArmState,
+    BaseState,
+    DeviceState,
+    GripperState,
+    HeadState,
+    LiftState,
+    Observation,
+    RobotFeedback,
+    SensorFrame,
 )
 from .fixtures import sample_feedback, sample_frames
 from .interfaces import ArmRobot, Robot, RobotView
 from .results import (
-    Device, DeviceStop, ExecutionResult, Failure, StopResult, TrajectoryResult, ValidationResult,
+    Device,
+    DeviceStop,
+    ExecutionResult,
+    Failure,
+    StopResult,
+    TrajectoryResult,
+    ValidationResult,
 )
 from .trajectory import JointTrajectory, Trajectory
 from .types import ActionContext, Arm, MotionState, SessionPhase
@@ -29,6 +42,8 @@ _T = TypeVar("_T", bound=DeviceState)
 
 class MockRobot:
     """Own one simulated session. Give modules only the view returned by each transition."""
+
+    mode: Literal["mock"] = "mock"
 
     def __init__(
         self, initial: RobotFeedback | None = None, *,
@@ -48,11 +63,18 @@ class MockRobot:
             raise ValueError("Unknown device")
         self._on_dispatch = on_dispatch
         self._stop: StopResult | None = None
-        self._device: Device | None = None
 
     @property
     def motion_state(self) -> MotionState:
         return self._control.motion_state
+
+    @property
+    def session_id(self) -> str:
+        return self._control.grant.session_id
+
+    @property
+    def handoff_id(self) -> str | None:
+        return self._control.grant.handoff_id
 
     @property
     def phase(self) -> SessionPhase:
@@ -68,8 +90,7 @@ class MockRobot:
         s = self._state
         if (arm not in ("left", "right") or s.health != "OK"
                 or s.grippers[arm].contact != "CANDIDATE"
-                or s.grippers[arm].is_moving is not False or s.arms[arm].is_moving is not False
-                or s.base.is_moving is not False or s.base.is_navigating is not False
+                or not s.stationary
                 or s.arms[arm].tcp_pose.quaternion_xyzw[:2] != (0, 0)):
             raise RobotError("unverified_mock_hold")
 
@@ -130,14 +151,15 @@ class MockRobot:
 
     def _moving_sample(self, state: RobotFeedback) -> RobotFeedback:
         """Do not expose the pending target or report an active device as stopped."""
-        if self._device == "base":
+        device = self._control.active_device
+        if device == "base":
             return replace(state, base=replace(state.base, is_moving=True))
-        if self._device == "head":
+        if device == "head":
             return replace(state, head=replace(state.head, is_moving=True))
-        if self._device == "lift":
+        if device == "lift":
             return replace(state, lift=replace(state.lift, is_moving=True))
-        side: Arm = "left" if self._device in ("left_arm", "left_gripper") else "right"
-        if self._device in ("left_arm", "right_arm"):
+        side: Arm = "left" if device in ("left_arm", "left_gripper") else "right"
+        if device in ("left_arm", "right_arm"):
             arm = replace(state.arms[side], is_moving=True)
             return replace(state, arms={**state.arms, side: arm})
         gripper = replace(state.grippers[side], is_moving=True)
@@ -190,7 +212,7 @@ class MockRobot:
     def _stop_base(self, grant: Grant) -> StopResult:
         with self._control.lock:
             self._control.require(grant)
-            active = self._control.active if self._device == "base" else None
+            active = self._control.active if self._control.active_device == "base" else None
             result = StopResult(grant.session_id, "base_stop", {"base": self._evidence("base")},
                                 active.request_id if active else None, "base")
             if not result.confirmed:
@@ -214,6 +236,8 @@ class MockRobot:
             try:
                 if self._state.health != "OK":
                     raise ValueError("unhealthy_robot")
+                if not self._state.stationary:
+                    raise ValueError("unverified_start")
                 candidate, feedback = plan(self._state)
                 if feedback.is_moving is not False:
                     raise ValueError("unverified_start")
@@ -225,7 +249,6 @@ class MockRobot:
             except Exception:
                 control.complete(context)
                 raise
-            self._device = device
             control.dispatch(context)
 
         dispatch_failed = False
@@ -233,7 +256,7 @@ class MockRobot:
         try:
             if self._on_dispatch is not None:
                 self._on_dispatch(context)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any exception after dispatch leaves the outcome unknown
             dispatch_failed = True
             self._stop_all("dispatch_failed", outcome_unknown=True)
 
@@ -286,6 +309,9 @@ class _View:
         with self._runtime._control.lock:
             self._runtime._control.require(self._grant)
             return self._runtime._control.observation_id
+
+    def confirms_observation(self, observation_id: str) -> bool:
+        return self._runtime._control.confirms_observation(self._grant, observation_id)
 
     def get_state(self, *, timeout_s: float) -> RobotFeedback:
         return self._runtime._sample(self._grant, timeout_s)
@@ -351,7 +377,7 @@ class _Arm(_Sides[ArmState]):
     @staticmethod
     def _target(state: RobotFeedback, path: Trajectory) -> ArmState:
         current = state.arms[path.arm]
-        if state.health != "OK" or current.is_moving is not False:
+        if state.health != "OK" or not state.stationary:
             raise ValueError("unverified_start")
         if isinstance(path, JointTrajectory):
             if path.points[0].positions_rad != current.positions_rad:
@@ -396,6 +422,8 @@ class _Gripper(_Sides[GripperState]):
             if arm not in ("left", "right"):
                 raise ValueError("invalid_arm")
             if opening is None:
+                if self._view.phase == "grasp" and not s.empty_grippers:
+                    raise ValueError("empty_grippers_required")
                 target = replace(s.grippers[arm], opening_rad=0.2, contact="CANDIDATE", stop_reason="mock_contact")
             else:
                 finite(opening, "opening_rad")
@@ -420,7 +448,14 @@ class _Lift(_Reader[LiftState]):
     def move_to(self, height_m: float, *, context: ActionContext) -> ExecutionResult[LiftState]:
         def plan(s: RobotFeedback) -> tuple[RobotFeedback, LiftState]:
             target = replace(s.lift, height_m=height_m)
-            return replace(s, lift=target), target
+            # Both arms ride on the lift. Joint angles remain fixed during this move.
+            dz = height_m - s.lift.height_m
+            arms = {}
+            for side, arm in s.arms.items():
+                x, y, z = arm.tcp_pose.position_m
+                pose = replace(arm.tcp_pose, position_m=(x, y, z + dz))
+                arms[side] = replace(arm, tcp_pose=pose)
+            return replace(s, lift=target, arms=arms), target
 
         return self._view._runtime._execute(self._view._grant, context, "lift", plan)
 

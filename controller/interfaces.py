@@ -4,8 +4,18 @@ from typing import Any, Protocol, TypedDict, runtime_checkable
 
 from .models import ModelProvider as ModelProvider
 from .types import (
-    Color, GraspResult, Mode, MotionResult, PourReady, PourResult, PourState, ResetResult,
-    SessionPhase, Task, Vector3, VolumeReading,
+    Color,
+    GraspResult,
+    Mode,
+    MotionResult,
+    PourReady,
+    PourResult,
+    PourState,
+    ResetResult,
+    SessionPhase,
+    Task,
+    Vector3,
+    VolumeReading,
 )
 
 
@@ -31,7 +41,7 @@ class RobotSession(Protocol):
     def publish_observation(
         self, observation_id: str, *, phase: SessionPhase, handoff_id: str | None,
     ) -> None:
-        """Publish a new frame from the current phase and handoff only."""
+        """Confirm the latest frame in a staged session. Legacy examples publish it here."""
         ...
 
     def stop(self) -> None:
@@ -49,7 +59,7 @@ class TaskSession(RobotSession, Protocol):
 
 
 class ResetController(Protocol):
-    # TODO(李文桢) 在归位模块注入原 PourReady 和 reset 阶段的 Robot。
+    # 归位工厂注入原 PourReady 和 reset 阶段的 Robot，参见 exp/staged/cycle.py。
     # 复核最新位姿、夹持与放置条件，执行归位并核验最终反馈。
     def run(self, robot: RobotSession) -> ResetResult:
         """Finish the task in the existing session after the upright hold is verified."""
@@ -89,22 +99,24 @@ class GraspFailure(TypedDict):
 
 
 class GraspBackend(Protocol):
-    # TODO(李文桢) 在抓取模块中实现此方法，复用原会话完成选瓶、抓取、转运和悬停。
-    # 交接字段见 docs/interfaces.md「抓取后端接入」，保留此处的协议定义。
-    # TODO(李文桢) 构造抓取后端时注入 ModelProvider，在规划循环中复用模型会话生成候选指令。
-    # 多轮调用参考 controller/examples/grasp_model_example.py 的 propose() 和 run_demo()。
-    # TODO(李文桢) 通过 Robot.get_observation() 取得 hold 后的新帧，沿用其编号组装 HoldReport。
-    # 公共执行模块已发布该帧。交接后停止提交抓取指令，保留原会话。
+    # 分阶段实现见 exp/staged/cycle.py。复用抓取会话，按 docs/interfaces.md
+    # 约定用 hold 后的新观测生成 HoldReport，交接后停止提交抓取指令。
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         """Keep the existing session open and publish the latest observation before returning."""
         ...
 
 
-class PourExecutor(Protocol):
-    """Bound to one handoff and its existing robot session."""
+class HoldMonitor(Protocol):
+    """Read current hold feedback for one handoff without requesting motion."""
 
     @property
     def ready(self) -> PourReady: ...
+
+    def get_state(self) -> PourState: ...
+
+
+class PourExecutor(HoldMonitor, Protocol):
+    """Bound to one handoff and its existing robot session."""
 
     # TODO(张恩同) 在倾倒模块注入 ArmRobot 与 PourReady，完成对准、瓶口补偿和轨迹规划。
     # 将瓶身绝对倾角转换为持瓶臂轨迹，依据实测反馈报告姿态，每轮只回正一次。
@@ -116,8 +128,6 @@ class PourExecutor(Protocol):
         """Return to the verified reference and check the measured state."""
         ...
 
-    def get_state(self) -> PourState: ...
-
     def stop(self) -> None:
         """Request a stop. This does not imply a return to upright."""
         ...
@@ -127,6 +137,17 @@ class VolumeReader(Protocol):
     def read(self) -> VolumeReading:
         """Read a new sample, mapping transport failures to status 'error'."""
         ...
+
+
+class PourStopError(RuntimeError):
+    """A failed pour whose immediate stop request also failed."""
+
+    def __init__(self, result: PourResult, stop_error: Exception) -> None:
+        if result.success or result.issue is not None:
+            raise ValueError("Expected a terminal pour failure")
+        super().__init__(result.error)
+        self.result = result
+        self.stop_error = stop_error
 
 
 class PourController(Protocol):

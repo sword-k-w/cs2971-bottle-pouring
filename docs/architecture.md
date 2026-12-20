@@ -2,7 +2,9 @@
 
 取瓶量液任务分为抓取转运、定量倾倒和归位三个阶段。总控状态机负责阶段切换、交接校验和异常处理，公共机器人执行模块在各阶段之间保持同一控制会话。第一版采用单进程模块化，完整设计与迁移步骤见[系统架构与公共接口规范](module-boundaries.md)。
 
-[controller](../controller/) 提供[总控状态机](../controller/state_machine.py)、[模拟机器人](../controller/adapters/mock.py)、[手机读数适配器](../controller/adapters/volume.py)和[公共接口](interfaces.md)。抓取、倾倒和归位均为模拟动作。液量默认使用预设值，也可从手机相机桥实时读取。
+[controller](../controller/) 提供[总控状态机](../controller/state_machine.py)、[离线组装入口](../controller/adapters/mock.py)、[手机读数适配器](../controller/adapters/volume.py)和[公共接口](interfaces.md)。抓取、倾倒和归位均为模拟动作。液量默认使用预设值，也可从手机相机桥实时读取。
+
+抓取与归位模块的[分阶段联调入口](../exp/staged/README.md)接入两次试提、转运和原位放瓶。原有 [X1 实验宿主](../exp/tasks/gpt.md)独立运行。
 
 ## 任务流程
 
@@ -59,20 +61,22 @@ python -m controller.run --color blue --target-ml 40 --scenario test --interacti
 python -m controller.run --color blue --target-ml 40 --scenario test --readings 43
 ```
 
-`--readings` 按读取顺序接收体积值（4～51 mL）或 `below_range`、`above_range`、`unreadable`、`disconnected`、`error`。未指定读数来源时，目标大于 28.5 mL 的任务依次返回 28.5 mL、不可读、目标值，其他任务第一次就返回目标值。示例最多倾倒两次，遇到 `unreadable` 原地补读一次。模拟读数仅用于验证流程。
+`--readings` 按读取顺序接收体积值（4～51 mL）或 `below_range`、`above_range`、`unreadable`、`disconnected`、`error`。未指定读数来源时，目标大于 28.5 mL 的任务依次返回 28.5 mL、不可读、目标值，其他任务第一次就返回目标值。模拟读数仅用于验证流程。
+
+总控使用 [AdaptivePourController](../pouring/integration.py) 按剩余液量选择倾倒档位，默认最多倾倒 20 次。每次回正后读量，遇到 `unreadable` 或液量倒退时原地补读一次，两种情况共用本轮补读次数。`disconnected` 对应相机断连，和其他 `error` 一样直接进入读数故障处理。
 
 **读数故障与人工复位**
 
-读数故障发生后，总控先检查会话、交接快照和持瓶状态。任一检查失败时进入 `ERROR`，请求停止，禁止归位和直接重开。日志的 `error` 记录校验失败原因，`pour.error` 保留读数故障原因。检查通过后再按场景处理。
+读数故障发生后，总控先检查会话、交接快照和持瓶状态。任一检查失败时进入 `ERROR`，请求停止，禁止归位和直接重开。日志的 `error` 记录校验失败原因。若倾倒模块在返回读数故障前发现持瓶状态异常，`pour.error` 记录持瓶故障。检查通过后再按场景处理。
 
 - 实验场景（`experiment`）启用 `--interactive` 后，回正并核实持瓶状态才能进入暂停菜单。输入 `1` 检查会话与持瓶状态，`2` 确认现场后先补读再决定是否继续倾倒，`3` 核实状态后提前归位，`4` 终止本次任务。补读沿用已倾倒次数。
 - 正式测试（`test`）遇到相机断连或补读后仍不可读时直接终止本次任务。两种场景省略 `--interactive` 时均直接终止并退出，不等待输入。
-- 任务进入 `ABORTED` 且停止请求未报错时，交互模式允许人工恢复机器人、场地和设备，确认量筒清空后输入 `RESTART`。总控保留原记录，以相同颜色和目标量新建会话。模拟读数恢复为默认序列，手机读数继续使用原相机桥。其他输入退出。收尾归位接口只负责结束当前任务，初始条件由现场人员恢复。
+- 任务进入 `ABORTED` 且整机停止已确认且会话校验通过时，交互模式允许人工恢复机器人、场地和设备，确认量筒清空后输入 `RESTART`。总控保留原记录，以相同颜色和目标量新建会话。模拟读数恢复为默认序列，手机读数继续使用原相机桥。其他输入退出。收尾归位接口只负责结束当前任务，初始条件由现场人员恢复。
 
 | 状态 | 总控行为 |
 | --- | --- |
 | `IDLE` | 等待一次任务调用 |
-| `INITIALIZING` | 检查模拟会话、量程和空筒前提，记录抓取前的观测编号 |
+| `INITIALIZING` | 检查模拟会话、量程和空筒前提，核实设备健康、整机停稳、无在途动作且双爪均无接触，记录抓取前的观测编号 |
 | `GRASPING` | 调用抓取转运模块，接收进度和最终交接结果 |
 | `VALIDATING` | [核对交接](../controller/validation.py)，绑定执行器并检查当前持瓶状态 |
 | `POURING` | 调用倾倒闭环，检查目标及读数。超量、超出量程或达到倾倒次数上限时停止加液 |
@@ -82,13 +86,13 @@ python -m controller.run --color blue --target-ml 40 --scenario test --readings 
 | `ABORTED` | 因读数故障或人工选择终止，保留已有记录 |
 | `ERROR` | 初始化或校验失败、动作异常、执行状态不明等，保留失败阶段和原因，禁止自动重试或继续归位 |
 
-初始化被拒绝时不发送指令。从抓取开始，进入 `ABORTED` 或 `ERROR` 时总控调用 `robot.stop()` 请求停止。停止请求失败时单独记录 `stop_error`，禁止直接重开。每个总控实例只运行一次。
+初始化被拒绝时不发送指令。从抓取开始，进入 `ABORTED` 或 `ERROR` 时总控调用 `robot.stop()` 请求停止。异常文本无法获取时使用异常类型名作为停止原因。停止请求失败或任一设备未确认停止时单独记录 `stop_error`，保留原始故障和已有的倾倒结果，禁止直接重开。每个总控实例只运行一次。
 
 **进度与日志**
 
 命令行在执行阶段连续 30 s 无新进展时提醒，60 s 时提示人工检查。可用 `--warn-s` 和 `--check-s` 调整。连续重复的进度消息不会重置计时，等待人工选择时暂停提醒。提醒只写入标准错误输出，不限制任务总时长。同步调用如果一直未返回，监控仍能提示，但无法强行中断，模块需自行限制等待时间。
 
-每次任务结束时向 `logs/controller.jsonl` 追加一条记录，可用 `--log 路径` 改写输出位置。记录包含场景、任务、会话编号、带 UTC 时间的状态与模块进度、交接快照、倾倒前后反馈、倾倒和归位结果。没有取得的反馈保留为 `null`。
+每次任务结束时向 `logs/controller.jsonl` 追加一条记录，可用 `--log 路径` 改写输出位置。记录包含场景、任务、会话编号、带 UTC 时间的状态与模块进度、交接快照、倾倒前后反馈、倾倒和归位结果。`stop` 记录停止原因、会话、在途请求编号、停止范围、整机确认状态和各设备的反馈。未请求停止或未取得停止结果时该字段为 `null`。
 
 `completed` 表示归位完成，`goal_reached` 表示确认液量达标，二者都为真时 `success` 才为真。示例按精确命中判断。例如目标 40 mL、读到 43 mL 时，核实状态后仍会归位，记录为 `completed=true`、`goal_reached=false`。最后一次任务成功返回退出码 0，未达标、任务失败或日志写入失败返回 1，命令行参数错误返回 2。
 
@@ -126,15 +130,15 @@ python -m controller.run --color blue --target-ml 40 --interactive \
 
 ## 机器人会话与控制权
 
-[共享会话与执行层交接](execution-handoff.md)定义控制阶段、执行接口和验收步骤。[离线实现](../controller/adapters/session.py)由抓取、倾倒和归位共用。当前模拟执行器在动作及状态查询时更新观测编号，`PourReady` 保留交接帧。目标接口将[状态与观测](module-boundaries.md#状态与观测)分开，状态查询只更新反馈。总控通过 `session_id` 和 `handoff_id` 核实当前交接。
+[共享会话与执行层交接](execution-handoff.md)定义控制阶段、执行接口和验收步骤。[RuntimeSession](../controller/adapters/runtime_session.py) 持有一个 [MockRobot](../robot/mock.py)，通过 `session_id` 和 `handoff_id` 核实当前交接。查询状态只更新反馈，显式采集才发布新观测。`PourReady` 保留交接帧。
 
-- 总控持有同一会话，按阶段选择唯一的指令来源。抓取完成后，抓取规划器停止下发动作，公共执行模块继续维护夹持状态和控制权。
+- 总控按阶段分发设备接口。抓取和归位分别取得各自的 `Robot`，倾倒只取得持瓶臂的 `ArmRobot`。暂停时总控通过只读 `RobotView` 检查持瓶反馈。恢复后沿用原交接和累计次数，用新授权创建执行器。各阶段的旧接口均失效。
 - [抓取适配器](../controller/adapters/grasp.py)实现 `GraspController`，调用一次[抓取后端](interfaces.md#抓取后端接入)并核对反馈、观测和会话标识。后端负责规划器调用、执行层通信和测量数据采集。
 - 倾倒控制器通过 `PourExecutor` 请求动作，通过独立的 `VolumeReader` 获取手机读数，无需另开 SDK 连接。倾倒模块负责对准、轨迹和回正，复用公共执行模块的逆运动学求解、路径检查、控制权检查和反馈验证。
 - 在抓取执行层版本 `1c4744d` 中，`hold` 后的动作审批仅放行 `sense`。接入真机前需在公共执行模块中增加按阶段审批的轨迹监督及归位交接。
 
 ## 三条联调路径
 
-1. **离线验证**。[总控入口](../controller/run.py)使用[模拟抓取结果](../controller/examples/grasp_example.py)、[预设液面读数](../controller/examples/volume_example.py)和模拟归位验证调用顺序与异常处理。
+1. **离线验证**。[总控入口](../controller/run.py)使用[模拟抓取](../controller/examples/robot_grasp.py)、[倾倒轨迹执行器](../pouring/arm_executor.py)、[预设液面读数](../controller/examples/volume_example.py)和[模拟归位](../controller/examples/robot_reset.py)验证调用顺序与异常处理。
 2. **固定位置真机实验**。待执行层具备倾倒能力后，现场将单瓶和量筒摆在工作位，使用同一真机会话完成空爪预检、抓取、试提和悬停验证。用实测 `PourReady` 替换合成数据，省去跨托盘转运。
 3. **完整任务**。接入真实抓取与转运，复用同一个倾倒控制器。核实回正和持瓶状态后交回归位流程。遵守[现场安全规范](../assignment.md)，保留监护、急停、碰撞和控制权检查。

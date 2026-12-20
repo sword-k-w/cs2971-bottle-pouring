@@ -20,7 +20,7 @@ python -m controller.examples.robot_reset
 python -m unittest discover -s robot/tests -v
 ```
 
-离线总控使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
+离线总控通过同一台 `MockRobot` 分阶段授权，使用合成数据串联抓取转运、交接校验、分次倾倒和归位。使用 Python 3.10 及以上版本，在仓库根目录运行以下命令，无需连接机器人、手机或安装第三方依赖。
 
 ```bash
 python -m controller.run --color blue --target-ml 40 --mode mock
@@ -53,8 +53,11 @@ python -m unittest discover -s controller/tests -v
 │   ├── model-provider.md          # 模型服务接入与异常处理
 │   ├── course-overview.md         # 课程总 README（赛道总览、时间线、评分说明）
 │   └── quantum-x1-pro-manual.pdf  # 量子一号 Pro 产品说明手册
+├── exp/                           # 真机实验、示范采集与仿真
 └── wall-x/                        # wall-x 开源全链路框架（git submodule）
 ```
+
+实验环境、脚本入口和数据位置见 [实验指南](exp/README.md)。
 
 ## 协作约定
 

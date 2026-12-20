@@ -123,6 +123,17 @@ class RobotFeedback:
         if self.health == "OK" and any(d.health != "OK" for d in devices):
             raise ValueError("Cannot report healthy with faulty or unknown devices")
 
+    @property
+    def stationary(self) -> bool:
+        """Unknown motion or navigation cannot establish a stationary start."""
+        devices = (*self.arms.values(), *self.grippers.values(), self.base, self.lift, self.head)
+        return self.base.is_navigating is False and all(d.is_moving is False for d in devices)
+
+    @property
+    def empty_grippers(self) -> bool:
+        """Only explicit absence of contact qualifies in the mock task."""
+        return all(g.contact == "NONE" for g in self.grippers.values())
+
 
 @dataclass(frozen=True)
 class SensorFrame:

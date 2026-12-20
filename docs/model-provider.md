@@ -2,6 +2,8 @@
 
 [ModelProvider](../controller/models/base.py) 为抓取、倾倒和归位模块提供相同的同步接口。模块自行选择调用时机，提供提示词、图片和输出格式，并核实返回值是否符合当前观测。总控继续调用原有的 `grasp.run()`、`pour.run()` 和 `reset.run()`。默认模拟任务不会连接模型服务。
 
+抓取、转运和归位已提供 [GPT-6.3 Astra 接入](../exp/staged/README.md)。`controller.run --gpt` 使用真实模型和模拟设备，每轮按用量计费。
+
 ## 1. 运行离线示例
 
 在仓库根目录使用 Python 3.10 或更高版本。基础 Mock 只需标准库，按顺序消费预设回复。
@@ -132,4 +134,4 @@ python -m controller.examples.model_check --endpoint "$endpoint"
 | `InvalidModelOutput` | 丢弃本轮输出。由模块决定是否重新观测或结束任务 |
 | `ModelError` | 上述异常的基类，也用于服务拒绝请求、轮次失败和协议错误 |
 
-超时和断连后不会自动重发。模块可以捕获 `ModelError` 并返回带原因的失败结果，也可以交由总控统一处理。无效调用参数、错误的 Schema 或缺失文件可分别抛出 `ValueError` 或 `OSError`。Mock 支持在回复序列中放入原始文本和异常对象，例如 `MockProvider([ModelTimeout("timeout")])`。其会话仅保存在当前实例中，回复按调用顺序分配。
+超时和断连后不会自动重发。模块可以捕获 `ModelError` 并返回带原因的失败结果，也可以交由总控统一处理。无效调用参数、错误的 Schema 或缺失文件可分别抛出 `ValueError` 或 `OSError`。Mock 支持在回复序列中放入原始文本和异常对象，例如 `MockProvider([ModelTimeout("timeout")])`。其会话仅保存在当前实例中，回复按调用顺序分配。序列也可包含接收 `MockRequest` 并返回 JSON 对象的函数。返回值沿用相同的格式校验。[模拟抓取示例](../controller/examples/robot_grasp.py)按当前请求生成回复，保留请求编号。

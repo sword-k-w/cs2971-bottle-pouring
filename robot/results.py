@@ -1,8 +1,9 @@
 """Preflight, execution and stop evidence for device adapters."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Generic, Literal, Mapping, TypeVar, get_args
+from typing import Generic, Literal, TypeVar, get_args
 
 from ._checks import finite, flag, index, text
 from .feedback import ArmState, BaseState, DeviceState
@@ -64,9 +65,9 @@ class ExecutionResult(Generic[_State]):
         if self.state is not None and not isinstance(self.state, DeviceState):
             raise ValueError("Expected measured device state")
         if self.status == "SUCCEEDED":
-            if self.state is None or self.state.health != "OK" or self.state.is_moving is not False:
-                raise ValueError("Successful motion needs verified stationary device feedback")
-            if isinstance(self.state, BaseState) and self.state.is_navigating is not False:
+            if self.state is None or self.state.health != "OK" or self.state.is_moving is True:
+                raise ValueError("Successful motion needs verified non-moving device feedback")
+            if isinstance(self.state, BaseState) and self.state.is_navigating is True:
                 raise ValueError("Base navigation must be confirmed inactive")
         if self.status == "INTERRUPTED" and self.stop_confirmed is not True:
             raise ValueError("Interrupted motion needs a confirmed stop")

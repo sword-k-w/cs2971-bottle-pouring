@@ -1,12 +1,13 @@
 """Offline checks for the Python grasp backend and the post-hold handoff."""
 
+import unittest
 from copy import deepcopy
 from typing import Any
-import unittest
 from unittest.mock import Mock, patch
 
 from controller.adapters.grasp import GraspAdapter
 from controller.adapters.mock import build_mock_controller
+from controller.adapters.stage import StageSession
 from controller.examples.grasp_example import DemoGraspBackend, DemoSession
 from controller.interfaces import GraspController, HoldReport
 from controller.state_machine import TaskState
@@ -142,6 +143,12 @@ class GraspAdapterTests(unittest.TestCase):
         self.assertEqual(self.adapter.run(self.task, self.robot).error, "missing_handoff_field:rim_xyz_m")
 
     def test_supervisor_stops_once_without_pour_or_reset(self) -> None:
+        def report_bad_grip(color: Color, robot: StageSession) -> HoldReport:
+            obs = robot.view.get_observation(required=(), timeout_s=1)
+            self.report["request"]["context"]["observation_id"] = obs.observation_id
+            self.report["measurements"]["observation_id"] = obs.observation_id
+            return self.report
+
         for fail in ("grip_not_verified", "feedback_timeout"):
             self.backend.reset_mock()
             controller = build_mock_controller([])
@@ -149,16 +156,18 @@ class GraspAdapterTests(unittest.TestCase):
             self.report["measurements"]["grip_verified"] = False
             if fail == "feedback_timeout":
                 self.backend.grasp_and_transfer.side_effect = TimeoutError(fail)
-            controller.grasp = self.adapter
+            else:
+                self.backend.grasp_and_transfer.side_effect = report_bad_grip
+            controller.grasp_factory = lambda devices: self.adapter
             with self.subTest(fail=fail), patch.object(controller.robot, "stop") as stop, \
                     patch.object(controller, "executor_factory") as bind, \
-                    patch.object(controller.reset, "run") as reset:
+                    patch.object(controller, "reset_factory") as reset:
                 result = controller.run(self.task, initial_volume_ml=0)
                 self.assertEqual(result.failed_at, TaskState.GRASPING)
                 self.assertEqual(result.error, fail)
                 self.assertIsNone(result.ready)
                 self.assertIsNone(result.pour)
-                self.backend.grasp_and_transfer.assert_called_once_with(color="yellow", robot=controller.robot)
+                self.backend.grasp_and_transfer.assert_called_once_with(color="yellow", robot=controller.robot.stage)
                 stop.assert_called_once()
                 bind.assert_not_called()
                 reset.assert_not_called()

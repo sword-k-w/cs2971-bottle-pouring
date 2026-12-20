@@ -1,10 +1,10 @@
 """Offline behavior at the phase, observation and dispatch boundaries."""
 
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from math import pi
 from threading import Event
-import unittest
 
 from robot.control import ControlManager
 from robot.errors import ObservationError, RobotError, StopUnconfirmed
@@ -12,7 +12,12 @@ from robot.fixtures import sample_feedback
 from robot.interfaces import ArmRobot
 from robot.mock import MockRobot
 from robot.results import Device
-from robot.trajectory import CartesianPoint, CartesianTrajectory, JointPoint, JointTrajectory
+from robot.trajectory import (
+    CartesianPoint,
+    CartesianTrajectory,
+    JointPoint,
+    JointTrajectory,
+)
 from robot.types import ActionContext, Arm
 
 
@@ -28,6 +33,20 @@ def path(view: ArmRobot, arm: Arm = "left") -> JointTrajectory:
 
 
 class AuthorityTests(unittest.TestCase):
+    def test_dispatch_requires_stationary_feedback_before_closing(self) -> None:
+        state = sample_feedback("preflight")
+        for feedback in (
+            replace(state, base=replace(state.base, is_moving=True)),
+            replace(state, base=replace(state.base, is_navigating=None)),
+            replace(state, lift=replace(state.lift, is_moving=None)),
+            sample_feedback("preflight", holding="left"),
+        ):
+            calls: list[ActionContext] = []
+            g = MockRobot(feedback, on_dispatch=calls.append).grasp()
+            with self.subTest(feedback=feedback):
+                self.assertEqual(g.gripper.close("left", context=request(g)).status, "REJECTED")
+                self.assertEqual(calls, [])
+
     def test_capture_identity_and_failed_capture(self) -> None:
         g = MockRobot().grasp()
         obs = g.get_observation(required=("head_rgb",), optional=("lidar",), timeout_s=1)
@@ -164,6 +183,19 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(RobotError):
             rt.pause()
         self.assertEqual(rt.phase, "pour")
+
+    def test_lift_translates_both_tools_without_changing_joints(self) -> None:
+        g = MockRobot().grasp()
+        start = g.get_state(timeout_s=1)
+        for height in (.40, .50, .40):
+            self.assertEqual(g.lift.move_to(height, context=request(g)).status, "SUCCEEDED")
+            for side, arm in start.arms.items():
+                current = g.arm.get_state(side)
+                self.assertEqual(current.positions_rad, arm.positions_rad)
+                self.assertEqual(current.tcp_pose.quaternion_xyzw, arm.tcp_pose.quaternion_xyzw)
+                x, y, z = arm.tcp_pose.position_m
+                self.assertEqual(current.tcp_pose.position_m[:2], (x, y))
+                self.assertAlmostEqual(current.tcp_pose.position_m[2], z + height - start.lift.height_m)
 
     def test_head_lift_base_and_scope(self) -> None:
         rt = MockRobot()

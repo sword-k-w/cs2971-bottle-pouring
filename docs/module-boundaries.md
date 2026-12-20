@@ -1,6 +1,6 @@
 # 取瓶量液 · 系统架构与公共接口规范
 
-**适用范围**　第一版完整任务采用单进程、单机器人会话、按阶段授权。本文定义模块之间的依赖、数据与行为约定，供各模块独立开发和联调。**当前可运行的总控仅支持模拟动作。** [单模块示例](../robot/README.md#单模块联调)已接入 `MockRobot` 与 `ControlManager`。现行总控仍使用 `MockSession`。真机租约、持续安全监督和 SDK 后端尚待接入。
+**适用范围**　第一版完整任务采用单进程、单机器人会话、按阶段授权。本文定义模块之间的依赖、数据与行为约定，供各模块独立开发和联调。**当前可运行的总控仅支持模拟动作。** [默认总控](../controller/adapters/mock.py)与[单模块示例](../robot/README.md#单模块联调)均使用 `MockRobot` 与 `ControlManager`。[会话监督组件](../robot/supervision.py)已通过模拟 SDK 验证租约、反馈时效和停止流程。真机 SDK 后端、轨迹与负载监督尚待接入。
 
 | 要做的事 | 阅读入口 |
 | --- | --- |
@@ -53,7 +53,7 @@ flowchart TB
 
 ### 依赖和生命周期
 
-1. **组装**。任务入口创建一个公共执行实例 `RobotRuntime`，注入模拟或现场后端。它独占 SDK 连接、控制租约和设备驱动。总控持有管理接口，任务模块仅取得本阶段的受限接口。完整任务不会启动单模块实验脚本或第二个 SDK 客户端。
+1. **组装**。任务入口创建一个实现 `StagedRuntime` 的执行实例，离线后端为 `MockRobot`。总控持有管理接口，任务模块仅取得本阶段的受限接口。接入真机后由公共执行模块独占 SDK 连接、控制租约和设备驱动。
 2. **执行**。主线程同步调用任务模块。执行模块独立维护租约、反馈监测和停止通道，模型等待、手机请求、交互输入均不得阻塞这些职责。执行路径不等待模型决策或人工确认。每个请求有独立时限。
 3. **交接**。阶段变化只更换调用权限。保持同一物理连接、会话、持瓶记录和标定版本。关闭模型会话不影响机器人。任务模块不能直接切换阶段、释放租约或关闭连接。
 4. **收尾**。归位反馈核实后注销交接，再由入口释放资源。异常时先撤权、请求停止并核实结果。持瓶状态不明时保留可用监测，交由现场人员处置，禁止在清理函数中默认松爪、回正或断开控制。新任务使用新总控和新会话。
@@ -69,13 +69,14 @@ flowchart TB
 | 调用方 | 调用 | 返回与职责 |
 | --- | --- | --- |
 | 入口 | `TaskController.run(task, *, initial_volume_ml)` | `TaskResult`。每个实例仅运行一次。现行总控检查目标 5～50 mL 和传入的初始量为 0，初始空筒由调用方确认 |
-| 总控 | `grasp.run(task, robot)` | `GraspResult(success, ready, error)`。仅成功时携带 `PourReady` |
+| 总控 | `grasp_factory(devices)`、`grasp.run(task, stage)` | `GraspResult(success, ready, error)`。仅成功时携带 `PourReady` |
 | 抓取适配器 | `backend.grasp_and_transfer(color, robot)` | `HoldReport` 或 `GraspFailure`。后端内部完成多轮决策、试提和转运 |
-| 总控 | `executor_factory(robot, ready)` | 返回绑定本次交接的 `PourExecutor`。工厂与构造函数无运动副作用 |
+| 总控 | `executor_factory(devices, ready)` | 返回绑定本次交接的 `PourExecutor`。工厂与构造函数无运动副作用 |
 | 总控 | `pour.run(task, ready, executor, reader)` | `PourResult`。倾倒模块执行完整闭环 |
+| 总控 | `hold_factory(view, ready)` | 返回暂停时使用的只读 `HoldMonitor` |
 | 总控 | `pour.resume_from_hold(task, ready, executor, reader, previous)` | 可选 `ResumablePour`。先补读，保留累计次数 |
 | 倾倒模块 | `reader.read()` | 一次新的 `VolumeReading(status, volume_ml, reason)` |
-| 总控 | `reset.run(robot)` | `ResetResult(success, error)`。归位模块负责核实最终反馈 |
+| 总控 | `reset_factory(devices, ready)`、`reset.run(stage)` | `ResetResult(success, error)`。归位模块负责核实最终反馈 |
 
 `Task(color, target_ml)` 指定瓶色和量筒最终目标体积。颜色为 `red / green / blue / yellow`。进度回调 `TaskLog.progress(message)` 仅供记录。状态迁移以结构化反馈为准。
 
@@ -95,7 +96,7 @@ flowchart TB
 
 1. 抓取后端在 `hold` 后等待下一次 `ready`，提交 `HoldReport(session_id, hold_request_id, hold_observation_id, request, measurements)` 对应的字典。新请求的 `previous` 必须关联原指令并确认动作已执行、反馈已核实、仍在持瓶。
 2. [GraspAdapter](../controller/adapters/grasp.py) 核对会话、瓶色、机械臂、试提、底盘、测量与新帧，分配 `handoff_id`，返回不可变快照。字段与来源详见[交接字段](interfaces.md#交接字段)。
-3. 总控检查快照与任务一致，观测是会话最新帧且区别于抓取前的帧，通过后调用 `transfer(ready, "pour")`。绑定执行器并复查当前持瓶反馈，才能进入倾倒。构造执行器本身不得触发对准。
+3. 总控调用 `RuntimeSession.start_pour(ready)` 检查快照与任务一致，观测是会话最新帧且区别于抓取前的帧。通过后执行层接受交接。总控绑定执行器并复查当前持瓶反馈，才能进入倾倒。构造执行器本身不得触发对准。
 
 | `PourReady` 字段 | 含义 |
 | --- | --- |
@@ -110,7 +111,7 @@ flowchart TB
 
 倾倒模块结束时必须能核实同一持瓶臂已回正、夹持稳定、底盘停止且无在途动作。总控在 `pour` 或 `paused` 复查后切入 `reset`。归位模块通过新阶段接口读取当前位姿和观测，确认处于可接管范围再动作。初始 `PourReady` 不能代替当前位置，倾角为零也不能证明空间位置可接管。
 
-现行 `reset.run(robot)` 没有 `ready` 参数，`RobotSession` 也没有持瓶臂和几何。**目标**由组装层在切入归位时绑定只读交接信息与当前执行接口，例如用 `reset_factory(robot, ready)` 创建控制器再调用原 `run(robot)`。禁止依赖 `MockSession._ready`。正常收尾、未达标收尾和暂停后提前收尾遵守同一接管条件。若需要先退出倾倒工作区，必须约定可验证的交接范围和负责移动的阶段，未满足条件时拒绝接管。
+总控通过 `reset_factory(devices, ready)` 绑定归位阶段设备接口和原交接快照，再调用 `reset.run(stage)`。正常收尾、未达标收尾和暂停后提前收尾遵守同一接管条件。若需要先退出倾倒工作区，必须约定可验证的交接范围和负责移动的阶段，未满足条件时拒绝接管。
 
 ## 控制权与阶段
 
@@ -120,9 +121,9 @@ flowchart TB
 | --- | --- | --- |
 | `TaskState`（现行） | 总控 | 当前业务进度及最终结果。成功路径为 `IDLE → INITIALIZING → GRASPING → VALIDATING → POURING → RETURNING → COMPLETED`，另有 `PAUSED / ABORTED / ERROR` |
 | `SessionPhase`（现行） | 总控发起，执行模块校验 | 谁可以请求动作。沿用下表六个值 |
-| `MotionState`（目标） | 执行模块 | 是否存在待审、执行中或停止中的动作。取 `IDLE / VALIDATING / EXECUTING / STOPPING / FAULT` |
+| `MotionState`（模拟后端） | 执行模块 | 是否存在待审、执行中或停止中的动作。取 `IDLE / VALIDATING / EXECUTING / STOPPING / FAULT` |
 
-三层状态各有用途。模拟会话创建时已是 `grasp`，总控还在 `IDLE`。初次 `VALIDATING` 跨越 `grasp → pour`，恢复校验则从 `paused` 开始。目标实现要在初始化通过后才发出首个动作权限。`IDLE` 只说明当前无动作，不能证明有控制权。
+三层状态各有用途。模拟会话创建时已是 `grasp`，总控还在 `IDLE`。初次 `VALIDATING` 跨越 `grasp → pour`，恢复校验则从 `paused` 开始。总控在初始条件和会话检查通过后取得抓取接口。`IDLE` 只说明当前无动作，不能证明有控制权。
 
 ### 阶段权限
 
@@ -139,11 +140,11 @@ flowchart TB
 
 ### 管理接口与阶段接口
 
-[设备协议](../robot/interfaces.py)已区分只读 `RobotView`、持瓶臂可动的 `ArmRobot` 和完整设备接口 `Robot`。`RobotRuntime` 目前定义管理侧的动作状态查询和整机停止。[模拟后端](../robot/mock.py)已按阶段分发设备接口，[控制管理器](../robot/control.py)负责换代、请求校验和撤权。[会话适配器](../controller/adapters/stage.py)与现行任务协议兼容。下述目标还包括完整总控迁移与真机控制。
+[设备协议](../robot/interfaces.py)区分只读 `RobotView`、持瓶臂可动的 `ArmRobot` 和完整设备接口 `Robot`。`RobotRuntime` 提供管理侧的动作状态查询和整机停止，`StagedRuntime` 增加会话信息和阶段切换接口。
 
-- **现行** `RobotSession` 暴露 `session_id / mode / phase / handoff_id / observation_id`、`publish_observation(observation_id, *, phase, handoff_id)` 与 `stop() -> None`。`TaskSession` 额外提供 `transfer(ready, phase) -> None`。模拟实现传递同一对象，协议类型提示不能隔离实际权限。
-- **目标** 总控独占 `TaskSession` 和管理能力。执行模块内部的 `ControlManager` 维护 SDK 租约、当前阶段、交接、授权代次 `epoch` 和在途请求。总控适配器验证任务快照后请求切换，执行模块独立检查实际控制权与动作状态。业务模块得到绑定本代的受限对象 `robot`，不含 `transfer`、SDK 或租约句柄。旧任务签名通过会话适配器保留，新设备接口在构造时注入。
-- **兼容方式**。下文用 `robot` 表示业务模块拿到的阶段接口。目标由同一阶段对象提供设备能力和旧会话视图。兼容期保留 `publish_observation` 方法以满足 `isinstance(robot, RobotSession)`。旧模拟路径允许按原协议发布，新路径仅允许核对本阶段已采集的最新帧，拒绝写入任意编号。移除旧方法时须一并迁移协议和抓取适配器的运行时检查。
+- **总控**。[RuntimeSession](../controller/adapters/runtime_session.py) 实现 `TaskSession`，独占阶段切换权限。总控通过各阶段方法取得设备接口，保留 `transfer(ready, phase)` 以兼容任务协议。
+- **执行模块**。[MockRobot](../robot/mock.py) 按阶段分发设备接口。[ControlManager](../robot/control.py) 维护当前阶段、交接、授权代次 `epoch` 和在途请求。真机后端还需独立维护并核实 SDK 控制租约。
+- **任务模块**。设备接口在构造时注入。抓取和归位的 `run` 方法接收 [StageSession](../controller/adapters/stage.py)，通过 `RobotSession` 读取会话标识、查询阶段和请求停止。`publish_observation` 仅核对本阶段已采集的最新帧，拒绝任意编号。独立示例中的 `MockSession` 仍使用手动发布。
 - **切换** 只在无在途动作、反馈可信时原子撤销旧权限并递增 `epoch`，再签发新阶段接口。暂停和恢复均换代，即使回到同一个 `pour` 也要重建执行器。旧对象禁止自动读取新授权。停止、断连或租约丢失立即撤权，停止确认不依赖普通动作权限。
 - **暂停恢复** 进入 `paused` 时工厂创建只读绑定，供 `check`、`resume` 或 `finish` 复核。恢复时重新绑定 `pour` 执行器并传入 `previous`，保留策略进度。提前归位从只读绑定直接转入 `reset`。失效对象的动作和迟到的观测发布均被拒绝。停止通道仅作用于对应会话，旧会话不能停止新任务。
 
@@ -154,8 +155,8 @@ flowchart TB
 | `session_id` | 机器人会话创建时分配。贯穿一次任务，断连重开时更换 |
 | `handoff_id` | 抓取适配器为交接生成。接受前会话中为 `None`，接受后贯穿倾倒、暂停与归位，终态注销 |
 | `observation_id` | 来源观测编号。快照记录交接帧，会话记录最新已发布帧。接受后允许两者不同 |
-| `capture_seq`、`sample_seq`（目标） | 会话内分别单调递增，区分规划观测和反馈采样。内容哈希可能相同，不能用于排序或证明新鲜度 |
-| `epoch`（目标） | 执行模块内部的授权代次，业务模块无权指定或续期 |
+| `capture_seq`、`sample_seq` | 会话内分别单调递增，区分规划观测和反馈采样。内容哈希可能相同，不能用于排序或证明新鲜度 |
+| `epoch` | 执行模块内部的授权代次，业务模块无权指定或续期 |
 | `request_id` | 抓取规划轮次与执行请求各有独立编号，日志分别记录。执行模块为每次动作生成一次性编号，关联提交和反馈 |
 | 模型会话编号 | 由 `ModelProvider` 维护，可跨多次推理，与上述权限无关 |
 
@@ -169,8 +170,9 @@ flowchart TB
 | --- | --- | --- |
 | `robot.get_state(*, timeout_s)` | `RobotFeedback` | 有界读取设备反馈，不采图，不更换规划观测 |
 | `robot.get_observation(*, required, optional=(), timeout_s)` | `Observation` | 所有必需项通过校验后一次性发布。仅需设备状态时允许 `required=()` |
+| `robot.confirms_observation(observation_id)` | `bool` | 在有效授权下核对最新观测是否由本代采集。切换阶段后保留原编号用于追溯，原帧不能通过新授权的来源核对 |
 | `robot.<设备>.get_state(...)` | 对应设备状态 | 与整机反馈使用相同单位、采样来源和时限规则，不发布观测 |
-| `executor.get_state()`（现行任务接口） | `PourState` | 目标由倾倒模块结合当前设备反馈和持瓶几何估计，不发布观测 |
+| `executor.get_state()`、`monitor.get_state()` | `PourState` | 根据当前设备反馈核实持瓶状态，不发布观测。真机还需结合实测持瓶几何 |
 
 ### 返回数据
 
@@ -262,7 +264,7 @@ else:
 
 ## 安全监督与停止
 
-目标由执行模块的 `SafetySupervisor` 在任务模块之外持续检查。控制租约证明当前 SDK 控制来源，阶段授权限制可调用的设备和动作，两者缺一不可。
+[会话监督组件](../robot/README.md#连接控制租约与停止的离线验证)负责独立检查心跳、反馈和动作时限。完整的轨迹与负载约束由执行模块在任务模块之外持续检查。控制租约证明当前 SDK 控制来源，阶段授权限制可调用的设备和动作，两者缺一不可。
 
 1. **接收与审批**。原子核对会话、阶段、代次、交接、请求去重、时限和忙闲状态，保留唯一在途位置。`IDLE → VALIDATING`。检查急停与设备健康、租约、观测时效、起点一致性和全路径约束。实际下发前再次确认授权与停止标志，停止与提交必须有明确先后次序。停止先发生则拒绝下发，提交先发生则将该动作纳入停止范围。
 2. **执行与监测**。`VALIDATING → EXECUTING`。持续检查租约、反馈时间、轨迹偏差、负载与现场约束。普通持瓶转运要求竖直。只在 `pour` 对已审批的持瓶臂轨迹，按该段预期姿态和偏差范围检查倾斜。回正后恢复竖直约束。分段倾倒时，两段动作之间也要持续检查倾斜角度及最大允许保持时间，禁止在倾斜中等待模型或人工输入。业务模块不能传开关跳过监督。
@@ -271,7 +273,7 @@ else:
 
 `StopResult` 记录会话、原因、在途请求编号、各设备的停止请求与实测确认、总体 `confirmed` 及失败信息。分别覆盖双臂、双夹爪、升降、底盘、云台。全部相关设备均确认停止才能报告整体成功。无法确认时保留未知并升级现场处置。停止不隐含回正、松爪或完成归位。
 
-停止确认使用独立、有上限的时间预算。普通动作已超时也要记录停止过程。现行 `RobotSession.stop()` 和 `PourExecutor.stop()` 返回 `None`。迁移时由适配器保存详细结果，未确认时抛出 `StopUnconfirmed`，让总控的停止异常进入 `TaskResult.stop_error` 并禁止直接重开。总控再次请求停止时应能取得同一停止记录。已移交归位的旧倾倒执行器不能操作归位阶段，总控与监督器保留独立停止能力。
+停止确认使用独立、有上限的时间预算。普通动作已超时也要记录停止过程。`RobotSession.stop()` 和 `PourExecutor.stop()` 返回 `None`。总控通过 `RuntimeSession.stop_result` 保存执行层返回的整机与逐设备确认结果。未确认时适配器抛出 `StopUnconfirmed`，总控写入 `TaskResult.stop_error` 并禁止直接重开。重复停止返回同一停止记录。已移交归位的旧倾倒执行器不能操作归位阶段，总控保留独立停止能力。
 
 **上线前验证**　线程无法覆盖宿主进程退出、SDK 整体阻塞或通信失联。需单独验证机器人端失联处理、租约保活、各设备停止能力、硬件急停和现场监护。遵守[课程安全规范](../assignment.md#7-安全规范)，保持人员距离，安排专人负责急停，倒液异常立即停止。风险评估和防护验证可参考 [OSHA 机器人系统技术手册](https://www.osha.gov/otm/section-4-safety-hazards/chapter-4)。软件接口不提供硬件安全保证。
 
@@ -326,16 +328,16 @@ else:
 
 ## 兼容性审查
 
-下表按审查基线记录差异。独立示例已覆盖新设备协议、阶段切换、观测发布、轨迹与归位绑定，完整总控的迁移仍在后续工作范围内。
+下表记录离线总控的验证范围、各模块接入差异及真机后端待验证事项。
 
-| 已有实现与差异 | 接入前要做的改动 | 验证重点 |
+| 已有实现与差异 | 接口约定与接入要求 | 验证重点 |
 | --- | --- | --- |
 | [总控校验](../controller/validation.py)、[抓取适配器](../controller/adapters/grasp.py)和[入口](../controller/run.py)只允许模拟，类型中已有 `live` | 保持现有保护。真机路径独立验证现场数据、权限与反馈后再启用 | 模拟、回放、仅记录的反馈均不能授权真机 |
-| [MockSession](../controller/adapters/session.py) 以同一对象传递各阶段能力 | 管理接口与阶段接口分离，按代次撤权。现有任务协议用适配器过渡 | 旧抓取接口不能操作倾倒阶段，旧倾倒接口不能操作恢复后的同名阶段 |
-| [总控的 `_intervene`](../controller/state_machine.py) 在暂停与恢复时复用原执行器 | 现有 `DemoExecutor` 构造仅允许 `pour`，须增加暂停只读绑定。恢复时重建执行器并把新对象传回主流程。提前归位也要使用暂停时的有效绑定 | `check / resume / finish` 均走通，迟到回复无效，次数不回退 |
-| [模拟执行器](../controller/examples/pour_example.py) 读状态会发布新帧，[会话测试](../controller/tests/test_session.py)断言四个不同编号 | 同步修改模拟与测试，反馈只推进 `sample_seq`，显式采集才换规划帧 | 查询不使规划失效，动作后旧观测不能再授权 |
-| 现行抓取协议要求手动 `publish_observation`，抓取分支原始编号为内容哈希 | 迁移期仅一个发布者。新采集路径复用原始编号，旧适配器只核对已发布帧。后续收窄任务侧发布权限 | `hold` 前后错帧、重复哈希、跨阶段迟到帧都不能绕过新鲜度检查 |
-| `RobotState` 是交接快照，`PourState` 缺少空间位姿，`reset.run(robot)` 无几何参数 | 新增 `RobotFeedback`，由归位工厂注入快照，结合当前工具位姿校验接管区域。真机用标定容差替换模拟的严格 0° 判断 | 回正但位置不合格、错臂或滑移时拒绝归位 |
+| [总控会话](../controller/adapters/runtime_session.py)按阶段发放接口，独立示例保留 [MockSession](../controller/adapters/session.py) | 管理接口与阶段接口分离，按代次撤权 | [阶段测试](../controller/tests/test_runtime_session.py)验证旧接口不能跨阶段使用 |
+| [总控](../controller/state_machine.py)暂停时使用只读绑定，恢复时重建执行器 | 提前归位直接从暂停阶段切换，恢复时先补读 | [恢复测试](../controller/tests/test_staged_recovery.py)验证检查、继续、提前收尾、终止和累计次数 |
+| [模拟执行器](../controller/examples/trajectory_executor.py)查询反馈时不发布新帧 | 反馈只推进 `sample_seq`，显式采集才换规划帧 | [会话测试](../controller/tests/test_session.py)验证反馈与观测独立更新 |
+| 模拟后端采集时发布观测，抓取分支原始编号为内容哈希 | 保持单一发布者，抓取报告沿用采集编号 | `hold` 前后错帧、重复哈希、跨阶段迟到帧都不能绕过新鲜度检查 |
+| `RobotState` 是交接快照，`PourState` 缺少空间位姿，`reset.run(robot)` 无几何参数 | 归位工厂已注入快照，接入时还需结合当前工具位姿校验接管区域。真机用标定容差替换模拟的严格 0° 判断 | 回正但位置不合格、错臂或滑移时拒绝归位 |
 | 抓取分支 `hold` 后仅允许 `sense`，`Supervisor.read / approve_step` 对持瓶强制竖直 | 提取公共监督，增加按阶段和已审批轨迹检查的倾斜约束，保留普通转运的竖直检查 | 未授权倾斜、偏离轨迹、回正失败均终止推进 |
 | 抓取分支 `Supervisor.stop()` 只停止和检查底盘，交互循环等待下一条输入。现行 `stop()` 无结果值 | 独立停止通道与逐设备反馈，适配器将未确认映射为异常 | 阻塞、断连和部分设备未确认时不能报告整机停止 |
 | 倾倒分支的独立实验实现连接 SDK，使用关节偏移、等待和初始姿态回正 | 注入公共执行能力。倾倒模块负责对准、时序、反馈换算与回正，不直接拼接两套动作 API | 一个周期只回正一次，不能按等待时间确认成功 |
@@ -360,7 +362,7 @@ else:
 
 ## 并行开发与验收
 
-1. **框架与接口契约测试**。先定义公共类型、协议、模拟运行时和共享样例，保留现行总控入口。适配器、模拟实现与依赖旧语义的测试在同一次迁移中更新。
+1. **框架与接口契约测试**。使用公共类型、协议、模拟运行时和共享样例，验证默认总控入口、适配器和阶段授权。
 2. **模块并行接入**。各模块作者拆解各自的实验代码。第一份共享样例从 `HoldReport` 生成 `PourReady`，第二份包含同一交接下的回正反馈和最新空间位姿，用于归位验收。附错误阶段、旧帧、错误手臂和未知反馈反例。
 3. **集成验证**。先用模拟 SDK 验证权限、时序和停止，再做跨模块回放。真机能力和现场防护确认后，按固定工作位、完整转运的顺序联调。每一步保留相同接口和可追溯日志。
 
