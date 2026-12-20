@@ -63,16 +63,32 @@ class SupervisionLimits:
             raise ValueError("Monitoring intervals must be shorter than expiry times")
 
 
+@dataclass(frozen=True)
+class SupervisionPolicy:
+    """Acceptance rules for one site. Unknown readings never block unless strict.
+
+    With ``measured_only``, only measured bad states block: measured navigation
+    or unexpected measured motion, a measured hold at the start, and a measured
+    loss of contact during a hold. Unknown standstill, unknown contact and
+    unknown health pass — the site keeps human operators present with an
+    emergency stop, which this policy relies on and never replaces.
+    """
+
+    measured_only: bool = False
+
+
 class SupervisedSession:
     """Owner-side component for a staged runtime. Enter read-only, explicitly acquire once."""
 
     def __init__(
         self, backend: SessionBackend, limits: SupervisionLimits, *,
+        policy: SupervisionPolicy = SupervisionPolicy(),
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self.session_id = uuid4().hex
         self._backend = backend
         self._limits = limits
+        self._policy = policy
         self._clock = clock
         self._control = ControlManager(self.session_id, clock=clock)
         self._opened = False
@@ -123,9 +139,17 @@ class SupervisedSession:
             raise RobotError("not_in_preflight")
         state = self._backend.feedback(self._limits.io_timeout_s)
         self._accept(state)
-        if not state.stationary or not state.empty_grippers:
+        if self._initial_unverified(state):
             raise RobotError("unverified_initial_state")
         return state
+
+    def _initial_unverified(self, state: RobotFeedback) -> bool:
+        if not self._policy.measured_only:
+            return not state.stationary or not state.empty_grippers
+        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
+        return (state.base.is_navigating is True
+                or any(d.is_moving is True for d in devices)
+                or any(g.contact == "CANDIDATE" for g in state.grippers.values()))
 
     def acquire(self) -> ControlManager:
         """Called once by the owner thread. Share this manager with all staged views."""
@@ -183,14 +207,21 @@ class SupervisedSession:
                 raise ConnectionLost("feedback_expired")
             if self._ready:
                 moving = self._control.active_device if self.motion_state == "EXECUTING" else None
-                if state.base.is_navigating is not False or any(
+                if self._policy.measured_only:
+                    if state.base.is_navigating is True or any(
+                        d.is_moving is True and name != moving for name, d in devices.items()
+                    ):
+                        raise RobotError("unverified_motion")
+                elif state.base.is_navigating is not False or any(
                     d.is_moving is None or (d.is_moving and name != moving) for name, d in devices.items()
                 ):
                     raise RobotError("unverified_motion")
                 grant = self._control.grant
-                if (grant.phase in ("paused", "pour") and grant.arm is not None
-                        and state.grippers[grant.arm].contact != "CANDIDATE"):
-                    raise RobotError("hold_lost")
+                if grant.phase in ("paused", "pour") and grant.arm is not None:
+                    contact = state.grippers[grant.arm].contact
+                    lost = contact == "NONE" if self._policy.measured_only else contact != "CANDIDATE"
+                    if lost:
+                        raise RobotError("hold_lost")
             self._feedback, self._feedback_until = state, until
 
     def _sample(self) -> None:

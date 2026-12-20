@@ -122,6 +122,12 @@ class AdapterLimitsTests(unittest.TestCase):
             AdapterLimits(**{**base, "gripper_min_rad": 1.5})
         with self.assertRaises(ValueError):
             AdapterLimits(**{**base, "max_age_s": -0.1})
+        with self.assertRaises(ValueError):
+            AdapterLimits(**{**base, "benign_component_faults": ["body"]})
+        with self.assertRaises(ValueError):
+            AdapterLimits(**{**base, "benign_component_faults": ("",)})
+        with self.assertRaises(ValueError):
+            AdapterLimits(**{**base, "accepted_missing_health": "lift"})
 
 
 class AdapterTests(unittest.TestCase):
@@ -340,6 +346,41 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(result.usable)
         self.assertEqual(result.feedback.arms["left"].health, "UNKNOWN")
         self.assertEqual(result.feedback.health, "UNKNOWN")
+
+    def test_benign_component_faults_do_not_block(self):
+        safety = status_msg()["safety"]
+        safety["component_health"] = {**safety["component_health"], "body": "error",
+                                      "left_gripper": "error", "right_gripper": "error"}
+        round_data = make_round(start=device(status_msg(safety=safety), 99.98))
+        benign = AdapterLimits(
+            sync_tolerance_s=1.0, joint_tolerance_rad=0.01, lift_tolerance_m=0.005,
+            joint_lower=REFERENCE_JOINT_LOWER, joint_upper=REFERENCE_JOINT_UPPER,
+            gripper_min_rad=REFERENCE_GRIPPER_RANGE[0],
+            gripper_max_rad=REFERENCE_GRIPPER_RANGE[1],
+            benign_component_faults=("body", "left_gripper", "right_gripper"),
+        )
+        result = adapt(round_data, limits=benign)
+        self.assertTrue(result.usable)
+        self.assertEqual(result.feedback.grippers["left"].health, "OK")
+        self.assertEqual(result.feedback.grippers["right"].health, "OK")
+        self.assertIn("component_health: left_gripper=error (known benign)", result.warnings)
+        self.assertIn("component_health: body=error (known benign)", result.warnings)
+        # The default stays strict: the same round reports FAULT grippers.
+        self.assertEqual(adapt(round_data).feedback.grippers["left"].health, "FAULT")
+
+    def test_accepted_missing_health_ok_with_warning(self):
+        accepting = AdapterLimits(
+            sync_tolerance_s=1.0, joint_tolerance_rad=0.01, lift_tolerance_m=0.005,
+            joint_lower=REFERENCE_JOINT_LOWER, joint_upper=REFERENCE_JOINT_UPPER,
+            gripper_min_rad=REFERENCE_GRIPPER_RANGE[0],
+            gripper_max_rad=REFERENCE_GRIPPER_RANGE[1],
+            accepted_missing_health=("lift",),
+        )
+        result = adapt(make_round(), limits=accepting)
+        self.assertTrue(result.usable)
+        self.assertEqual(result.feedback.lift.health, "OK")
+        self.assertEqual(result.feedback.health, "OK")
+        self.assertIn("lift: no component_health entry (accepted)", result.warnings)
 
     def test_holding_flag_maps_contact(self):
         round_data = make_round()

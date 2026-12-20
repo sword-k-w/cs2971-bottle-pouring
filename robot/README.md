@@ -64,12 +64,22 @@ python3 -m unittest robot.tests.test_supervision -v
 
 各超时值均由组装方显式指定，测试值仅用于离线故障注入。设备适配器必须遵守超时、支持独立停止、核实停止反馈并处理迟到调用。Python 线程无法强制终止阻塞的 SDK 调用。控制台租约、SDK 心跳退出、设备停稳判据及通信中断处置尚待现场验证。
 
+真机数据的健康、停稳与夹持常有未知项。默认接受条件严格；现场组装传入 `SupervisionPolicy(measured_only=True)` 后改为**实测优先**：只拦实测到的坏状态（实测导航、非当前设备的实测运动、开场实测持瓶、持瓶期实测接触丢失），未知一律放行。该政策依赖操作员在场与急停，是部署前提，不替代任何人工监督。
+
 ## 离线只读反馈适配
 
 [X1OfflineAdapter](x1_offline.py) 把一次归档的只读采样轮转译成公共 `RobotFeedback`，仅离线使用，不接触 SDK、网络或真机。按关节名提取双臂、夹爪与升降读数，用注入的正运动学计算 `chassis_base_link` 下指垫中心位姿，并校验关节范围与输出。原始告警、未知夹持和采样时间来源全部保留；缺少可信位姿或采样不同步时返回拒绝原因而不生成反馈。不把 idle 推断为静止，也不用模拟健康值填补缺测。`reference_pinch_pose` 镜像实验脚本的运动学链，仅作离线参考，不是标定。
 
 ```bash
 python3 -m unittest robot.tests.test_x1_offline -v
+```
+
+## 真机执行后端
+
+[X1Backend](x1_backend.py) 实现 `SessionBackend` 协议，是监督框架接厂商 SDK 的那一层：连接、实时反馈、控制权、心跳、独立停止与断开。反馈复用离线适配器的翻译与拒绝规则，采样时间用连接时钟的宿主接收时间；拒绝的轮次直接抛错，不拼凑状态。停止只报告诚实证据——请求未发出记为未请求，停稳确认需真机建立判据前保持未知。`X1Connection` 协议与真实 `x2robot` 调用的对应关系写在模块注释里，现场验证前只用假连接测试。现场健康政策经 `AdapterLimits` 显式配置：body 与双夹爪持续 error 用 `benign_component_faults` 放行，升降没有部件健康项用 `accepted_missing_health` 放行，原始报告均保留在告警里。`preflight()` 提供急停、活动错误、部件健康、电量与现场文件清单的离线检查。`X1Backend` 加 `SupervisionPolicy(measured_only=True)` 的完整组合见 `test_x1_backend.py` 的 live 装配测试。
+
+```bash
+python3 -m unittest robot.tests.test_x1_backend -v
 ```
 
 ## 选择调用接口

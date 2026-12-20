@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
+from time import sleep
 from typing import get_args
 from unittest.mock import Mock, patch
 
@@ -14,7 +15,7 @@ from robot.feedback import RobotFeedback
 from robot.fixtures import sample_feedback
 from robot.results import Device, DeviceStop, Failure
 from robot.stopping import collect_stop
-from robot.supervision import SupervisedSession, SupervisionLimits
+from robot.supervision import SupervisedSession, SupervisionLimits, SupervisionPolicy
 from robot.types import ActionContext
 
 LIMITS = SupervisionLimits(
@@ -371,3 +372,81 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(self.sdk.devices, ["base"])
             self.assertIsNone(session.stop_result)
             self.assertEqual(control.grant.phase, "grasp")
+
+
+class LenientPolicyTests(unittest.TestCase):
+    """Measured-only acceptance for a human-supervised site.
+
+    Unknown standstill, unknown contact and unknown health pass; only measured
+    bad states block. Operators stay next to the robot with an e-stop, which
+    the policy relies on and never replaces.
+    """
+
+    def setUp(self) -> None:
+        self.now = 0.
+        self.sdk = FakeSDK()
+        self.session = SupervisedSession(self.sdk, LIMITS, policy=SupervisionPolicy(measured_only=True),
+                                         clock=lambda: self.now)
+
+    def unknown_state(self) -> None:
+        state = self.sdk.state
+        self.sdk.state = replace(state,
+            arms={side: replace(arm, is_moving=None) for side, arm in state.arms.items()},
+            grippers={side: replace(g, contact="UNKNOWN", is_moving=None)
+                      for side, g in state.grippers.items()},
+            lift=replace(state.lift, is_moving=None),
+            head=replace(state.head, is_moving=None),
+        )
+
+    def test_unknown_readings_pass_preflight(self) -> None:
+        self.unknown_state()
+        with self.session as session:
+            state = session.preflight()
+            self.assertFalse(state.stationary)
+            self.assertEqual(state.grippers["left"].contact, "UNKNOWN")
+        self.assertEqual(self.sdk.calls, ["connect", "close"])
+
+    def test_measured_navigation_blocks_start(self) -> None:
+        self.unknown_state()
+        self.sdk.state = replace(self.sdk.state, base=replace(self.sdk.state.base,
+                                                              is_navigating=True))
+        with self.assertRaisesRegex(RobotError, "initial_state"), self.session:
+            self.fail("should fail preflight")
+
+    def test_measured_motion_blocks_start(self) -> None:
+        self.unknown_state()
+        arm = replace(self.sdk.state.arms["left"], is_moving=True)
+        self.sdk.state = replace(self.sdk.state,
+                                 arms={**self.sdk.state.arms, "left": arm})
+        with self.assertRaisesRegex(RobotError, "initial_state"), self.session:
+            self.fail("should fail preflight")
+
+    def test_measured_hold_blocks_start(self) -> None:
+        self.unknown_state()
+        gripper = replace(self.sdk.state.grippers["left"], contact="CANDIDATE")
+        self.sdk.state = replace(self.sdk.state,
+                                 grippers={**self.sdk.state.grippers, "left": gripper})
+        with self.assertRaisesRegex(RobotError, "initial_state"), self.session:
+            self.fail("should fail preflight")
+
+    def test_unknown_contact_does_not_stop_but_measured_loss_does(self) -> None:
+        with self.session as session:
+            control = session.acquire()
+            self.unknown_state()
+            frame, _ = control.publish(control.grant)
+            control.transfer(control.grant, "pour", handoff_id="h", arm="left",
+                             observation_id=frame)
+            control.transfer(control.grant, "paused")
+            sleep(.15)
+            self.assertFalse(self.sdk.stopping.is_set())
+            gripper = replace(self.sdk.state.grippers["left"], contact="NONE")
+            self.sdk.state = replace(self.sdk.state,
+                                     grippers={**self.sdk.state.grippers, "left": gripper})
+            self.assertTrue(self.sdk.stopping.wait(2))
+            self.assertEqual(session.stop(reason="later").reason, "hold_lost")
+
+    def test_health_fault_still_blocks(self) -> None:
+        self.unknown_state()
+        self.sdk.state = replace(self.sdk.state, health="FAULT")
+        with self.assertRaisesRegex(RobotError, "unverified_feedback"), self.session:
+            self.fail("should fail preflight")

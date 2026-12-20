@@ -14,7 +14,11 @@ samples that were already collected.
   missing device timestamps), unknown gripper contact and the sampling time
   source of every device are kept on the result. Sample times are host
   receive times from the archive; device stamps, when present, are preserved
-  as provenance but never used for synchronization.
+  as provenance but never used for synchronization. Component keys listed in
+  ``AdapterLimits.benign_component_faults`` report ``OK`` health while the
+  raw error stays in the warnings; devices in ``accepted_missing_health``
+  (the lift has no component report) may be accepted likewise. The defaults
+  are strict.
 - A round is rejected when a trustworthy pose cannot be established (missing,
   out-of-range or contradictory readings, invalid kinematics output) or when
   the samples are not synchronized, stale or in the future. Idle arm states
@@ -75,6 +79,8 @@ class AdapterLimits:
     gripper_min_rad: float
     gripper_max_rad: float
     max_age_s: float | None = None
+    benign_component_faults: tuple[str, ...] = ()
+    accepted_missing_health: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name, value in (("sync_tolerance_s", self.sync_tolerance_s),
@@ -94,6 +100,11 @@ class AdapterLimits:
                                            or not isfinite(self.max_age_s)
                                            or self.max_age_s < 0):
             raise ValueError("Expected nonnegative max_age_s")
+        for name, keys in (("benign_component_faults", self.benign_component_faults),
+                           ("accepted_missing_health", self.accepted_missing_health)):
+            if not isinstance(keys, tuple) or \
+                    any(not isinstance(key, str) or not key.strip() for key in keys):
+                raise ValueError(f"Expected {name} keys")
 
 
 @dataclass(frozen=True)
@@ -278,22 +289,34 @@ class X1OfflineAdapter:
             warnings.add("gripper_force missing")
 
         # Health only from measured component reports; unreported stays UNKNOWN.
+        # Keys listed as benign keep the raw report as a warning and do not block.
+        # Devices listed as accepted_missing_health may have no component report.
         safety = _nested(status, "safety")
         component = _nested(safety, "component_health")
         health_by_device: dict[str, Health] = {"lift": "UNKNOWN"}
         for key, device in _COMPONENT_DEVICES:
             component_value = component.get(key)
-            if component_value == "ok":
+            if component_value == "ok" or (component_value == "error"
+                                           and key in self._limits.benign_component_faults):
                 health_by_device[device] = "OK"
+                if component_value == "error":
+                    warnings.add(f"component_health: {key}=error (known benign)")
             elif component_value == "error":
                 health_by_device[device] = "FAULT"
+            elif component_value is None and device in self._limits.accepted_missing_health:
+                health_by_device[device] = "OK"
+                warnings.add(f"component_health: {key} unreported (accepted)")
             else:
                 health_by_device[device] = "UNKNOWN"
                 if component_value is not None:
                     warnings.add(f"component_health: {key}={component_value}")
+        if "lift" in self._limits.accepted_missing_health:
+            health_by_device["lift"] = "OK"
+            warnings.add("lift: no component_health entry (accepted)")
         for key, value in component.items():
             if key not in dict(_COMPONENT_DEVICES) and value != "ok":
-                warnings.add(f"component_health: {key}={value}")
+                suffix = " (known benign)" if key in self._limits.benign_component_faults else ""
+                warnings.add(f"component_health: {key}={value}{suffix}")
         if safety.get("emergency_stop_active") is True:
             warnings.add("emergency_stop_active")
         fault_alerts = safety.get("fault_alerts")
@@ -417,7 +440,8 @@ class X1OfflineAdapter:
             },
             lift=LiftState(
                 lift_m, sampled_at_s=times.get("joints" if lift_joint is not None else "lift",
-                                               joints_time), is_moving=None, health="UNKNOWN",
+                                               joints_time), is_moving=None,
+                health=health_by_device["lift"],
             ),
             base=BaseState(
                 base_navigating, odometry,
