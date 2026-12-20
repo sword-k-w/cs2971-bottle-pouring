@@ -21,6 +21,28 @@ from tasks.run import main, settings
 
 
 class ApiTests(unittest.TestCase):
+    @patch.dict(os.environ, OPENAI_API_KEY="test", X1_OPENAI_PROXY_PORT="")
+    @patch("planners.gpt_api.HTTPSConnection")
+    def test_optional_local_proxy_is_only_used_for_openai(self, connect):
+        conn = connect.return_value
+        conn.getresponse.return_value.status = 200
+        with patch("planners.gpt_api.json.load", return_value={}):
+            planner = GPTPlanner(timeout=7)
+            planner._post({})
+            connect.assert_called_once_with("api.openai.com", timeout=7)
+            conn.set_tunnel.assert_not_called()
+            os.environ["X1_OPENAI_PROXY_PORT"] = "7877"
+            planner._post({})
+            connect.assert_called_with("127.0.0.1", 7877, timeout=7)
+            conn.set_tunnel.assert_called_once_with("api.openai.com", 443)
+            self.assertEqual(conn.request.call_args.args[:2], ("POST", "/v1/responses"))
+            self.assertEqual(conn.close.call_count, 2)
+            for invalid in ("0", "65536", "remote:8080"):
+                os.environ["X1_OPENAI_PROXY_PORT"] = invalid
+                with self.assertRaisesRegex(ValueError, "X1_OPENAI_PROXY_PORT"):
+                    planner._post({})
+            self.assertEqual(connect.call_count, 2)
+
     def test_preflight_does_not_enable_gpt(self):
         for args in (["--live", "host:1", "--gpt"], ["--geometry", "unused", "--gpt"],
                      ["--live", "host:1", "--return-after-hold"]):

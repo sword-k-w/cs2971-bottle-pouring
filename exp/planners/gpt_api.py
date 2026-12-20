@@ -56,6 +56,19 @@ phase 为 replay 时仅预演下一步，历史帧不能证明已执行。不确
 ASTRA = "gpt-6.3-astra"
 
 
+def api_connection(timeout):
+    """Optional local HTTP CONNECT tunnel. TLS still authenticates api.openai.com."""
+    host = "api.openai.com"
+    port = os.environ.get("X1_OPENAI_PROXY_PORT")
+    if not port:
+        return HTTPSConnection(host, timeout=timeout)
+    if not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid X1_OPENAI_PROXY_PORT")
+    conn = HTTPSConnection("127.0.0.1", int(port), timeout=timeout)
+    conn.set_tunnel(host, 443)
+    return conn
+
+
 def monitored(call, check, timeout):
     """Only the main thread can touch the robot. Discard late API replies."""
     pending = Queue(maxsize=1)
@@ -92,7 +105,7 @@ class GPTPlanner:
         self.timeout = timeout
 
     def _post(self, body):
-        conn = HTTPSConnection("api.openai.com", timeout=self.timeout)
+        conn = api_connection(self.timeout)
         try:
             conn.request("POST", "/v1/responses", json.dumps(body, allow_nan=False).encode(),
                          {"Authorization": "Bearer "+self.key, "Content-Type": "application/json"})

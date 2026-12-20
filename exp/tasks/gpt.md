@@ -7,6 +7,7 @@
 ## 配置和数据范围
 
 - 环境变量 `OPENAI_API_KEY` 必填。独立实验默认使用 `gpt-6.3-astra`，可用 `OPENAI_MODEL` 显式覆盖。使用有权限且同时支持图像输入、Responses API 和严格 JSON Schema 的模型。不要把密钥写入仓库、命令参数或实验配置。使用标准库 HTTPS，无需另装 OpenAI SDK。
+- 网络默认直连。已启用本机 HTTP 代理时，可在本轮终端设置 `X1_OPENAI_PROXY_PORT` 为实际代理端口。仅 OpenAI 请求走 `127.0.0.1` 的 CONNECT 隧道，仍校验官方域名证书。机器人 SDK 连接保持原样。
 - 仅显式启用 `--gpt` 或调用下文的 `run_transfer(..., execute=True)` 时请求 OpenAI。每轮按 API 计费。请求包含任务说明、目标与约束、当前及前一轮头部 JPEG、当前可用腕部 JPEG、关节与夹持状态、局部几何和最近八轮动作反馈摘要。原始深度、完整状态、控制租约、文件路径和 SDK 日志保留本地。请求设置 `store=false`。使用前确认现场图像可以外发。
 - 颜色从 [experiment.yaml](../configs/experiment.yaml) 读取，命令行可用 `--target` 覆盖，支持 blue、red、green、yellow。总控集成时以 Task.color 为准。默认提示文件使用第一至第四节，其他格式的自定义提示文件按全文发送。
 - 每阶段最多 80 轮，每次请求限时 30 秒。等待回复时主线程持续核实现场状态。模型拒答、超时、错误响应、丢失租约或反馈异常时停止推进，不自动重发动作。动作执行前被几何检查拒绝时，换新观测重新规划。每次运行单独保存在 `data/experiments/`，包含 task.md、逐轮 context.json、request.json、proposal.json、result.json、观测和 execution.jsonl。交接成功保存 handoff.json。
