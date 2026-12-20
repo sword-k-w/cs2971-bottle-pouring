@@ -25,7 +25,7 @@ from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import isfinite
-from time import monotonic
+from time import monotonic, sleep
 from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
 
@@ -266,12 +266,18 @@ class X1Runtime:
         if remaining <= 0:
             raise RobotTimeout("deadline")
         self._connection.move_joint(side, target, min(remaining, self._limits.io_timeout_s))
-        state = self._session.sample(min(remaining, self._limits.io_timeout_s))
-        reached = state.arms[side].positions_rad
-        if any(abs(a - b) > self._config.arrival_tolerance_rad
-               for a, b in zip(reached, target)):
-            raise RobotError("unverified_arrival")
-        return state
+        # Real arms settle after the command; poll measured joints until the
+        # target is reached or the request deadline expires.
+        while True:
+            remaining = context.deadline - self._clock()
+            if remaining <= 0:
+                raise RobotTimeout("deadline")
+            state = self._session.sample(min(remaining, self._limits.io_timeout_s))
+            reached = state.arms[side].positions_rad
+            if all(abs(a - b) <= self._config.arrival_tolerance_rad
+                   for a, b in zip(reached, target)):
+                return state
+            sleep(0.2)
 
     def _run_trajectory(
         self, grant: Grant, context: ActionContext, trajectory: Trajectory,

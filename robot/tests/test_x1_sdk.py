@@ -245,6 +245,10 @@ class SdkConnectionTests(unittest.TestCase):
 
         def fake_console(path, method, token):
             console.append((path, method, token))
+            if path == "status":
+                return {"connected": True, "owned": False, "estopped": False,
+                        "fault": None, "recovery_only": False, "drive": {"active": False},
+                        "job": {"state": "succeeded"}}
             return {"token": "t1"} if path == "control/acquire" else {"ok": True}
 
         self.connection._console_client = fake_console
@@ -266,6 +270,10 @@ class SdkConnectionTests(unittest.TestCase):
         self.connection.connect(5.0)
         def fake_console(path, method, token):
             console.append((path, token))
+            if path == "status":
+                return {"connected": True, "owned": False, "estopped": False,
+                        "fault": None, "recovery_only": False, "drive": {"active": False},
+                        "job": {"state": "succeeded"}}
             return {"token": "t1"} if path == "control/acquire" else {"ok": True}
 
         self.connection._console_client = fake_console

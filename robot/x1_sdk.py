@@ -28,7 +28,7 @@ import dataclasses
 import json
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
-from math import degrees, isfinite
+from math import isfinite
 from time import monotonic
 from typing import Any, Literal
 
@@ -52,7 +52,7 @@ def _as_json(msg: Any) -> dict[str, Any]:
 class X1SdkConnection:
     """Live X1Connection. Build only on the real host, under authorization."""
 
-    def __init__(self, server: str, *, console_port: int = 8080, console: ConsoleCall | None = None,
+    def __init__(self, server: str, *, console_port: int = 8088, console: ConsoleCall | None = None,
                  sdk: Any = None, grpc: Any = None, x2robot: Any = None, cv2: Any = None,
                  numpy: Any = None, clock: Callable[[], float] = monotonic,
                  clock_id: str = "x1") -> None:
@@ -207,7 +207,14 @@ class X1SdkConnection:
     # -- ownership ---------------------------------------------------------
 
     def acquire(self, timeout_s: float) -> None:
-        self._console("status", "GET")
+        status = self._console("status", "GET")
+        # Mirror the team's ConsoleLease.available() preconditions.
+        if (status.get("connected") is not True or status.get("owned") is not False
+                or status.get("estopped") is not False or status.get("fault")
+                or status.get("recovery_only")
+                or (status.get("drive") or {}).get("active")
+                or (status.get("job") or {}).get("state") in ("pending", "running")):
+            raise RobotError("console_unavailable")
         result = self._console("control/acquire", "POST")
         token = result.get("token")
         if not token or not isinstance(token, str):
@@ -273,12 +280,12 @@ class X1SdkConnection:
         self._check(result, "lift_command_rejected")
 
     def set_head(self, yaw_rad: float, pitch_rad: float, timeout_s: float) -> None:
-        # [VERIFY] the SDK head pose takes degrees.
+        # Verified on the real robot: the SDK head pose takes radians.
         finite(yaw_rad, "yaw_rad")
         finite(pitch_rad, "pitch_rad")
         sdk, _ = self._load_modules()
         result = self._stubs["head"].set_pose(
-            sdk.HeadPose(pitch=degrees(pitch_rad), yaw=degrees(yaw_rad)), timeout=timeout_s)
+            sdk.HeadPose(pitch=pitch_rad, yaw=yaw_rad), timeout=timeout_s)
         self._check(result, "head_command_rejected")
 
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None:
@@ -303,7 +310,11 @@ class X1SdkConnection:
             return self._console_client(path, method, token)
         connection = HTTPConnection(self._console_host, self._console_port, timeout=5)
         try:
-            headers = {"x-control-token": token} if token else {}
+            headers = {}
+            if token:
+                headers["x-control-token"] = token
+            if method == "POST":
+                headers["Content-Type"] = "application/json"
             connection.request(method, "/api/" + path, body=b"{}" if method == "POST" else None,
                                headers=headers)
             response = connection.getresponse()
