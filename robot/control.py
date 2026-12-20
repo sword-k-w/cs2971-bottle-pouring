@@ -55,6 +55,7 @@ class ControlManager:
         self._capture_epoch: int | None = None
         self._valid_frame = False
         self._active: ActionContext | None = None
+        self._device: Device | None = None
         self._state: MotionState = "IDLE"
 
     @property
@@ -76,6 +77,11 @@ class ControlManager:
     def active(self) -> ActionContext | None:
         with self.lock:
             return self._active
+
+    @property
+    def active_device(self) -> Device | None:
+        with self.lock:
+            return self._device
 
     def require(self, grant: Grant) -> None:
         with self.lock:
@@ -166,6 +172,7 @@ class ControlManager:
                 return Failure("deadline", "Insufficient time for this action")
             if submit:
                 self._active = ctx
+                self._device = device
                 self._state = "VALIDATING"
             return None
 
@@ -180,6 +187,7 @@ class ControlManager:
         with self.lock:
             if self._active is ctx:
                 self._active = None
+                self._device = None
                 self._state = "IDLE"
 
     def revoke(self) -> None:
@@ -193,6 +201,7 @@ class ControlManager:
             self._capture_epoch = None
             self._grant = Grant(old.session_id, "stopped", None, None, old.epoch + 1)
             self._active = None
+            self._device = None
             self._state = "STOPPING"
 
     def stopped(self, *, confirmed: bool, outcome_unknown: bool = False) -> None:
