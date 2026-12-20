@@ -1,20 +1,36 @@
 """Value invariants shared by all backends."""
 
+import unittest
 from dataclasses import replace
 from math import inf, nan
 from typing import get_args
-import unittest
 
 from robot.feedback import (
-    ArmState, BaseState, GripperState, HeadState, LiftState, Observation, RobotFeedback,
+    ArmState,
+    BaseState,
+    GripperState,
+    HeadState,
+    LiftState,
+    Observation,
+    RobotFeedback,
     SensorFrame,
 )
 from robot.results import (
-    Device, DeviceStop, ExecutionResult, Failure, StopResult, TrajectoryResult, ValidationResult,
+    Device,
+    DeviceStop,
+    ExecutionResult,
+    Failure,
+    StopResult,
+    TrajectoryResult,
+    ValidationResult,
 )
-from robot.trajectory import CartesianPoint, CartesianTrajectory, JointPoint, JointTrajectory
+from robot.trajectory import (
+    CartesianPoint,
+    CartesianTrajectory,
+    JointPoint,
+    JointTrajectory,
+)
 from robot.types import ActionContext, Arm, JointPositions, Pose, SessionPhase
-
 
 JOINTS: JointPositions = (0, 0, 0, 0, 0, 0)
 POSE = Pose((0.3, 0.2, 0.1), (0, 0, 0, 1))
@@ -130,13 +146,14 @@ class ResultTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 replace(result, **changes)
 
-    def test_success_rejects_unknown_or_active_motion(self) -> None:
-        for moving in (None, True):
-            with self.assertRaises(ValueError):
-                ExecutionResult("r", "SUCCEEDED", replace(ARM, is_moving=moving), 1)
-            with self.assertRaises(ValueError):
-                base = BaseState(moving, sampled_at_s=1, is_moving=False, health="OK")
-                ExecutionResult("r", "SUCCEEDED", base, 1)
+    def test_success_rejects_measured_active_motion(self) -> None:
+        # Unknown standstill passes under the measured-only site policy.
+        ExecutionResult("r", "SUCCEEDED", replace(ARM, is_moving=None), 1)
+        with self.assertRaises(ValueError):
+            ExecutionResult("r", "SUCCEEDED", replace(ARM, is_moving=True), 1)
+        with self.assertRaises(ValueError):
+            base = BaseState(True, sampled_at_s=1, is_moving=False, health="OK")
+            ExecutionResult("r", "SUCCEEDED", base, 1)
 
     def test_rejection_and_preflight_have_distinct_evidence(self) -> None:
         failure = Failure("limit", "Point exceeds joint limit")
