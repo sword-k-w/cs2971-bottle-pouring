@@ -56,9 +56,9 @@ class GraspAdapterTests(unittest.TestCase):
         self.robot.session_id = " "
         self.assertEqual(self.adapter.run(self.task, self.robot).error, "session_mismatch")
         self.robot.session_id = "task-1"
-        self.robot.mode = "live"
+        self.robot.mode = "sim"
         result = self.adapter.run(self.task, self.robot)
-        self.assertEqual(result.error, "mock_session_required")
+        self.assertEqual(result.error, "unknown_session_mode")
         self.backend.grasp_and_transfer.assert_not_called()
 
     def test_backend_failure_is_preserved(self) -> None:
