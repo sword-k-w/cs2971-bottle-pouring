@@ -64,6 +64,14 @@ python3 -m unittest robot.tests.test_supervision -v
 
 各超时值均由组装方显式指定，测试值仅用于离线故障注入。设备适配器必须遵守超时、支持独立停止、核实停止反馈并处理迟到调用。Python 线程无法强制终止阻塞的 SDK 调用。控制台租约、SDK 心跳退出、设备停稳判据及通信中断处置尚待现场验证。
 
+## 离线只读反馈适配
+
+[X1OfflineAdapter](x1_offline.py) 把一次归档的只读采样轮转译成公共 `RobotFeedback`，仅离线使用，不接触 SDK、网络或真机。按关节名提取双臂、夹爪与升降读数，用注入的正运动学计算 `chassis_base_link` 下指垫中心位姿，并校验关节范围与输出。原始告警、未知夹持和采样时间来源全部保留；缺少可信位姿或采样不同步时返回拒绝原因而不生成反馈。不把 idle 推断为静止，也不用模拟健康值填补缺测。`reference_pinch_pose` 镜像实验脚本的运动学链，仅作离线参考，不是标定。
+
+```bash
+python3 -m unittest robot.tests.test_x1_offline -v
+```
+
 ## 选择调用接口
 
 从 [robot.interfaces](interfaces.py) 导入业务模块所需的最小接口，由组装入口注入。实现方可按结构满足协议，无需继承。
