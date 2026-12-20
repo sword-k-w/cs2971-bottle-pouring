@@ -243,8 +243,8 @@ class SdkConnectionTests(unittest.TestCase):
         self.sdk.RobotControlStub = lambda channel: control
         self.connection.connect(5.0)
 
-        def fake_console(path, method, token):
-            console.append((path, method, token))
+        def fake_console(path, method, token, body=None):
+            console.append((path, method, token, body))
             if path == "status":
                 return {"connected": True, "owned": False, "estopped": False,
                         "fault": None, "recovery_only": False, "drive": {"active": False},
@@ -253,12 +253,12 @@ class SdkConnectionTests(unittest.TestCase):
 
         self.connection._console_client = fake_console
         self.connection.acquire(5.0)
-        self.assertEqual([p for p, _, _ in console], ["status", "control/acquire"])
+        self.assertEqual([p for p, _, _, _ in console], ["status", "control/acquire"])
         self.assertEqual(self.connection._token, "t1")
         self.connection.heartbeat(5.0)
-        self.assertEqual(console[-1], ("control/heartbeat", "POST", "t1"))
+        self.assertEqual(console[-1], ("control/heartbeat", "POST", "t1", None))
         self.connection.release(5.0)
-        self.assertEqual(console[-1], ("control/release", "POST", "t1"))
+        self.assertEqual(console[-1], ("control/release", "POST", "t1", None))
         self.assertIsNone(self.connection._token)
 
     def test_acquire_rolls_back_the_lease_on_mode_failure(self) -> None:
@@ -268,8 +268,8 @@ class SdkConnectionTests(unittest.TestCase):
         system.reply("set_work_mode", FakeExecutionResult(is_success=False))
         self.sdk.SystemStub = lambda channel: system
         self.connection.connect(5.0)
-        def fake_console(path, method, token):
-            console.append((path, token))
+        def fake_console(path, method, token, body=None):
+            console.append((path, method, token, body))
             if path == "status":
                 return {"connected": True, "owned": False, "estopped": False,
                         "fault": None, "recovery_only": False, "drive": {"active": False},
@@ -279,20 +279,68 @@ class SdkConnectionTests(unittest.TestCase):
         self.connection._console_client = fake_console
         with self.assertRaisesRegex(RobotError, "work_mode_switch"):
             self.connection.acquire(5.0)
-        self.assertEqual([p for p, _ in console], ["status", "control/acquire",
-                                                   "control/release"])
+        self.assertEqual([p for p, _, _, _ in console], ["status", "control/acquire",
+                                                                    "control/release"])
 
-    def test_stop_mapping(self) -> None:
-        sdk = self.sdk
-        for tag in ("LeftArmControllerStub", "HeadControllerStub"):
-            stub = getattr(sdk, tag)(None)
-            stub.reply("reset", FakeExecutionResult())
-            self.connection._stubs[{"LeftArmControllerStub": "left_arm",
-                                    "HeadControllerStub": "head"}[tag]] = stub
+    def test_acquire_refuses_unavailable_console(self) -> None:
+        console: list = []
+
+        def fake_console(path, method, token, body=None):
+            console.append(path)
+            return {"connected": False, "owned": False, "estopped": True, "fault": None}
+
+        self.connection._console_client = fake_console
+        with self.assertRaisesRegex(RobotError, "console_unavailable"):
+            self.connection.acquire(5.0)
+        self.assertEqual(console, ["status"])
+
+    def test_recover_falls_back_to_whole_robot_enable(self) -> None:
+        console: list = []
+        estopped = {"estopped": True}
+
+        def fake_console(path, method, token, body=None):
+            console.append((path, body))
+            if path == "control/acquire":
+                return {"token": "recovery-token"}
+            if path == "status":
+                return dict(estopped)
+            if path == "recover":
+                raise RobotError("console_recover_failed")
+            if path == "motors/recover":
+                estopped["estopped"] = False
+            return {"ok": True}
+
+        self.connection._console_client = fake_console
+        self.connection.recover(5.0)
+        self.assertEqual([p for p, _ in console],
+                         ["control/acquire", "recover", "status", "motors/recover",
+                          "status", "control/release"])
+        self.assertEqual(console[3][1], {"confirmed_scope": "whole_robot"})
+
+    def test_stop_maps_to_deduplicated_console_stop(self) -> None:
+        console: list = []
+
+        def fake_console(path, method, token, body=None):
+            console.append(path)
+            return {"ok": True}
+
+        self.connection._console_client = fake_console
         self.assertTrue(self.connection.stop("left_arm", 3.0))
         self.assertTrue(self.connection.stop("head", 3.0))
-        with self.assertRaisesRegex(RobotError, "stop_unverified"):
-            self.connection.stop("lift", 3.0)
+        self.assertTrue(self.connection.stop("lift", 3.0))
+        # Seven-device collection triggers exactly one stop-motion request.
+        self.assertEqual(console, ["stop"])
+
+    def test_emergency_maps_to_console_estop(self) -> None:
+        console: list = []
+
+        def fake_console(path, method, token, body=None):
+            console.append(path)
+            return {"ok": True}
+
+        self.connection._console_client = fake_console
+        self.connection.emergency(3.0)
+        self.assertEqual(console, ["estop"])
 
     def test_commands_map_to_sdk_calls(self) -> None:
         sdk = self.sdk
