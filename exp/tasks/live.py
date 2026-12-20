@@ -9,7 +9,6 @@ import numpy as np
 
 from grasp.x1_real_kinematics import pinch_pose, validate_joint_path
 from navigation.station_motion import Blocked, cartesian_path
-from execution.supervisor import check_status, stationary
 from planners.base import validate, vector
 from .checks import check_real
 
@@ -30,10 +29,7 @@ def move_segment(controller, context, proposal, *, supervisor):
     idle = "right" if side == "left" else "left"
 
     def read():
-        status = controller.check_health(allow_idle=False)
-        check_status(status)
-        stationary(status, controller, lease=supervisor.lease, record=supervisor.record)
-        state = controller.read_live_joints_and_body()
+        state = supervisor.read()
         for arm in (side, idle):
             vector(state["q_"+arm], 6)
             vector([state["grip_"+arm+"_rad"]], 1)
@@ -59,6 +55,11 @@ def move_segment(controller, context, proposal, *, supervisor):
     if supervisor.approve_path(context, state, plan, path) is not True:
         raise RuntimeError("Live scene, control lease or clearance not confirmed")
 
+    def feedback(final):
+        position, rotation = pinch_pose(side, final["q_"+side], final["lift_m"])
+        return dict(body=final, xyz_m=position.tolist(),
+                    zyx_deg=rotation.as_euler("ZYX", degrees=True).tolist())
+
     from x2robot.sdk import JointPositions
     try:
         for index, target in enumerate(path):
@@ -75,13 +76,25 @@ def move_segment(controller, context, proposal, *, supervisor):
             if (np.max(abs(measured["q_"+idle]-hold)) > .055 or
                     np.max(abs(measured["q_"+side]-target)) > .16):
                 raise RuntimeError("Idle drift or tracking lag")
+            if (index+1 < len(path) and not context.get("carried") and not supervisor.payload
+                    and not plan.get("set_down") and supervisor.empty_arm_refresh_due() is True):
+                # Discard the rest of this path. A partial move is never completion.
+                supervisor.stop()
+                time.sleep(.35)
+                result = feedback(supervisor.review_empty_endpoint(side))
+                supervisor.record("arm_scene_refresh", arm=side, steps=index+1, total=len(path),
+                                  measured=result)
+                result["replan_reason"] = ("Empty-arm segment paused before scene expiry. "
+                                           "Use new observation and measured pose. Target not confirmed.")
+                return result
         time.sleep(.35)
-        final = read()
-        position, rotation = pinch_pose(side, final["q_"+side], final["lift_m"])
-        result = dict(body=final, xyz_m=position.tolist(),
-                      zyx_deg=rotation.as_euler("ZYX", degrees=True).tolist())
+        result = feedback(read())
         if supervisor.verify_result(plan, result) is not True:
-            raise RuntimeError("Final feedback did not confirm target")
+            if context.get("carried") or supervisor.payload or plan.get("set_down"):
+                raise RuntimeError("Final feedback did not confirm loaded target")
+            supervisor.record("pose_endpoint_warning", level="warning", arm=side, measured=result)
+            result = feedback(supervisor.review_empty_endpoint(side))
+            result["replan_reason"] = "Empty gripper settled off target. Replan from measured pose."
         return result
     except BaseException:
         supervisor.stop()

@@ -105,7 +105,8 @@ class DepthReview(unittest.TestCase):
     @patch("tasks.session.observe", return_value=({}, None))
     def test_capture_retries_only_missing_observations(self, observe, save):
         c, g = self.g.c, self.g
-        c.check_health.return_value = dict(motion=dict(is_moving=False, is_navigating=False))
+        g.health = Mock()
+        g.require_stationary = Mock()
         c.capture_step_observation.return_value = dict(step_dir="observation")
         g.measure_scene = Mock(side_effect=[ObservationMissing("missing"), dict(obstacles_xyr_top_m=[])])
         backend = Supervised(c, g, {})

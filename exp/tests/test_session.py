@@ -109,7 +109,6 @@ class SessionTest(unittest.TestCase):
     @patch("tasks.session.check_real", return_value={"passed": True})
     def test_live_dispatch(self, check, move):
         ctrl, supervisor = Mock(), Mock()
-        ctrl.check_health.return_value = {"motion": dict(is_moving=False, is_navigating=False)}
         live = Supervised(ctrl, supervisor, self.context)
         a = action(POSE, self.req, set())
         self.assertEqual(live.apply(self.context, a)["status"], "rejected")
@@ -120,10 +119,27 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(move.call_args.args[1]["scene"]["obstacles_xyr_top_m"]), 2)
         live.apply(self.context, dict(cmd="close", arm="left"))
         supervisor.execute_auxiliary.assert_called_once_with(self.context, dict(cmd="close", arm="left"))
-        ctrl.check_health.return_value["motion"]["is_moving"] = True
+        supervisor.require_stationary.side_effect = RuntimeError("Chassis moving")
         with self.assertRaises(RuntimeError):
             live.apply(self.context, a)
         move.assert_called_once()
+
+    def test_replan_needs_verification_and_clears_cached_scene(self):
+        supervisor = Mock()
+        live = Supervised(Mock(), supervisor, self.context)
+        supervisor.approve_action.return_value = True
+        supervisor.execute_auxiliary.return_value = dict(measured=.71, replan_reason="opening")
+        command = dict(cmd="open", arm="left", rad=1.)
+        supervisor.verify_action.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "feedback not verified"):
+            live.apply(self.context, command)
+        supervisor.verify_action.return_value = True
+        result = live.apply(self.context, command)
+        self.assertEqual(result["status"], "replan_required")
+        self.assertEqual(result["feedback"]["measured"], .71)
+        supervisor.stop.assert_called_once()
+        supervisor.invalidate_survey.assert_called_once()
+        self.assertIsNone(supervisor.bottle)
 
     @unittest.skipUnless((SOURCE/"execution.jsonl").exists(), "local robot replay missing")
     @patch("tasks.session.secrets.token_hex", side_effect=["one", "two"])

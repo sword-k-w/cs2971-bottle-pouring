@@ -10,7 +10,6 @@ import shutil
 from zoneinfo import ZoneInfo
 import time
 
-from execution.supervisor import stationary
 from navigation.station_motion import Blocked, ObservationMissing
 from planners.codex import FIELDS, action, pose_context, pose_plan
 from .checks import check_real, check_sim
@@ -121,9 +120,7 @@ class Supervised:
     def capture(self, turn):
         for attempt in range(3):
             self.supervisor.check_cancelled()
-            self.supervisor.lease.check()
-            status = stationary(self.controller.check_health(allow_idle=False), self.controller,
-                                lease=self.supervisor.lease, record=self.supervisor.record)
+            status = self.supervisor.require_stationary(self.supervisor.health())
             try:
                 obs = self.controller.capture_step_observation("observation", output_root=turn)
                 scene = self.supervisor.measure_scene(obs, status)
@@ -151,8 +148,7 @@ class Supervised:
         if cmd == "observe":
             self.bbox = a.get("bbox")
             return dict(status="refresh")
-        status = self.controller.check_health(allow_idle=False)
-        stationary(status, self.controller, lease=self.supervisor.lease, record=self.supervisor.record)
+        self.supervisor.require_stationary(self.supervisor.health())
         if self.supervisor.approve_action(context, a) is not True:
             return dict(status="rejected", reason="Live interlock denied action")
         if cmd == "pose":
@@ -167,6 +163,13 @@ class Supervised:
             result = self.supervisor.execute_auxiliary(context, a)
         if self.supervisor.verify_action(context, a, result) is not True:
             raise RuntimeError("Action feedback not verified")
+        if cmd in ("drive", "open", "pose") and isinstance(result.get("replan_reason"), str):
+            self.supervisor.require_resolved_release()
+            self.supervisor.stop()
+            self.supervisor.invalidate_survey()
+            self.supervisor.bottle = None
+            self.supervisor.record("endpoint_replan", level="warning", action=a, feedback=result)
+            return dict(status="replan_required", reason=result["replan_reason"], feedback=result)
         return dict(status="feedback_verified", feedback=result)
 
 
@@ -232,7 +235,8 @@ def serve(backend, out, prompt, input_stream, output_stream):
                     if live:
                         backend.supervisor.stop()
                     result = dict(status="rejected", reason=str(exc))
-            last = dict(command=a, result=result, executed=live and result["status"] == "feedback_verified")
+            last = dict(command=a, result=result, executed=live and result["status"] in
+                        ("feedback_verified", "replan_required"))
             save(folder/"result.json", last)
             save(out/"result.json", last)
             emit("feedback", **last)

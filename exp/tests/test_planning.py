@@ -4,7 +4,7 @@ from unittest.mock import patch, Mock
 import cv2
 import numpy as np
 
-from perception.target_selector import HUES, proposals
+from perception.target_selector import HUES, localize, partial_neighbors, proposals
 from planners import rule
 from planners.base import validate
 from tasks.live import move_segment
@@ -27,6 +27,33 @@ class PlannerTests(unittest.TestCase):
             im[150:210, 90:150] = [hue, 200, 170]
             im = cv2.cvtColor(im, cv2.COLOR_HSV2BGR)
             self.assertEqual([k for k in HUES if list(proposals(im, k))], [color])
+
+    def test_partial_neighbor_needs_two_caps_and_coincident_color(self):
+        from grasp.x1_real_kinematics import HeadRGBDMapper
+        mapper = HeadRGBDMapper()
+        pose = (.40, 0., 0.)
+        image = np.zeros((mapper.rgb_h, mapper.rgb_w, 3), np.uint8)
+        def cap(x, y):
+            return np.array([[x+i, y+j, .89] for i in (-.01, 0, .01)
+                             for j in (-.02, -.01, 0., .01, .02)])
+        front, back = cap(.72, .08), cap(.84, .096)
+        def matches(points):
+            uv = mapper.project_base_to_rgb(points, *pose)
+            return list(partial_neighbors(image, uv, points, mapper, pose, .763, "yellow"))
+        both = np.vstack([front, back])
+        self.assertFalse(matches(both))
+        image[345:390, 570:586] = (0, 220, 220)
+        self.assertFalse(matches(back))
+        self.assertFalse(matches(np.vstack([front, cap(.84, -.096)])))
+        self.assertEqual(len(matches(both)), 1)
+        with patch("perception.target_selector.partial_neighbors") as fallback, \
+                patch("perception.target_selector.HeadRGBDMapper", return_value=mapper):
+            state = dict(lift_m=.40, head_pitch_yaw_rad=[0.,0.])
+            depth = np.zeros((200,320), np.uint16)
+            for color, opt in (("green", True), ("yellow", False)):
+                with self.assertRaisesRegex(ValueError, "0 plausible"):
+                    localize(image, depth, state, .763, color, partial_neighbor=opt)
+            fallback.assert_not_called()
 
     def test_stages(self):
         self.c["stage"] = "regrasp"
@@ -56,6 +83,34 @@ class PlannerTests(unittest.TestCase):
     @patch.dict("sys.modules", {"x2robot.sdk": Mock()})
     @patch("tasks.live.time.sleep")
     @patch("tasks.live.validate_joint_path")
+    @patch("tasks.live.check_real", return_value=dict(passed=True, q_goal=[0]*6))
+    def test_empty_arm_refresh_discards_remaining_steps(self, ik, path, sleep):
+        path.return_value = True, "ok", [np.zeros(6)] * 4
+        for clear in (True, False):
+            ctrl, guard = Mock(q_right_hold=None), Mock(payload=None)
+            for arm in (ctrl.robot.left_arm, ctrl.robot.right_arm):
+                arm.set_joint_positions.return_value.is_success = True
+            guard.read.return_value = dict(q_left=[0]*6, q_right=[0]*6, lift_m=.4,
+                                           grip_left_rad=.3, grip_right_rad=.5)
+            guard.approve_path.return_value = guard.approve_step.return_value = True
+            guard.empty_arm_refresh_due.side_effect = [False, True]
+            if clear:
+                guard.review_empty_endpoint.return_value = guard.read.return_value
+                result = move_segment(ctrl, self.c, POSE, supervisor=guard)
+                self.assertIn("replan_reason", result)
+                self.assertIn("xyz_m", result)
+            else:
+                guard.review_empty_endpoint.side_effect = RuntimeError("unclear")
+                with self.assertRaisesRegex(RuntimeError, "unclear"):
+                    move_segment(ctrl, self.c, POSE, supervisor=guard)
+            self.assertEqual(ctrl.robot.left_arm.set_joint_positions.call_count, 2)
+            guard.stop.assert_called()
+            guard.review_empty_endpoint.assert_called_once_with("left")
+            guard.verify_result.assert_not_called()
+
+    @patch.dict("sys.modules", {"x2robot.sdk": Mock()})
+    @patch("tasks.live.time.sleep")
+    @patch("tasks.live.validate_joint_path")
     @patch("tasks.live.check_real")
     def test_supervised_segment(self, ik, path, sleep):
         ik.return_value = dict(passed=True, q_goal=[0]*6)
@@ -63,13 +118,8 @@ class PlannerTests(unittest.TestCase):
         ctrl, guard = Mock(q_right_hold=None), Mock()
         for arm in (ctrl.robot.left_arm, ctrl.robot.right_arm):
             arm.set_joint_positions.return_value.is_success = True
-        ctrl.check_health.return_value = {
-            "motion": dict(is_moving=False, is_navigating=False),
-            "health": dict(active_error_count=0),
-            "safety": dict(emergency_stop_active=False, fault_alerts=[]),
-        }
-        ctrl.read_live_joints_and_body.return_value = dict(q_left=[0]*6, q_right=[0]*6, lift_m=.4,
-                                                           grip_left_rad=.3, grip_right_rad=.5)
+        guard.read.return_value = dict(q_left=[0]*6, q_right=[0]*6, lift_m=.4,
+                                       grip_left_rad=.3, grip_right_rad=.5)
         guard.approve_path.return_value = False
         with self.assertRaises(RuntimeError):
             move_segment(ctrl, self.c, POSE, supervisor=guard)
@@ -77,6 +127,18 @@ class PlannerTests(unittest.TestCase):
         guard.approve_path.return_value = guard.approve_step.return_value = guard.verify_result.return_value = True
         for side in ("left", "right"):
             move_segment(ctrl, self.c, dict(POSE, arm=side), supervisor=guard)
+        guard.verify_result.return_value = False
+        guard.payload = None
+        guard.review_empty_endpoint.return_value = guard.read.return_value
+        result = move_segment(ctrl, self.c, POSE, supervisor=guard)
+        self.assertIn("replan_reason", result)
+        guard.review_empty_endpoint.assert_called_once_with("left")
+        guard.payload = {"arm": "left"}
+        with self.assertRaisesRegex(RuntimeError, "loaded target"):
+            move_segment(ctrl, self.c, POSE, supervisor=guard)
+        guard.review_empty_endpoint.assert_called_once()
+        guard.stop.assert_called_once()
+        guard.stop.reset_mock()
         guard.approve_step.return_value = False
         with self.assertRaises(RuntimeError):
             move_segment(ctrl, self.c, POSE, supervisor=guard)

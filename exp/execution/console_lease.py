@@ -12,6 +12,7 @@ class ConsoleLease:
         self.last = 0.
         self.done = threading.Event()
         self.worker = None
+        self.before_acquire = None
 
     def call(self, path, post=False):
         conn = HTTPConnection(self.host, self.port, timeout=2)
@@ -32,15 +33,45 @@ class ConsoleLease:
             conn.close()
 
     def available(self):
-        status = self.call("status")
-        if (status.get("connected") is not True or status.get("owned") is not False
-                or status.get("estopped") is not False or status.get("fault")
-                or status.get("recovery_only") or status.get("drive", {}).get("active")
-                or (status.get("job") or {}).get("state") in ("pending", "running")):
-            raise RuntimeError("Console busy, offline, faulted or already owned")
+        # A read-only status query wakes consoles that pause telemetry when idle.
+        # Never POST, acquire, or clear a fault while waiting for fresh data.
+        previous = None
+        stable = 0
+        for attempt in range(9):
+            status = self.call("status")
+            if (status.get("owned") is not False or status.get("estopped") is not False
+                    or status.get("fault") or status.get("recovery_only")
+                    or status.get("drive", {}).get("active")
+                    or (status.get("job") or {}).get("state") in ("pending", "running")):
+                raise RuntimeError("Console busy, estopped, faulted or already owned")
+            paused = status.get("telemetry_paused") is True
+            connected = status.get("connected") is True
+            if attempt == 0 and not paused:
+                if not connected:
+                    raise RuntimeError("Console offline")
+                return
+            stamp = status.get("sample_time")
+            if type(stamp) not in (float, int) or not 0 < stamp < float("inf"):
+                raise RuntimeError("Missing console sample timestamp")
+            if previous is not None and stamp < previous:
+                raise RuntimeError("Console timestamp reversed")
+            if paused or not connected or status.get("errors"):
+                stable = 0
+            elif previous is not None and stamp > previous:
+                stable += 1
+                if stable >= 2:
+                    self.record("console_telemetry_ready", sample_time=stamp)
+                    return
+            previous = stamp
+            if not attempt:
+                self.record("console_telemetry_paused", sample_time=stamp)
+            time.sleep(.4)
+        raise RuntimeError("Console telemetry did not resume with fresh feedback")
 
     def __enter__(self):
         self.available()
+        if self.before_acquire is not None:
+            self.before_acquire()
         result = self.call("control/acquire", True)
         self.token = result.get("token")
         if not self.token:

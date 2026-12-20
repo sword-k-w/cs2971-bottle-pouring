@@ -11,9 +11,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 import yaml
 
+if __package__:
+    from .test_stationary import odom, status
+else:
+    from test_stationary import odom, status
 from execution.console_lease import ConsoleLease
-from execution.live import launch, site_config
-from execution.supervisor import Supervisor, check_status
+from execution.live import check_start_scene, launch, region_change, site_config
+from execution.supervisor import StationaryPause, Supervisor, check_status
 from navigation import navigation as nav
 from navigation.plan_exit import plan_exit, swept
 from navigation.station_motion import Blocked, Scene, upright
@@ -23,8 +27,7 @@ from tasks.run import settings
 
 ROOT = Path(__file__).resolve().parents[1]
 BOUNDS = [-3, -3, -.2, 3, 3, 3]
-STATUS = dict(motion=dict(is_moving=False, is_navigating=False), health=dict(active_error_count=0),
-              execution=dict(control_owner=None), safety=dict(emergency_stop_active=False, fault_alerts=[]))
+STATUS = dict(status(), execution=dict(control_owner=None))
 
 
 def body():
@@ -41,6 +44,8 @@ class Onsite(unittest.TestCase):
                          views_rad=[[0., 0.]], table_z_m=.75)
         self.c = Mock()
         self.c.check_health.return_value = STATUS
+        self.c.robot.imu = None
+        self.c.robot.chassis.get_odometry.side_effect = (odom(i) for i in range(1, 100))
         self.c.read_live_joints_and_body.side_effect = body
         self.g = Supervisor(self.c, Mock(), self.site, Mock())
 
@@ -81,6 +86,107 @@ class Onsite(unittest.TestCase):
         self.c.robot.chassis.set_velocity.assert_not_called()
         self.assertTrue((self.out/"preflight.json").exists())
 
+    @patch("execution.live.ConsoleLease")
+    @patch("execution.live.X1RealGraspController")
+    @patch("execution.live.exclusive", return_value=nullcontext())
+    @patch("execution.live.site_config")
+    @patch("execution.live.new_run")
+    @patch("navigation.navigation.velocity")
+    @patch("execution.live.time.sleep")
+    def test_pause_keeps_empty_session_and_lease(self, sleep, send, new_run, config, exclusive, ctrl, lease):
+        new_run.return_value, config.return_value, ctrl.return_value = self.out, self.site, self.c
+        self.c.capture_step_observation.return_value = dict(body=body(), step_dir="preflight")
+        self.c.robot.chassis.set_control_mode.return_value.is_success = True
+        args = SimpleNamespace(live="mock:123", site="mock", console_port=8088, execute=True,
+                               calibration=None, bbox=None)
+        def run(backend, out, prompt):
+            guard = backend.supervisor
+            self.assertTrue(guard.stopped)
+            self.c.robot.chassis.get_odometry.side_effect = [odom(20, .002), odom(21), odom(22)]
+            with self.assertRaises(StationaryPause):
+                guard.read()
+            self.assertFalse(guard.stopped)
+            self.assertIsNone(guard.payload)
+            with self.assertRaises(StationaryPause):
+                guard.approve_action({}, {"cmd":"drive"})
+            guard.stop()
+            return 1
+        def wait(delay):
+            if delay == .5:
+                lease.return_value.__exit__.assert_not_called()
+                if sleep.call_count >= 3:
+                    raise KeyboardInterrupt
+        sleep.side_effect = wait
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            launch(args, *settings(), run_session=run)
+        events = [json.loads(line)["event"] for line in (self.out/"hardware.jsonl").read_text().splitlines()]
+        self.assertEqual(events.count("stationary_paused"), 1)
+        self.assertEqual(events[-2:], ["paused_feedback"]*2)
+        lease.return_value.__exit__.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        for call in send.call_args_list:
+            self.assertEqual(call.args[1:], (0., 0.))
+
+    @patch("execution.live.time.sleep", side_effect=[None, KeyboardInterrupt])
+    @patch("navigation.navigation.velocity")
+    def test_pause_while_carrying_monitors_through_feedback_loss(self, send, sleep):
+        from execution.live import monitor_before_release
+        self.g.payload = dict(arm="right", grip=.4, axis_local=[0, 0, 1], trial_verified=True)
+        self.g.pause_reason = "drift"
+        self.g.read_body = Mock(side_effect=[TimeoutError("feedback"), body()])
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            with monitor_before_release(self.g):
+                pass
+        self.assertEqual(self.g.read_body.call_count, 2)
+        self.assertEqual(self.g.record.call_args.args[0], "paused_feedback")
+        self.assertTrue(self.g.record.call_args.kwargs["payload"])
+        send.assert_not_called()
+        self.c.robot.right_gripper.set_position.assert_not_called()
+
+    @patch("execution.live.time.sleep")
+    @patch("navigation.navigation.velocity")
+    def test_stopping_does_not_retry_zero_on_persistent_motion(self, send, sleep):
+        self.g.velocity_enabled = True
+        self.c.check_health.return_value = status(v=.002)
+        with self.assertRaises(StationaryPause):
+            self.g.stop()
+        self.g.stop()
+        send.assert_called_once_with(self.c, 0., 0.)
+        self.assertFalse(self.g.stopped)
+        self.assertIsNotNone(self.g.pause_reason)
+        self.assertNotIn("base_stopped", [call.args[0] for call in self.g.record.call_args_list])
+
+    @patch("execution.supervisor.time.monotonic", return_value=10.)
+    @patch("navigation.navigation.velocity")
+    def test_last_moment_drift_inhibits_arm_step(self, send, clock):
+        self.g.arm = "left"
+        self.g.seen = 10.
+        self.g.start_odom = np.zeros(3)
+        self.g.velocity_enabled = True
+        self.c.robot.chassis.get_odometry.side_effect = [odom(1), odom(2, .01)]
+        current = self.g.read()
+        with self.assertRaises(StationaryPause):
+            self.g.approve_step(current, 0, np.zeros(6))
+        self.assertIsNotNone(self.g.pause_reason)
+        send.assert_called_once_with(self.c, 0., 0.)
+        self.c.robot.left_arm.set_joint_positions.assert_not_called()
+
+    @patch("execution.supervisor.time.monotonic")
+    def test_scene_refresh_keeps_original_deadline_and_load_protection(self, clock):
+        self.g.seen = 10.
+        self.site.update(max_age_s=60, auto_site_run="local")
+        clock.return_value = 54.99
+        self.assertFalse(self.g.empty_arm_refresh_due())
+        clock.return_value = 55.
+        self.assertTrue(self.g.empty_arm_refresh_due())
+        for key, value in (("holding", True), ("release_goal", .4), ("payload", {"arm": "left"})):
+            with patch.object(self.g, key, value):
+                self.assertFalse(self.g.empty_arm_refresh_due())
+        clock.return_value = 70.01
+        with self.assertRaisesRegex(RuntimeError, "Scene expired"):
+            self.g.approve_step(body(), 0, np.zeros(6))
+
     def test_bad_site(self):
         with self.assertRaises(ValueError):
             site_config(ROOT/"configs/site.example.yaml", "test:123")
@@ -88,6 +194,43 @@ class Onsite(unittest.TestCase):
         local.write_text(yaml.safe_dump(dict(self.site, server="test:123")))
         with self.assertRaises(ValueError):
             site_config(local, "test:123")
+
+    def test_split_braking_budget_never_reduces_transport_margin(self):
+        for stationary, travel in ((.01,.04), (.02,.04), (.03,.05)):
+            site = dict(self.site, margin_m=stationary, braking_margin_m=.02)
+            guard = Supervisor(self.c, Mock(), site, Mock())
+            self.assertAlmostEqual(guard.margin, travel)
+            self.assertEqual(guard.site["margin_m"], stationary)
+        self.assertEqual(Supervisor(self.c, Mock(), dict(self.site, margin_m=.05), Mock()).margin, .05)
+
+    def test_destination_change_blocks_before_control(self):
+        import cv2
+        image = np.full((64,64,3), 190, np.uint8)
+        ref = self.out/"before.png"
+        cv2.imwrite(str(ref), image)
+        box = [20,0,64,64]
+        self.assertEqual(region_change(image, image, box), 0)
+        with self.assertRaises(ValueError):
+            region_change(image, image, [20,0,65,64])
+        image[20:45,30:50] = 10
+        cv2.imwrite(str(self.out/"head_rgb.jpg"), image)
+        cv2.imwrite(str(self.out/"head_depth.png"), np.ones((64,64),np.uint16))
+        site = dict(start_check=dict(odom=[0.,0.,0.], bottle_xy_m={"green":[.6,.1]},
+                    tray_reference=str(ref), tray_region_xyxy=box, tray_change_limit=10.))
+        with self.assertRaisesRegex(ValueError, "Destination image changed"):
+            check_start_scene(site, dict(pose=[0.,0.,0.], observation=str(self.out)), None)
+
+    def test_station_fixture_survives_missing_depth_and_contact_filter(self):
+        site = dict(self.site, fixtures_odom_xyr_top_m=[[1., 2., .03, .95]])
+        guard = Supervisor(self.c, Mock(), site, Mock())
+        guard.points = np.array([[2.,2.,.5]])
+        scene = guard.stationary_scene()
+        pose = [1.,2.,np.pi/2]
+        for shapes in (([(np.array([.05,0.,.96]),.02,"bottle")], []),
+                       ([], [(np.array([.06,0.,.96]),np.full(3,.02),"arm",np.eye(3))])):
+            with self.assertRaisesRegex(Blocked, "Station fixture"):
+                scene.clearance(shapes, pose, .04)
+            scene.clearance(shapes, [1.,1.,0.], .04)
 
     def test_faults(self):
         historical = dict(STATUS["safety"], component_health={"left_gripper": "error"})
@@ -163,6 +306,48 @@ class Onsite(unittest.TestCase):
         self.assertIsNone(self.g.payload)
         self.assertEqual(self.g.support, self.site["table_z_m"])
 
+    @patch("execution.supervisor.time.sleep")
+    def test_empty_open_uses_settled_feedback_without_retrying_motor(self, sleep):
+        action = self.prepare_release()
+        self.g.payload = None
+        self.g.origin = np.zeros(3)
+        self.g.points = np.array([[2., 2., .24]])
+        motor = self.c.robot.right_gripper.set_position
+        def move(target, **kwargs):
+            self.measured["grip_right_rad"] = target.position if target.position < 1. else settled
+            return SimpleNamespace(is_success=True)
+        motor.side_effect = move
+        for settled in (.75, 1.12, .32):
+            with self.subTest(settled=settled):
+                motor.reset_mock()
+                self.measured = body()
+                result = self.g.gripper(action)
+                self.assertIn("replan_reason", result)
+                self.assertEqual(result["measured"], settled)
+                self.assertEqual(motor.call_count, 4)
+                self.assertIsNone(self.g.payload)
+                self.assertIsNone(self.g.release_goal)
+
+    @patch("execution.supervisor.time.sleep")
+    def test_empty_endpoint_needs_stability_and_clearance_without_old_path(self, sleep):
+        self.g.origin = np.zeros(3)
+        self.g.points = np.array([[2., 2., .24]])
+        start = body()
+        q = np.array(start["q_left"])+.05
+        actual = dict(start, q_left=q.tolist())
+        self.g.current = Mock(return_value=actual)
+        self.assertIs(self.g.review_empty_endpoint("left"), actual)
+        self.g.points = np.array([next(c for c, _, name, _ in enclosures(actual)[1]
+                                       if name.startswith("left_arm_gripper"))])
+        with self.assertRaisesRegex(RuntimeError, "Unverified gripper endpoint"):
+            self.g.review_empty_endpoint("left")
+        self.g.current.side_effect = [start, actual, start]
+        with self.assertRaisesRegex(RuntimeError, "still changing"):
+            self.g.review_empty_endpoint("left")
+        self.g.payload = {"arm": "left"}
+        with self.assertRaisesRegex(RuntimeError, "loaded"):
+            self.g.review_empty_endpoint("left")
+
     @patch("execution.supervisor.pinch_pose", return_value=([.6, 0., .79], None))
     def test_only_one_confirmation_per_contact(self, pinch):
         self.prepare_release()
@@ -214,6 +399,47 @@ class Onsite(unittest.TestCase):
             nav.drive(self.g, Scene([[2., 2., .24]], BOUNDS), dict(kind="move", amount=.06))
         send.assert_called_with(self.c, 0., 0.)
         self.assertEqual(send.call_count, 2)
+
+    @patch("navigation.navigation.time.sleep")
+    @patch("navigation.navigation.lidar", return_value=np.array([[2., 2., .24]]))
+    @patch("navigation.navigation.velocity")
+    def test_drive_replan_uses_stopped_odometry_no_reverse(self, send, lidar, sleep):
+        scene = Scene([[2.,2.,.24]], BOUNDS)
+        def segment(kind, moving, end):
+            g = Mock(c=self.c, margin=.04, payload=None)
+            g.read.return_value = body()
+            g.reference.last = np.array(end)
+            with patch("navigation.navigation.odom", side_effect=[np.zeros(3), np.zeros(3), np.array(moving)]):
+                result = nav.drive(g, scene, dict(kind=kind, amount=.06))
+            g.stop.assert_called_once()
+            g.invalidate_survey.assert_called_once()
+            return result
+        for kind, moving, end, key in [
+                ("move", [.08,0.,0.], [.045,0.,0.], "travel"),
+                ("turn", [0.,0.,.06], [0.,0.,.045], "yaw")]:
+            send.reset_mock()
+            result = segment(kind, moving, end)
+            self.assertIn("replan_reason", result)
+            self.assertAlmostEqual(result[key], .045)
+            self.assertAlmostEqual(result["residual"], .015)
+            self.assertEqual(send.call_count, 1)
+        for kind, end in [("move", [.08,0.,0.]), ("move", [-.02,0.,0.]),
+                          ("move", [.06,.04,0.]), ("turn", [0.,0.,.09]),
+                          ("turn", [.04,0.,.06])]:
+            with self.subTest(kind=kind, end=end):
+                send.reset_mock()
+                moving = [.06,0.,0.] if kind == "move" else [0.,0.,.06]
+                result = segment(kind, moving, end)
+                self.assertIn("replan_reason", result)
+                self.assertEqual(result["end"], end)
+                self.assertEqual(send.call_count, 1)
+        with self.assertRaisesRegex(RuntimeError, "Unverified stopped posture"):
+            segment("move", [.06,0.,0.], [3.,0.,0.])
+        with self.assertRaisesRegex(RuntimeError, "corridor"):
+            segment("move", [.06,.04,0.], [.06,.04,0.])
+        with self.assertRaisesRegex(RuntimeError, "Turn centre"):
+            segment("turn", [.04,0.,.06], [.04,0.,.06])
+        self.assertNotIn("replan_reason", segment("move", [.055,0.,0.], [.059,0.,0.]))
 
     def test_dynamic_auxiliary(self):
         req = {"request_id": "new", "context": {"arm": "auto"}}

@@ -14,10 +14,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from execution.supervisor import Supervisor
-from execution.transfer import verify_handoff, validate_transfer, verify_placement
+from execution.transfer import verify_handoff, validate_transfer, verify_placement, verify_tray_hold
 from navigation.station_motion import Blocked
 from planners.gpt_api import GPTPlanner
-from tasks.gpt_control import GraspController, ReturnController, PythonSession, Task, monitored, run_gpt
+from tasks.gpt_control import GraspController, ReturnController, PythonSession, Task, TrayTask, monitored, run_gpt
 from tasks.run import main, settings
 
 
@@ -46,7 +46,10 @@ class ApiTests(unittest.TestCase):
 
     def test_preflight_does_not_enable_gpt(self):
         for args in (["--live", "host:1", "--gpt"], ["--geometry", "unused", "--gpt"],
-                     ["--live", "host:1", "--return-after-hold"]):
+                     ["--live", "host:1", "--return-after-hold"],
+                     ["--live", "host:1", "--empty-tray-hold"],
+                     ["--live", "host:1", "--gpt", "--execute", "--site", "x", "--empty-tray-hold",
+                      "--return-after-hold"]):
             with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 main(args)
 
@@ -99,6 +102,23 @@ class ApiTests(unittest.TestCase):
                                        "--output", str(path/"out")]), 0)
             result = json.loads((path/"out/turn-0000/result.json").read_text())
             self.assertFalse(result["executed"])
+            with patch.object(GPTPlanner, "_post", side_effect=post) as request, patch("sys.stdout", io.StringIO()):
+                self.assertEqual(main(["--observation", root, "--table-z", ".75", "--target", "green",
+                                      "--gpt", "--empty-tray-hold", "--output", str(path/"tray")]), 0)
+            body = request.call_args.args[0]
+            obs = json.loads(body["input"][0]["content"][0]["text"])["observation"]
+            self.assertEqual(obs["task"], dict(endpoint="tray_hold", placement_clearance_m=.1))
+            self.assertIn("托盘前持瓶等待", body["instructions"])
+            self.assertNotIn("量筒旁悬停", body["instructions"])
+            with patch.object(GPTPlanner, "_post", side_effect=post) as request, patch("sys.stdout", io.StringIO()):
+                self.assertEqual(main(["--observation", root, "--table-z", ".75", "--target", "green",
+                                      "--gpt", "--regrasp-hold", "--output", str(path/"short")]), 0)
+            body = request.call_args.args[0]
+            req = json.loads(body["input"][0]["content"][0]["text"])
+            self.assertEqual(req["observation"]["task"], dict(endpoint="regrasp_hold", placement_clearance_m=.1))
+            self.assertNotIn("运至第二托盘", body["instructions"])
+            self.assertIn("原地持瓶等待", body["instructions"])
+            self.assertFalse({"drive", "survey", "plan_exit", "lift", "transport"} & set(req["allowed"]))
 
 
 class Workflow(unittest.TestCase):
@@ -145,7 +165,7 @@ class Workflow(unittest.TestCase):
     def apply(self, c, a):
         g = self.guard
         if a["cmd"] == "close":
-            g.payload = dict(self.payload, trial_verified=False)
+            g.payload = dict(self.payload, trial_verified=False, start_z=float(self.pos[2]))
         if a["cmd"] == "confirm_grip":
             g.payload["trial_verified"] = True
         if a["cmd"] == "pose":
@@ -166,6 +186,23 @@ class Workflow(unittest.TestCase):
         def respond(req,*args):
             return dict(next(stream), request_id=req["request_id"], tag=req["tag"])
         self.planner.propose.side_effect = respond
+
+    def test_replan_requires_new_observation_and_does_not_advance(self):
+        self.script(dict(cmd="open", arm="right", rad=1.), dict(cmd="stop"))
+        self.backend.apply.side_effect = lambda c, a: dict(
+            status="replan_required", reason="partial opening", feedback=dict(measured=.7))
+        self.robot.placed = [.5,.1,.75]
+        result = self.robot.dispatch(self.task)
+        self.assertFalse(result.success)
+        self.assertEqual(self.backend.apply.call_count, 1)
+        self.assertEqual(self.backend.capture.call_count, 2)
+        request, view = self.planner.propose.call_args.args[:2]
+        self.assertEqual(view["observation_id"], "turn-0001")
+        self.assertEqual(request["previous"][-1]["status"], "replan_required")
+        self.assertEqual(request["previous"][-1]["feedback"]["measured"], .7)
+        self.assertFalse(request["progress"]["released"])
+        self.assertFalse(request["progress"]["set_down"])
+        self.assertEqual(request["progress"]["grasps"], 0)
 
     def test_cycle_and_identity(self):
         def pose(xyz, **fields):
@@ -208,6 +245,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.robot.grasps, 1)
         self.assertFalse(self.guard.holding)
         self.assertEqual(self.backend.apply.call_count, 2)
+
+    def test_pause_discards_planner_reply_and_disables_dispatch(self):
+        self.script(dict(cmd="observe"))
+        self.guard.current.side_effect = lambda: self.guard.require_stationary(dict(
+            execution={}, safety=dict(emergency_stop_active=False, fault_alerts=[]),
+            health=dict(active_error_count=0), motion={}))
+        self.assertFalse(self.robot.dispatch(self.task).success)
+        self.assertEqual(self.robot.phase, "paused")
+        self.assertIsNotNone(self.guard.pause_reason)
+        self.assertFalse(self.robot.dispatch(self.task).success)
+        self.planner.propose.assert_called_once()
+        self.backend.apply.assert_not_called()
+        self.assertFalse((self.out/"turn-0000"/"proposal.json").exists())
 
     def test_unknown_release_monitored_even_if_stop_and_first_read_fail(self):
         args = SimpleNamespace(live="mock:1", execute=True, site="mock", target_ml=40)
@@ -262,6 +312,182 @@ class Workflow(unittest.TestCase):
         self.robot.stop()
         self.assertFalse(GraspController().run(self.task,self.robot).success)
         self.planner.propose.assert_not_called()
+
+    def tray_setup(self):
+        cfg = self.site["transfer"]
+        cfg.update(cylinder_odom_m=None, destination_rim_z_m=.81, dock_distance_m=.4)
+        validate_transfer(self.site, empty_tray=True)
+        with self.assertRaises(ValueError):
+            validate_transfer(self.site)
+        self.robot.task = TrayTask("blue")
+        self.robot.grasps = 2
+        self.robot.slot = [.6, 0., .76]
+        self.robot.staging_slot = [.6, .6, .75]
+        self.body["lift_m"] = .5
+        self.guard.transport = dict(self.body)
+        self.pose = [1.,0.,0.]
+        self.guard.stopped = True
+        self.guard.payload = self.payload
+        self.guard.points = np.array([[1.4+dx, y, .81] for y in (.2,-.2) for dx in (-.002,0,.002)])
+
+    def test_mobile_alignment_and_dock_are_checked_on_live_actions(self):
+        self.site["auto_site_run"] = "test"
+        self.site["transfer"].update(destination_rim_z_m=.81, dock_distance_m=.4)
+        self.robot.task = TrayTask("blue")
+        self.pose = [0.,.02,0.]
+        _, context = self.robot.capture()
+        self.assertEqual(context["scene"]["dock"]["position_tol_m"], .01)
+        with self.assertRaisesRegex(Blocked, "Not aligned to source"):
+            self.robot.apply(context, dict(cmd="close", arm="right"))
+        self.backend.apply.assert_not_called()
+        self.tray_setup()
+        _, context = self.robot.capture()
+        self.guard.check_docked_base = Mock(side_effect=Blocked("dock occupied"))
+        with self.assertRaisesRegex(Blocked, "dock occupied"):
+            self.robot.apply(context, dict(cmd="hold"))
+        self.guard.check_docked_base.assert_called_once()
+        self.backend.apply.assert_not_called()
+
+    def test_regrasp_hold_full_sequence_at_source(self):
+        def pose(xyz, **fields):
+            return dict(cmd="pose", arm="right", xyz=xyz, pitch=0, yaw=0, obstacles=[], **fields)
+        close = dict(cmd="close", arm="right")
+        stable = dict(cmd="confirm_grip", stable=True)
+        self.script(close, pose([.6,0.,.83]), stable, pose([.6,.6,.79], set_down=True),
+                    dict(cmd="open", arm="right", rad=1., supported=True),
+                    close, pose([.6,.6,.82]), stable, dict(cmd="hold"))
+        with patch("tasks.gpt_control.pinch_pose", side_effect=[
+                (self.pos, Rotation.from_euler("y", 15, degrees=True)),
+                (np.array([.6,.6,.79]), Rotation.identity())]):
+            result = self.robot.dispatch(TrayTask("blue", "regrasp_hold"))
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(self.robot.grasps, 2)
+        self.assertEqual(result.hold["observation_id"], "turn-0009")
+        self.assertAlmostEqual(result.hold["trial_lift_m"], .03)
+        self.assertTrue(self.guard.holding)
+        self.assertTrue((self.out/"turn-0009/regrasp-hold.json").is_file())
+        self.assertIsNone(self.robot.ready)
+        self.assertEqual(self.robot.phase, "held")
+        req, obs, _ = self.planner.propose.call_args.args
+        self.assertNotIn("dock", obs["scene"])
+        self.assertEqual(set(req["allowed"]), {"hold", "observe", "sense", "stop"})
+
+    def test_regrasp_hold_rejects_travel_early_hold_and_unverified_height(self):
+        self.robot.phase = "grasp"
+        self.robot.task = TrayTask("blue", "regrasp_hold")
+        self.guard.fixed_base = True
+        c, _ = self.capture(self.out)
+        for cmd in ("drive", "plan_exit", "survey", "transport", "lift"):
+            with self.subTest(cmd=cmd), self.assertRaises(Blocked):
+                self.robot.apply(c, dict(cmd=cmd))
+            with self.assertRaises(Blocked):
+                self.guard.execute_auxiliary(c, dict(cmd=cmd))
+        for grasps in (0, 1):
+            self.robot.grasps = grasps
+            with self.assertRaises(Blocked):
+                self.robot.apply(c, dict(cmd="hold"))
+        self.robot.grasps = 2
+        self.robot.staging_slot = [.6,.6,.75]
+        self.guard.payload = dict(self.payload, start_z=.798)
+        for cmd in ("pose", "open", "close", "head", "hold"):
+            with self.subTest(cmd=cmd), self.assertRaises(Blocked):
+                self.robot.apply(c, dict(cmd=cmd))
+        self.backend.apply.assert_not_called()
+
+    def test_empty_tray_hold_requires_new_frame_and_never_creates_pour_ready(self):
+        self.tray_setup()
+        self.script(dict(cmd="hold"))
+        result = self.robot.run_phase("grasp")
+        self.assertTrue(result.success)
+        self.assertEqual(result.hold["observation_id"], "turn-0001")
+        self.assertIsNone(self.robot.ready)
+        self.assertTrue(self.guard.holding)
+        self.assertTrue((self.out/"turn-0001/tray-hold.json").is_file())
+        self.assertFalse((self.out/"turn-0001/handoff.json").exists())
+        self.backend.apply.assert_called_once()
+
+    def test_tray_round_trip_rechecks_hold_then_returns_without_pour_ready(self):
+        original = self.guard.points.copy()
+        self.tray_setup()
+        def pose(xyz, **extra):
+            return dict(cmd="pose", arm="right", xyz=xyz, pitch=0, yaw=0, obstacles=[], **extra)
+        def apply(context, a):
+            if a["cmd"] == "pose" and self.guard.returning:
+                self.body["lift_m"] = .4
+                self.guard.points = original
+            return self.apply(context, a)
+        self.backend.apply.side_effect = apply
+        self.script(dict(cmd="hold"), pose([.6,0.,.8]), pose([.6,.6,.79], set_down=True),
+                    dict(cmd="open", arm="right", rad=1., supported=True),
+                    dict(cmd="close", arm="right"), pose([.6,.6,.82]), dict(cmd="confirm_grip", stable=True),
+                    pose([.6,0.,.8], set_down=True),
+                    dict(cmd="open", arm="right", rad=1., supported=True),
+                    pose([.6,0.,1.]), dict(cmd="finish"))
+        with patch("tasks.gpt_control.pinch_pose", return_value=(self.pos, Rotation.from_euler("y",15,degrees=True))):
+            result = self.robot.dispatch(TrayTask("blue", "tray_round_trip"))
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(self.guard.returning)
+        self.assertIsNone(self.robot.ready)
+        self.assertIsNone(self.guard.payload)
+        self.assertTrue((self.out/"turn-0001/tray-hold.json").is_file())
+        self.assertEqual(self.planner.propose.call_args_list[1].args[0]["phase"], "return")
+        self.assertEqual(self.planner.propose.call_args_list[1].args[1]["observation_id"], "turn-0003")
+        self.assertEqual(self.robot.phase, "returned")
+        self.assertEqual(self.robot.grasps, 3)
+        self.assertEqual([call.args[0]["progress"]["return_stage"] for call in
+                          self.planner.propose.call_args_list][1:8],
+                         ["to_table"]*3+["angled_regrasp"]*3+["to_slot"])
+
+    def test_tray_round_trip_blocks_return_if_second_check_loses_rim(self):
+        self.tray_setup()
+        def capture(folder):
+            if self.robot.count >= 3:
+                self.guard.points = np.empty((0,3))
+            return self.capture(folder)
+        self.backend.capture.side_effect = capture
+        self.script(dict(cmd="hold"))
+        result = self.robot.dispatch(TrayTask("blue", "tray_round_trip"))
+        self.assertFalse(result.success)
+        self.assertIn("rim", result.error)
+        self.assertFalse(self.guard.returning)
+        self.assertTrue(self.guard.holding)
+        self.backend.apply.assert_called_once()
+
+    def test_empty_tray_rejects_back_side_range_and_missing_depth(self):
+        self.tray_setup()
+        cfg = self.site["transfer"]
+        c = self.capture(self.out)[0]
+        cfg["destination_edge_m"] = [1.4,-.2,1.4,.2]
+        with self.assertRaisesRegex(Blocked, "side"):
+            verify_tray_hold(self.guard, c)
+        cfg["destination_edge_m"] = [1.4,.2,1.4,-.2]
+        c["scene"]["odom"] = [.9,0.,0.]
+        with self.assertRaisesRegex(Blocked, "distance"):
+            verify_tray_hold(self.guard, c)
+        self.guard.holding = True
+        self.guard.points = self.guard.points[:3]
+        with self.assertRaisesRegex(Blocked, "rim"):
+            self.robot.verify_held_frame()
+        self.assertEqual(self.backend.capture.call_count, 3)
+        self.backend.apply.assert_not_called()
+
+    def test_dock_tolerance_is_radial_and_does_not_change_regrasp(self):
+        self.tray_setup()
+        cfg = self.site["transfer"]
+        cfg["dock_position_tol_m"] = .02
+        c = self.capture(self.out)[0]
+        c["scene"]["odom"] = [1., .015, 0.]
+        self.assertAlmostEqual(verify_tray_hold(self.guard, c)["lateral_m"], -.015)
+        c["scene"]["odom"] = [1.015, .015, 0.]
+        with self.assertRaisesRegex(Blocked, "distance"):
+            verify_tray_hold(self.guard, c)
+        c["scene"]["odom"] = [1., 0., 0.]
+        self.payload["offset"] += .015
+        with self.assertRaisesRegex(Blocked, "regrasp"):
+            verify_tray_hold(self.guard, c)
+        cfg["dock_position_tol_m"] = 0
+        with self.assertRaises(ValueError):
+            validate_transfer(self.site, empty_tray=True)
 
     def test_held_rim_dropout_recovers_without_replaying_hold(self):
         self.guard.payload = self.payload

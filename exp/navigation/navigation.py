@@ -159,6 +159,15 @@ def velocity(c, v, w):
         raise RuntimeError("Chassis command rejected")
 
 
+def corridor_deviation(kind, start, now, forward, yaw):
+    if kind == "move":
+        lateral = (now[:2]-start[:2]) @ [-forward[1], forward[0]]
+        if abs(lateral) > .025 or abs(yaw) > .07:
+            return "Departure from checked corridor"
+    elif np.linalg.norm(now[:2]-start[:2]) > .025:
+        return "Turn centre shifted"
+
+
 def drive(guard, scene, action):
     c, margin = guard.c, guard.margin
     kind, amount = action["kind"], action["amount"]
@@ -174,6 +183,9 @@ def drive(guard, scene, action):
     t0 = time.monotonic()
     prev = start
     travel = yaw = 0.
+    forward = np.array([math.cos(start[2]), math.sin(start[2])])
+    tolerance = .007 if kind == "move" else .012
+    crossed = False
     try:
         while True:
             state = guard.read(moving=True)
@@ -181,18 +193,24 @@ def drive(guard, scene, action):
             guard.transport_check(state)
             upright(state, guard.payload)
             now = odom(c)
-            forward = np.array([math.cos(start[2]), math.sin(start[2])])
             travel += float((now[:2]-prev[:2]) @ forward)
             yaw += angle(now[2]-prev[2])
             prev = now
             error = amount-(travel if kind == "move" else yaw)
-            if abs(error) < (.007 if kind == "move" else .012):
-                break
-            if error*amount < 0 or time.monotonic()-t0 > abs(amount)/(.018 if kind == "move" else .04)+5:
-                raise RuntimeError("Drive overshoot or timeout")
+            deviation = corridor_deviation(kind, start, now, forward, yaw)
+            if deviation:
+                raise RuntimeError(deviation)
             if any(np.max(np.abs(np.subtract(state["q_"+s], initial["q_"+s]))) > .045
                    for s in ("left", "right")):
                 raise RuntimeError("Transport posture changed")
+            if abs(error) < tolerance:
+                break
+            if time.monotonic()-t0 > abs(amount)/(.018 if kind == "move" else .04)+5:
+                raise RuntimeError("Drive timeout")
+            if error*amount < 0:
+                # Stop immediately. Never reverse to chase an overshoot reading.
+                crossed = True
+                break
             laser = Scene(world(lidar(c), now), scene.bounds)
             corridor = math.copysign(min(abs(error), .06 if kind == "move" else .12), error)
             swept(laser, shapes, now, kind, corridor, margin)
@@ -203,23 +221,44 @@ def drive(guard, scene, action):
                     if not math.isfinite(distance) or distance < .21:
                         raise RuntimeError("Rear clearance unavailable")
             if kind == "move":
-                lateral = (now[:2]-start[:2]) @ [-forward[1], forward[0]]
-                if abs(lateral) > .025 or abs(yaw) > .07:
-                    raise RuntimeError("Departure from checked corridor")
                 v, w = np.clip(error*.45, -.035, .035), np.clip(-yaw*.8, -.055, .055)
             else:
-                if np.linalg.norm(now[:2]-start[:2]) > .025:
-                    raise RuntimeError("Turn centre shifted")
                 v, w = 0., np.clip(error*.45, -.085, .085)
             guard.lease.check()
             guard.check_cancelled()
             guard.stopped = False
             velocity(c, v, w)
+            guard.reference.reset_after_drive()
             guard.record("drive_feedback", pose=now.tolist(), v=float(v), w=float(w), error=error)
             time.sleep(.08)
     except Blocked as exc:
         raise RuntimeError(f"Interlock triggered during drive: {exc}") from exc
     finally:
-        guard.stop()
-        guard.invalidate_survey()
-    return dict(start=start.tolist(), end=odom(c).tolist(), travel=travel, yaw=yaw)
+        try:
+            guard.stop()
+        finally:
+            guard.invalidate_survey()
+    # Include the stopping interval in the result. read() requires fresh
+    # stationary feedback against the post-drive baseline established by stop().
+    final = guard.read()
+    end = guard.reference.last.copy()
+    travel = float((end[:2]-start[:2]) @ forward)
+    yaw += angle(end[2]-prev[2])
+    # Once stopped, discrepancies with the previous segment only flag a
+    # missed target. Verify the measured footprint before handing off.
+    deviation = corridor_deviation(kind, start, end, forward, yaw)
+    progress = travel if kind == "move" else yaw
+    residual = float(amount-progress)
+    result = dict(start=start.tolist(), end=end.tolist(), travel=travel, yaw=yaw, residual=residual)
+    if crossed or deviation or abs(residual) >= tolerance or progress*amount < 0:
+        guard.record("drive_endpoint_warning", level="warning", last_moving_pose=prev.tolist(),
+                     deviation=deviation, **result)
+        try:
+            guard.transport_check(final)
+            stopped = enclosures(final, guard.payload, scene.cables)
+            swept(scene, stopped, end, kind, 0., margin)
+            swept(Scene(world(lidar(c), end), scene.bounds), stopped, end, kind, 0., margin)
+        except Blocked as exc:
+            raise RuntimeError(f"Unverified stopped posture: {exc}") from exc
+        result["replan_reason"] = "Drive stopped. Recheck measured travel and yaw before a new survey."
+    return result

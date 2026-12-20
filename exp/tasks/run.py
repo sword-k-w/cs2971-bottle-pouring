@@ -46,7 +46,10 @@ def main(argv=None):
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--live", metavar="HOST:PORT", help="Read-only X1 preflight unless --execute")
     p.add_argument("--execute", action="store_true", help="Enable supervised X1 actions with a checked site")
-    p.add_argument("--site", type=Path, help="Current onsite conditions and measured limits")
+    site = p.add_mutually_exclusive_group()
+    site.add_argument("--site", type=Path, help="Current onsite conditions and measured limits")
+    site.add_argument("--auto-site", action="store_true",
+                      help="Survey the green X1 station. Execution requires local terminal approval")
     p.add_argument("--console-port", type=int, default=8088)
     p.add_argument("--wrist-audit", type=Path, help="Compare wrist candidates during read-only live preflight")
     source.add_argument("--observation", type=Path, nargs="+", help="ordered replay frames")
@@ -57,11 +60,30 @@ def main(argv=None):
     p.add_argument("--support-z", type=float)
     p.add_argument("--bbox", nargs=4, type=int)
     p.add_argument("--gpt", action="store_true", help="Send task, observations and camera JPEGs to OpenAI for planning")
+    endpoint = p.add_mutually_exclusive_group()
+    endpoint.add_argument("--tray-hold", "--empty-tray-hold", dest="empty_tray_hold", action="store_true",
+                          help="Transfer to a surveyed tray without pouring. Add --return-after-hold for a round trip")
+    endpoint.add_argument("--regrasp-hold", action="store_true",
+                          help="Stationary GPT test ending at the second trial lift, no travel or return")
+    p.add_argument("--rear-tray", action="store_true",
+                   help="Stationary auto-site only: equipment entirely behind the source tray")
     p.add_argument("--target-ml", type=float, help="Shared Task target volume, no pouring")
     p.add_argument("--return-after-hold", action="store_true", help="Supervised round trip without pouring")
     a = p.parse_args(argv)
-    if a.gpt and (a.geometry or (a.live and not (a.execute and a.site and a.target_ml is not None))):
-        p.error("--gpt requires --observation or --live --execute --site --target-ml")
+    standalone = a.empty_tray_hold or a.regrasp_hold
+    if a.rear_tray and not (a.regrasp_hold and a.auto_site):
+        p.error("--rear-tray requires --auto-site --regrasp-hold")
+    if a.auto_site and (not a.live or a.target != "green" or a.wrist_audit or
+                        (a.execute and not (a.gpt and standalone))):
+        p.error("--auto-site requires --live --target green, no wrist audit, and a standalone GPT hold to execute")
+    survey_only = a.regrasp_hold and a.auto_site and not a.execute and not a.gpt
+    if standalone and not survey_only and (not a.gpt or a.target_ml is not None):
+        p.error("Standalone hold requires --gpt without --target-ml")
+    if standalone and a.return_after_hold and not (a.auto_site and a.empty_tray_hold):
+        p.error("Tray return requires --auto-site --tray-hold")
+    if a.gpt and (a.geometry or (a.live and not (a.execute and (a.site or a.auto_site) and
+                                                (a.target_ml is not None or standalone)))):
+        p.error("--gpt requires --observation or --live --execute with a site and an endpoint")
     if (a.return_after_hold or a.target_ml is not None) and not (a.gpt and a.live):
         p.error("--return-after-hold and --target-ml require --gpt --live")
     if a.wrist_audit and (not a.live or a.execute):

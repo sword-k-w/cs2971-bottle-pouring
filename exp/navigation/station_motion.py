@@ -52,8 +52,9 @@ def upright(body, payload, *, release_goal=None):
 
 class Scene:
     """World-space observed surfaces and the inspected limits of the workspace."""
-    def __init__(self, points, bounds, cables=None, *, contact=None):
+    def __init__(self, points, bounds, cables=None, *, contact=None, fixtures=()):
         self.cables = cables
+        self.fixtures = fixtures
         self.points = np.asarray(points, float)
         self.bounds = np.asarray(bounds, float).reshape(2, 3)
         if (self.points.ndim != 2 or self.points.shape[1] != 3 or not len(self.points)
@@ -66,7 +67,7 @@ class Scene:
             self.points = self.points[~contact]
         self.tree = cKDTree(self.points)
 
-    def clearance(self, shapes, pose, margin, *, moving=None):
+    def clearance(self, shapes, pose, margin, *, moving=None, report_conflict=None):
         # Broad phase queries only nearby points, then transform them into each link frame.
         x, y, yaw = pose
         c, s = np.cos(yaw), np.sin(yaw)
@@ -83,6 +84,17 @@ class Scene:
                 extent = np.abs(R @ orientation) @ half
             if np.any(world-extent < self.bounds[0]) or np.any(world+extent > self.bounds[1]):
                 raise Blocked(f"Outside verified volume: {name} at {world.tolist()}")
+            # Fixed station fixtures remain present even if transparent, occluded
+            # or absent in a new depth view. Conservative link AABB vs vertical cylinder.
+            for ox, oy, radius, top in self.fixtures:
+                delta = np.maximum(np.abs(world[:2]-[ox, oy])-np.broadcast_to(extent, (3,))[:2], 0)
+                radial = max(0., np.linalg.norm(delta)-radius)
+                vertical = max(0., (world-extent)[2]-top)
+                gap = float(np.hypot(radial, vertical))
+                if gap < margin:
+                    raise Blocked(f"Station fixture at {[ox, oy, top]} near {name}: gap {gap:.4f} < {margin:.4f} m")
+                if gap < best[0]:
+                    best = gap, name, [ox, oy, top]
             ix = self.tree.query_ball_point(world, float(np.linalg.norm(half))+margin+.05)
             if not ix:
                 continue
@@ -94,6 +106,9 @@ class Scene:
                 d = abs(local)-half
                 gaps = np.linalg.norm(np.maximum(d, 0), axis=1)+np.minimum(d.max(axis=1), 0)
                 gaps = finger_gap(local, name, gaps)
+            if report_conflict is not None:
+                for j in np.flatnonzero(gaps < margin):
+                    report_conflict(name, self.points[ix[j]].tolist(), float(gaps[j]))
             k = int(gaps.argmin())
             if gaps[k] < best[0]:
                 best = float(gaps[k]), name, self.points[ix[k]].tolist()
