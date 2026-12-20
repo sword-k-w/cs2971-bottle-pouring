@@ -90,6 +90,14 @@ python3 -m unittest robot.tests.test_x1_backend -v
 python3 -m unittest robot.tests.test_x1_runtime -v
 ```
 
+## 厂商 SDK 包装层
+
+[X1SdkConnection](x1_sdk.py) 在真机上实现 `X1Connection` 协议：gRPC 只读状态、四路相机帧、控制台租约（HTTP acquire/heartbeat/release）、工作模式切换与各设备命令。接口名全部来自 x2robot 1.1.2 安装包的离线自省、现场只读脚本与组员控制代码；**行为**逐条标注 `[VERIFY]`，属真机验证项（停止只有臂/头的 reset，夹爪/升降/底盘无专用停止、夹爪单位、头部角度单位、底盘相对模式等）。x2robot/grpc/cv2 全部懒加载，模块本身可离线导入；离线测试用假厂商模块钉住调用映射。未获真机授权前不得构建或执行。
+
+```bash
+python3 -m unittest robot.tests.test_x1_sdk -v
+```
+
 ## 选择调用接口
 
 从 [robot.interfaces](interfaces.py) 导入业务模块所需的最小接口，由组装入口注入。实现方可按结构满足协议，无需继承。
