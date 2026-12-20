@@ -81,19 +81,12 @@ result = grasp.run(Task("blue", 40), StageSession(devices))
 assert result.success and result.ready is not None
 ```
 
-**TODO(李文桢) 抓取后端接入**
+**分阶段联调**使用 [build_controller](../exp/staged/integration.py) 组装。每次任务创建一个 [Transfer](../exp/staged/cycle.py)，将它的 `grasp_factory` 和 `reset_factory` 传给总控。暂停使用 `hold_factory=PausedHoldMonitor`，按 `ready.arm` 读取当前持瓶臂。示例数据、相机输入和恢复测试见[模块接入说明](../exp/staged/README.md)。独立 [X1 回调](../exp/tasks/gpt.md)由实验宿主管理会话。
 
-- [ ] 在抓取模块中实现 [`GraspBackend.grasp_and_transfer`](../controller/interfaces.py)，复用原会话完成抓取转运，为通信和动作等待设置超时。
-- [ ] 构造后端时传入 `ModelProvider`。参照[抓取模块的多轮调用](model-provider.md#抓取模块的多轮调用)，在抓取阶段复用一个模型会话，按当前允许的动作定义提示词和输出格式。需要决策时传入本轮 `request_id`、观测、图像及上一轮反馈。
-- [ ] 核对模型回复的 `request_id`，为候选指令分配唯一的 `tag`，保留 `action()` 和执行层检查。用 `MockProvider` 验证多轮决策，以及超时、非法回复和旧请求编号均不会触发动作。
-- [ ] 按下述步骤组装 `HoldReport`，补齐[交接字段](#交接字段)中的实测数据，说明瓶口和量筒口坐标的来源。
-- [ ] 按[执行层接入清单](execution-handoff.md#执行层接入清单)对接抓取转运、持瓶交接和归位反馈。
-- [ ] 提供成功和失败各一份样例，分别返回 `HoldReport` 和 `GraspFailure`。保留 [`DemoGraspBackend`](../controller/examples/grasp_example.py) 用于离线测试。
-
-`HoldReport` 字典的字段取自以下三个步骤。请求结构以抓取执行层版本 `1c4744d` 为准。
+`HoldReport` 字典沿用原交接字段。分阶段实现直接在内存中组装报告，无需读写请求文件。
 
 1. 发出 `hold` 时，记录当前会话的 `session_id`，将本轮的 `request_id` 和 `context.observation_id` 分别存为 `hold_request_id` 和 `hold_observation_id`。
-2. 收到动作反馈后，等待下一次 `ready`，把它指向的 `request.json` 解析为字典放入 `request`。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
+2. 确认停车反馈后，获取下一次观测，将新的请求上下文和上次反馈放入 `request`。文件式后端可从下一次 `ready` 指向的 `request.json` 读取同样的数据。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
 3. 根据新观测补齐 `measurements`。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
 
 [设备接口示例](../controller/examples/robot_grasp.py)通过 `devices.get_observation()` 采集并发布观测，抓取后端沿用返回的编号。[旧版 MockSession 示例](../controller/examples/grasp_example.py)仍需调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 手工发布。

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.pour_example import DemoExecutor
 from controller.examples.volume_example import DemoReader
-from controller.types import MotionResult, PourResult, PourState, Task
+from controller.types import MotionResult, PourResult, PourState, Task, VolumeReading
 from pouring.controller import DEFAULT_PROFILES, PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
 from pouring.integration import (
@@ -94,6 +94,22 @@ class AdaptivePourControllerTests(unittest.TestCase):
             )
         self.assertTrue(result.success)
         self.assertEqual(tilt.call_count, 1)
+
+    def test_connection_error_only_retried_when_enabled(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                reader = Mock()
+                reader.read.side_effect = [ConnectionError(), VolumeReading("ok", 40.0)]
+                policy = AdaptivePourController(
+                    AdaptivePourConfig(settle_s=0., retry_read_errors=retry), sleep_fn=lambda _: None
+                )
+                result = policy.run(self.task, self.ready, self.executor, reader)
+                self.assertEqual(result.success, retry)
+                self.assertEqual(reader.read.call_count, 2 if retry else 1)
+                self.assertEqual(result.attempts, 1)
+                if not retry:
+                    self.assertEqual(result.issue, "reading_unavailable")
+                    self.assertEqual(result.error, "ConnectionError")
 
     def test_failed_return_stops_without_reading(self):
         reader = Mock()

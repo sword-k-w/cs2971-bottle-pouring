@@ -184,6 +184,19 @@ class DeviceTests(unittest.TestCase):
             rt.pause()
         self.assertEqual(rt.phase, "pour")
 
+    def test_lift_translates_both_tools_without_changing_joints(self) -> None:
+        g = MockRobot().grasp()
+        start = g.get_state(timeout_s=1)
+        for height in (.40, .50, .40):
+            self.assertEqual(g.lift.move_to(height, context=request(g)).status, "SUCCEEDED")
+            for side, arm in start.arms.items():
+                current = g.arm.get_state(side)
+                self.assertEqual(current.positions_rad, arm.positions_rad)
+                self.assertEqual(current.tcp_pose.quaternion_xyzw, arm.tcp_pose.quaternion_xyzw)
+                x, y, z = arm.tcp_pose.position_m
+                self.assertEqual(current.tcp_pose.position_m[:2], (x, y))
+                self.assertAlmostEqual(current.tcp_pose.position_m[2], z + height - start.lift.height_m)
+
     def test_head_lift_base_and_scope(self) -> None:
         rt = MockRobot()
         g = rt.grasp()

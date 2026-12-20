@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="console-token" content="__TOKEN__">
+  <title>X1 Pro · 控制台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">X1 Pro <span>控制台</span></div>
+    <div class="header-actions">
+      <span id="demo" class="badge" hidden>模拟</span>
+      <span id="status" class="badge" aria-live="polite">正在连接</span>
+      <button id="stop" class="danger" type="button">停止下发 <kbd>Esc</kbd></button>
+    </div>
+  </header>
+  <main>
+    <section class="cameras" aria-label="机器人相机">
+      <figure data-camera="head"><img alt=""><figcaption>头部彩色 <span class="feed-state">等待画面</span></figcaption></figure>
+      <figure data-camera="depth"><img alt=""><figcaption>头部深度 <span class="feed-state">等待画面</span></figcaption></figure>
+      <figure data-camera="left"><img alt=""><figcaption>左腕 <span class="feed-state">等待画面</span></figcaption></figure>
+      <figure data-camera="right"><img alt=""><figcaption>右腕 <span class="feed-state">等待画面</span></figcaption></figure>
+    </section>
+    <aside>
+      <section class="card">
+        <h2>采集示范 <span id="recording-status" class="feed-state"></span></h2>
+        <form id="record-form">
+          <label class="instruction">任务指令
+            <textarea id="instruction" rows="2" maxlength="1000" placeholder="例：用左臂抓起黄色瓶子"></textarea>
+          </label>
+          <div class="actions recording-actions">
+            <button id="record-start" type="submit">开始录制</button>
+            <button id="record-success" type="button" hidden>结束 · 成功</button>
+            <button id="record-failure" type="button" hidden>结束 · 失败</button>
+          </div>
+        </form>
+        <p id="recording-message" class="note" aria-live="polite"></p>
+      </section>
+      <section class="card">
+        <h2>控制权限</h2>
+        <label class="check"><input id="confirmed" type="checkbox"> 已释放其他控制，现场清空且有人守急停</label>
+        <button id="enable" class="primary" type="button" disabled>启用 SDK 控制</button>
+        <div id="message" class="message" role="status">只读预览</div>
+      </section>
+      <section class="card">
+        <h2>末端目标</h2>
+        <div class="selector">
+          <label><input type="radio" name="arm" value="left" checked><span>左臂</span></label>
+          <label><input type="radio" name="arm" value="right"><span>右臂</span></label>
+        </div>
+        <div class="pose"><span id="frame">等待位姿</span><output id="pose">—</output></div>
+        <div class="pose"><span>夹爪</span><output id="grip">—</output></div>
+        <form id="move">
+          <div class="coords">
+            <label>X / m <input id="x" type="number" step="any" required></label>
+            <label>Y / m <input id="y" type="number" step="any" required></label>
+            <label>Z / m <input id="z" type="number" step="any" required></label>
+          </div>
+          <label class="speed">目标推进速度 / mm·s⁻¹ <input id="speed" type="number" min="5" max="35" step="any" value="15" required></label>
+          <div class="actions"><button id="load" type="button">填入当前坐标</button><button id="execute" class="primary" type="submit" disabled>执行</button></div>
+        </form>
+        <p class="note">保持腕部朝向，单次位移最多 100 mm</p>
+      </section>
+      <section id="keyboard" class="card" tabindex="0" aria-label="键盘点动">
+        <h2>键盘点动</h2>
+        <div id="deadman" class="deadman"><kbd>空格</kbd> 按住启用点动</div>
+        <p class="note">以下前后左右以机器人面朝的方向为准，不以操作者或相机画面为准。</p>
+        <dl>
+          <div><dt><kbd>W</kbd> <kbd>S</kbd></dt><dd>+X 前伸 / −X 后收</dd></div>
+          <div><dt><kbd>A</kbd> <kbd>D</kbd></dt><dd>+Y 向机器人左侧 / −Y 向右侧</dd></div>
+          <div><dt><kbd>E</kbd> <kbd>Q</kbd></dt><dd>+Z 向上 / −Z 向下</dd></div>
+          <div><dt><kbd>J</kbd> <kbd>K</kbd></dt><dd>夹爪逐步张开 / 闭合</dd></div>
+          <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>头部俯仰角增加 / 减少</dd></div>
+          <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>头部偏航角减少 / 增加</dd></div>
+        </dl>
+        <p class="note">这些空间方向是官方模型的参考方向。真机 SDK 末端使用各臂自己的零位坐标系。</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

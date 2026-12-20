@@ -2,7 +2,7 @@
 
 [系统架构与公共接口规范](module-boundaries.md) · [现行接口](interfaces.md) · [总控状态机](../controller/state_machine.py) · [总控会话适配器](../controller/adapters/runtime_session.py)
 
-当前总控仅接受 `mock`。以下 Python 接口已用于离线联调。执行层版本 `1c4744d` 尚未实现持瓶倾倒及归位交接，真机通信和动作授权仍待接入。
+当前总控仅接受 `mock`。[分阶段联调](../exp/staged/README.md)已覆盖抓取、转运、倾倒、暂停恢复和归位。真机通信和动作授权仍待接入。
 
 ## 三个编号
 
@@ -48,16 +48,17 @@
 
 | 负责人 | 起点 | 运行命令 |
 | --- | --- | --- |
-| [李文桢](#李文桢) | [抓取](../controller/examples/robot_grasp.py)和[归位](../controller/examples/robot_reset.py) | `python -m controller.examples.robot_grasp` 和 `python -m controller.examples.robot_reset` |
+| [李文桢](#李文桢) | [抓取、转运与归位](../exp/staged/README.md) | `exp/.venv/bin/python -m exp.staged.demo` |
 | [张恩同](#张恩同) | [倾倒](../controller/examples/robot_pour.py)和[倾倒轨迹执行器](../pouring/arm_executor.py) | `python -m controller.examples.robot_pour` |
 | [王健豪](#王健豪) | [总控](../controller/state_machine.py)和[跨模块测试](../controller/tests/test_staged_controller.py) | `python -m controller.examples.robot_task`、`python -m unittest discover -s controller/tests -v` |
 
 ### 李文桢
 
-- [ ] **拆分设备调用**。参考[代码拆分表](module-boundaries.md#代码拆分)，从抓取实验代码中分离 SDK 连接、租约、相机采集和通用运动学。抓取与归位分别使用本阶段注入的 `Robot`，保留选瓶、试提、转运和放置策略。
-- [ ] **抓取交接**。用自己的 `GraspBackend` 替换 `ExampleGrasp`，复用 `GraspAdapter` 和 `StageSession`。按[抓取后端接入](interfaces.md#抓取后端接入)调用模型、核对请求和动作反馈。使用 `hold` 后的观测与测量返回 `HoldReport`，失败返回 `GraspFailure`。设备接口已发布观测，无需再次写入编号。
-- [ ] **归位**。复用 `prepare_reset()`，将原 `PourReady` 和当前设备接口注入自己的 `ResetController`。根据最新位姿确认接管区域，完成收尾并核实最终反馈，返回 `ResetResult`。示例中的固定放置点仅用于离线验证。
-- [ ] **验收**。成功交接能生成 `PourReady`。旧模型回复不得触发抓取，错帧、错臂或试提失败不得交接。未回正、夹持失效或放置位置不合格时禁止松爪。
+- [x] **分阶段设备调用**。抓取和归位只使用本阶段注入的 `Robot`，从同一观测取得图像和反馈。现场独立宿主仍单独管理 SDK。
+- [x] **抓取交接**。[GraspBackend](../exp/staged/cycle.py) 通过 `GraspAdapter` 对接总控。用 `hold` 后的新观测生成 `HoldReport`，已知失败返回 `GraspFailure`，详见[交接字段](interfaces.md#交接字段)。
+- [x] **归位**。原 `PourReady` 和归位阶段的新设备接口传给 `ResetController`。同一任务共用 `Transfer` 保存原瓶位，核验放置、松爪、退让和最终瓶位。独立测试使用 `prepare_reset()`。
+- [x] **离线验收**。[交接与归位](../exp/staged/test_cycle.py)、[模型接口](../exp/staged/test_astra.py)和[左右臂暂停恢复](../exp/staged/test_recovery.py)覆盖正常流程、旧回复、错帧、试提失败、夹持丢失和放置条件不合格。
+- [ ] **真机联调**。与公共执行模块对齐指垫中心、相机标定、里程计和路点，按下方共同确认项完成现场验证。
 
 ### 张恩同
 

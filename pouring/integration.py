@@ -262,23 +262,30 @@ class AdaptivePourController:
             needs_read = False
             # All samples, including corrections, follow the same terminal checks.
             regressed = False
-            for retry in range(self.config.read_retries + 1):
+            for _ in range(self.config.read_retries + 1):
                 reading = self._read(reader)
+                if reading.status == "error" and not self.config.retry_read_errors:
+                    return self._verified_failure(
+                        executor, target_ml=task.target_ml, measured_ml=None, attempts=attempts,
+                        error=reading.reason or reading.status, issue="reading_unavailable",
+                        last_known_ml=last_known,
+                    )
                 if reading.status in ("above_range", "below_range"):
                     break
                 if reading.status == "ok" and reading.volume_ml is not None:
                     if last_known is None or reading.volume_ml >= last_known:
                         break
                     regressed = True
-                failed = reading.status == "error" and not self.config.retry_read_errors
-                if failed or retry == self.config.read_retries:
-                    error = reading.reason or reading.status
-                    if regressed and not failed:
-                        error = "non_monotonic_reading"
-                    return self._verified_failure(
-                        executor, target_ml=task.target_ml, measured_ml=None, attempts=attempts,
-                        error=error, issue="reading_unavailable", last_known_ml=last_known,
-                    )
+            else:
+                return self._verified_failure(
+                    executor,
+                    target_ml=task.target_ml,
+                    measured_ml=None,
+                    attempts=attempts,
+                    error="non_monotonic_reading" if regressed
+                    else reading.reason or reading.status,
+                    issue="reading_unavailable", last_known_ml=last_known,
+                )
             if reading.status in ("above_range", "below_range"):
                 return self._verified_failure(
                     executor,
