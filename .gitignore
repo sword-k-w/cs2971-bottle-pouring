@@ -28,3 +28,4 @@ env/
 /controller/live.local.json
 /logs/live*.jsonl
 /logs/x1-*.jsonl
+/logs/*.csv

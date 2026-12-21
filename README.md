@@ -33,6 +33,8 @@ python -m unittest discover -s controller/tests -v
 
 [X1 真机总控入口](docs/live-controller.md)支持独立配置、现场模块装配、终端状态和 JSONL 实验记录。可先用 `python -m controller.run --mode live --config controller/live.example.json --color blue --target-ml 40 --check-config` 离线检查。示例未接入现场抓取模块。
 
+运行 `python -m controller.summary logs/*.jsonl` 可离线查看每轮任务的耗时、倾倒次数、液量误差和失败原因。模拟与真机、实验与正式测试分别统计。导出 CSV 和关联裁判读数见 [实验日志汇总](docs/live-controller.md#6-实验日志汇总)。
+
 启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
 
 运行 `python -m controller.examples.grasp_handoff_example` 可查看抓取后端返回的模拟观测和[抓取适配器](controller/adapters/grasp.py)生成的交接快照。加上 `--fault stale` 可验证测量数据来自旧观测时如何拒绝交接。后端接入方式见[公共接口约定](docs/interfaces.md#抓取后端接入)，控制阶段和联调清单见[共享会话与执行层交接](docs/execution-handoff.md)。
