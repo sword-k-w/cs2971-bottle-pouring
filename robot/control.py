@@ -162,10 +162,13 @@ class ControlManager:
             return ctx
 
     def check(
-        self, grant: Grant, ctx: ActionContext, device: Device, *, duration_s: float = 0,
+        self, grant: Grant, ctx: ActionContext, device: Device | None, *, duration_s: float = 0,
         submit: bool = False,
     ) -> Failure | None:
-        """Preflight by default. Submission consumes the request even on rejection."""
+        """Preflight by default. Submission consumes the request.
+
+        A console sequence reserves with no arm selected until the first POST.
+        """
         with self.lock:
             if grant is not self._grant or grant.phase not in ("grasp", "pour", "reset"):
                 return Failure("inactive_grant", "Phase no longer controls this robot")
@@ -191,6 +194,15 @@ class ControlManager:
                 raise RobotError("inactive_request")
             self._invalidate()
             self._state = "EXECUTING"
+
+    def select_arm(self, ctx: ActionContext, arm: Arm) -> None:
+        """Keep the same reservation between successive console arm jobs."""
+        with self.lock:
+            if (self._active is not ctx or self._state != "EXECUTING"
+                    or self._device not in (None, "left_arm", "right_arm")
+                    or ctx.phase not in ("grasp", "reset") or arm not in ("left", "right")):
+                raise RobotError("inactive_arm_sequence")
+            self._device = "left_arm" if arm == "left" else "right_arm"
 
     def complete(self, ctx: ActionContext) -> None:
         with self.lock:

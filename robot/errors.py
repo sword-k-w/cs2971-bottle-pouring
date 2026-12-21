@@ -17,6 +17,10 @@ class RobotTimeout(RobotError):
     """The operation exceeded its time budget."""
 
 
+class ConsoleJointConflict(RobotError):
+    """The console explicitly rejected a joint task with HTTP 409."""
+
+
 class ConnectionLost(RobotError):
     """The robot connection was lost."""
 
