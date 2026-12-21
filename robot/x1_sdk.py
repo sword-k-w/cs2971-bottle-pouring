@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
 from math import isfinite
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Literal
 
 from ._checks import finite, text
@@ -41,6 +41,18 @@ from .feedback import SensorFrame
 from .results import Device
 
 ConsoleCall = Callable[[str, str, str | None, dict[str, Any] | None], dict[str, Any]]
+
+# The console only refreshes its SDK-link flag when polled: after an idle gap
+# the first /api/status GET returns a stale connected=False and the next one
+# reports the real state (verified on the real robot, 2026-12-21). acquire()
+# rechecks at most this many times, this many seconds apart.
+_STATUS_POLL_TRIES = 5
+_STATUS_POLL_S = 1.0
+# The console's acquire handler also reads RobotStatus itself and fails with
+# "previous read still pending; no duplicate sent" while an earlier status
+# read is in flight (seen on the real robot). Retry the POST briefly.
+_ACQUIRE_TRIES = 3
+_ACQUIRE_RETRY_S = 1.0
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -58,6 +70,7 @@ class X1SdkConnection:
     def __init__(self, server: str, *, console_port: int = 8088, console: ConsoleCall | None = None,
                  sdk: Any = None, grpc: Any = None, x2robot: Any = None, cv2: Any = None,
                  numpy: Any = None, clock: Callable[[], float] = monotonic,
+                 sleep: Callable[[float], None] = sleep,
                  clock_id: str = "x1") -> None:
         text(server, "server")
         if type(console_port) is not int or console_port <= 0:
@@ -68,6 +81,7 @@ class X1SdkConnection:
         self._console_client = console
         self._clock_id = clock_id
         self._clock = clock
+        self._sleep = sleep
         self._sdk, self._grpc, self._x2robot = sdk, grpc, x2robot
         self._cv2, self._numpy = cv2, numpy
         self._channel: Any = None
@@ -214,14 +228,29 @@ class X1SdkConnection:
 
     def acquire(self, timeout_s: float) -> None:
         status = self._console("status", "GET")
-        # Mirror the team's ConsoleLease.available() preconditions.
+        # Mirror the team's ConsoleLease.available() preconditions. The
+        # console returns a stale disconnected flag after an idle gap (see
+        # _STATUS_POLL_TRIES), so recheck before trusting connected=False.
+        for _ in range(_STATUS_POLL_TRIES):
+            if status.get("connected") is True:
+                break
+            self._sleep(_STATUS_POLL_S)
+            status = self._console("status", "GET")
         if (status.get("connected") is not True or status.get("owned") is not False
                 or status.get("estopped") is not False or status.get("fault")
                 or status.get("recovery_only")
                 or (status.get("drive") or {}).get("active")
                 or (status.get("job") or {}).get("state") in ("pending", "running")):
             raise RobotError("console_unavailable")
-        result = self._console("control/acquire", "POST")
+        result: dict[str, Any] = {}
+        for attempt in range(_ACQUIRE_TRIES):
+            try:
+                result = self._console("control/acquire", "POST")
+                break
+            except RobotError:
+                if attempt + 1 >= _ACQUIRE_TRIES:
+                    raise
+                self._sleep(_ACQUIRE_RETRY_S)
         token = result.get("token")
         if not token or not isinstance(token, str):
             raise RobotError("console_lease_denied")
