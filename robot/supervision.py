@@ -84,7 +84,7 @@ class SupervisionPolicy:
 
     def accepts_idle(self, state: RobotFeedback) -> bool:
         if not self.measured_only:
-            return state.stationary
+            return state.strictly_stationary
         devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
         return state.base.is_navigating is not True and not any(d.is_moving is True for d in devices)
 

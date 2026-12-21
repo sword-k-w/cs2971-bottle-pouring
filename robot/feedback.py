@@ -125,7 +125,13 @@ class RobotFeedback:
 
     @property
     def stationary(self) -> bool:
-        """Unknown motion or navigation cannot establish a stationary start."""
+        """Only measured motion or navigation counts; unknown flags pass."""
+        devices = (*self.arms.values(), *self.grippers.values(), self.base, self.lift, self.head)
+        return self.base.is_navigating is not True and not any(d.is_moving is True for d in devices)
+
+    @property
+    def strictly_stationary(self) -> bool:
+        """Every device must report False; unknown motion or navigation blocks."""
         devices = (*self.arms.values(), *self.grippers.values(), self.base, self.lift, self.head)
         return self.base.is_navigating is False and all(d.is_moving is False for d in devices)
 

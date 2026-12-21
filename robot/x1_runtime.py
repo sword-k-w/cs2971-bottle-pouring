@@ -556,19 +556,14 @@ class _Base(_Reader[BaseState]):
 
         def run() -> tuple[RobotFeedback, BaseState]:
             start = runtime._session.sample(remaining()).base
-            if start.is_navigating is True or start.is_moving is True:
-                raise RobotError("unverified_base")
             if start.odometry is None and not runtime._policy.measured_only:
                 raise RobotError("unverified_base")
             runtime._connection.move_base(distance, angle, remaining())
             if start.odometry is None:
                 # Relative commands do not need a world pose. The blocking SDK
                 # reports completion, but no displacement can be inferred here.
-                while True:
-                    state = runtime._session.sample(remaining())
-                    if state.base.is_moving is not True:
-                        return state, state.base
-                    sleep(min(0.2, remaining()))
+                state = runtime._session.sample(remaining())
+                return state, state.base
 
             x, y, yaw = start.odometry
             target_x, target_y = x + distance * cos(yaw), y + distance * sin(yaw)
@@ -597,7 +592,9 @@ class _Base(_Reader[BaseState]):
                 error = angle - turned
                 if abs(angle) <= pi:
                     error = remainder(error, tau)
-                if (base.is_moving is not True and hypot(px - target_x, py - target_y) <= pos_tol
+                # Arrival is measured odometry only; the vendor motion flags
+                # are not trusted (see docs/x1-device.md).
+                if (hypot(px - target_x, py - target_y) <= pos_tol
                         and abs(error) <= yaw_tol):
                     return state, base
                 sleep(min(0.2, remaining()))

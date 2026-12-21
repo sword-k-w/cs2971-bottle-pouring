@@ -77,7 +77,11 @@ class DeviceTests(unittest.TestCase):
         self.fake.round_data["start"]["msg"]["motion"]["is_moving"] = True
         self.assertEqual(self.live("watch", "--seconds", ".01"), 0)
         self.assertEqual(self.fake.calls, ["connect", "read_state", "close"])
-        self.assertTrue(self.records("sample")[0]["feedback"]["base"]["is_moving"])
+        sample = self.records("sample")[0]
+        # Vendor motion flags are ignored for gating and stay unknown; the
+        # reported True is preserved as a warning (see docs/x1-device.md).
+        self.assertIsNone(sample["feedback"]["base"]["is_moving"])
+        self.assertIn("base reports is_moving (ignored)", sample["warnings"])
 
     def test_watch_reports_rejection_without_inventing_state(self):
         del self.fake.round_data["head"]

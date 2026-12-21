@@ -306,17 +306,12 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(turn.status, "SUCCEEDED")
             self.assertAlmostEqual(turn.state.odometry[2], -0.75 * pi)
 
-    def test_base_waits_for_arrival_and_end_of_motion_without_resending(self):
+    def test_base_waits_for_measured_arrival_without_resending(self):
         connection = FakeX1(make_round())
         connection.moves = False
-        motion = connection.round_data["start"]["msg"]["motion"]
 
         def advance(_):
-            if motion["is_moving"]:
-                motion["is_moving"] = False
-            else:
-                connection.round_data["odom"]["msg"] = odom_msg(x=0.999)
-                motion["is_moving"] = True
+            connection.round_data["odom"]["msg"] = odom_msg(x=0.999)
 
         with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
             robot, obs = observe(runtime)
@@ -324,7 +319,7 @@ class RuntimeTests(unittest.TestCase):
             with patch("robot.x1_runtime.sleep", side_effect=advance) as wait:
                 result = robot.base.move(0.5, context=ctx)
             self.assertEqual(result.status, "SUCCEEDED")
-            self.assertEqual(wait.call_count, 2)
+            self.assertEqual(wait.call_count, 1)
             self.assertEqual(connection.calls.count("move_base"), 1)
             self.assertEqual(result.state.odometry[0], 0.999)
 
