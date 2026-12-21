@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from ._checks import text
 from .errors import RobotError
@@ -54,6 +54,15 @@ from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdap
 # move_base    -> relative chassis command, blocking until completion
 # release      -> lease and work-mode hand-back
 # close        -> channel teardown, safe after partial setup
+
+
+@runtime_checkable
+class ArmConsoleConnection(Protocol):
+    """Optional asynchronous console jobs under the existing X1 lease."""
+
+    def arm_status(self, timeout_s: float) -> dict[str, Any]: ...
+    def submit_joints(self, side: str, positions: tuple[float, ...], speed: float,
+                      timeout_s: float) -> dict[str, Any]: ...
 
 
 class X1Connection(Protocol):

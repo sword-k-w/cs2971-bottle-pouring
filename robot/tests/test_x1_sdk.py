@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from robot.errors import RobotError
-from robot.x1_sdk import X1SdkConnection, _STATUS_POLL_TRIES
+from robot.x1_sdk import _STATUS_POLL_TRIES, X1SdkConnection
 
 
 @dataclasses.dataclass

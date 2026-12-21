@@ -6,6 +6,7 @@ teammate business logic. The real live modules plug into the same factories.
 """
 
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import atan2, cos, degrees, sin
 from uuid import uuid4
@@ -73,6 +74,7 @@ class LiveGrasp:
     """Structural live grasp: close, claim the hold, publish the synthetic report."""
 
     devices: Robot
+    after_close: Callable[[Robot], None] | None = None
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         if (robot.mode != "live" or robot.phase != "grasp"
@@ -85,6 +87,8 @@ class LiveGrasp:
         grip = self.devices.gripper.close("left", context=ctx)
         if grip.status != "SUCCEEDED" or grip.state is None or grip.state.contact == "NONE":
             return {"error": "live_close_failed"}
+        if self.after_close is not None:
+            self.after_close(self.devices)
         hold = self.devices.get_observation(required=(), timeout_s=1)
         after = self.devices.get_observation(required=("head_rgb", "head_depth"), timeout_s=1)
         report = sample_hold_report(robot.session_id, color, uuid4().hex,

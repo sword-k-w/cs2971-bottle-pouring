@@ -6,10 +6,12 @@ business modules drive the real robot through the same interfaces they use
 against the mock. Everything here is offline-verified with a fake connection;
 no SDK is imported or executed.
 
-- One action is one blocking SDK command under ``SupervisedSession.run_step``.
+- SDK actions run blocking commands under ``SupervisedSession.run_step``.
   Trajectories move point by point: each joint target is commanded, then the
   measured arrival is verified against the commanded joints before the next
   point. Cartesian paths use an injected inverse-kinematics callable.
+- Optional asynchronous arm jobs use ``X1ArmConsole`` in x1_console.py.
+  The same manager reserves the sequence through the last progress report.
 - Results follow the measured-only policy: a command that returned successfully
   and whose arrival was verified succeeds even when standstill stays unknown.
   Failures already start the session stop; they surface as ``UNKNOWN`` results

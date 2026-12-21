@@ -56,7 +56,24 @@ def build_bindings(task, progress):
 | `hold_factory(view, ready)` | 返回暂停期间的 `HoldMonitor` |
 | `reset_factory(devices, ready)` | 返回归位阶段的 `ResetController` |
 
-各工厂签名见 [live 装配](../controller/adapters/live.py)。现场模块缺失或返回的对象不符合约定时，入口会在连接前退出。当前版本不依赖正在重构的抓取代码，也不会回退到示例工厂。
+各工厂签名见 [live 装配](../controller/adapters/live.py)。现场模块缺失或返回的对象不符合约定时，入口会在连接前退出，不会回退到示例工厂。
+
+### 在同一会话中调整倒液姿态
+
+现场抓取模块可在确认持瓶后、生成交接观测前调用 [控制台适配器](../controller/adapters/console.py)。下例中的 `devices` 来自当前阶段的工厂参数，`held` 是抓取模块记录的 `HeldBottle`。该调用会执行双臂动作，仅在离线假设备上验证过。
+
+```python
+from controller.adapters.console import RuntimeConsoleAdapter
+from grab_and_move import prepare_pour_pose
+
+prepare_pour_pose(RuntimeConsoleAdapter(devices), held)
+```
+
+适配器只接受当前 X1 抓取或归位阶段的设备视图。传入主机地址会启动独立控制台会话，与总控的租约冲突。集成时总控统一申请控制权、维持心跳、停止和释放。整个双臂序列占用一次动作授权，期间其他动作和阶段切换均被拒绝。返回后应重新采集交接观测。
+
+左右臂沿用 [倒液姿态模块](../grab_and_move/README.md) 的判定。检查通过且进度达到 100% 时，即使任务仍为 `running`，左臂也立即切换至右臂，右臂立即返回。关节误差仅用于诊断。若右臂提交明确收到 HTTP 409 且原左臂任务仍在运行，模块等同一任务成功后重试一次。发送结果不明时停止且不重发。单臂超时由原模块计算，适配器另设可配置的整段监督期限 `timeout_s`，默认 180 秒，仅用于这次双臂序列。
+
+离线回归使用 `python3 -m unittest controller.tests.test_console`，也已纳入 `./scripts/check-x1`。
 
 ## 4. 现场执行
 
