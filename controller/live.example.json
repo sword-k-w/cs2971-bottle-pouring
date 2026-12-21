@@ -26,10 +26,11 @@
     "sync_tolerance_s": 0.5,
     "joint_tolerance_rad": 0.01,
     "lift_tolerance_m": 0.005,
-    "joint_lower": [-2.70, -0.002, -2.76, -1.53, -1.36, -1.71],
-    "joint_upper": [2.70, 3.36, 0.002, 1.53, 1.36, 1.71],
+    "joint_lower": [-2.792, 0.0, -2.7925, -1.57, -1.4, -1.745],
+    "joint_upper": [2.792, 3.44, 0.0, 1.57, 1.4, 1.745],
     "gripper_min_rad": -0.02,
-    "gripper_max_rad": 1.48,
-    "benign_component_faults": ["body", "left_gripper", "right_gripper"]
+    "gripper_max_rad": 1.526,
+    "benign_component_faults": ["body", "left_gripper", "right_gripper"],
+    "accepted_missing_health": ["lift"]
   }
 }

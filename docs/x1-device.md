@@ -42,7 +42,7 @@
 
 ## 现场使用
 
-真机操作需要明确授权和现场人员监督。先从 [配置模板](../controller/live.example.json) 准备 `controller/live.local.json`，核对设备地址、限位、单位和现场标定。设备调试允许 `site_module` 保持 `null`。为脚本指定装有厂商 SDK 的 Python 解释器。以下命令会访问真机，第一条只读，第二条会申请控制权。
+真机操作需要明确授权和现场人员监督。先从 [配置模板](../controller/live.example.json) 准备 `controller/live.local.json`，核对设备地址、限位、单位和现场标定。模板中的关节限位与夹爪范围已对齐控制台 URDF 真值（2026-12-21 只读实测）：关节 lower `[-2.792, 0, -2.7925, -1.57, -1.4, -1.745]`、upper `[2.792, 3.44, 0, 1.57, 1.4, 1.745]` rad；夹爪 0~1.526 rad（min 留 -0.02 容忍传感器噪声）；`accepted_missing_health` 含 `lift`（升降无 component_health 报告，实测放行为 OK）。设备调试允许 `site_module` 保持 `null`。为脚本指定装有厂商 SDK 的 Python 解释器。以下命令会访问真机，第一条只读，第二条会申请控制权。
 
 ```bash
 PYTHON=exp/.venv/bin/python ./scripts/x1 --live --config controller/live.local.json watch --seconds 10
