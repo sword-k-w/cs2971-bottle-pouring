@@ -113,8 +113,9 @@ class X1ArmConsole:
             raise RobotError("invalid_console_target")
 
         def submit() -> dict[str, Any] | ConsoleJointConflict:
+            remaining = self._runtime._action_remaining(ctx)
             try:
-                return self._connection.submit_joints(side, target, speed, self._io)
+                return self._connection.submit_joints(side, target, speed, min(remaining, self._io))
             except ConsoleJointConflict as exc:
                 # A refused request is not an ambiguous command failure. Let
                 # the caller decide whether its specific handover can retry.

@@ -11,10 +11,15 @@
 ```bash
 python -m controller.run --mode live --config controller/live.example.json \
   --color blue --target-ml 40 --check-config
-python -m unittest controller.tests.test_live_runner -v
 ```
 
 示例中 `site_module` 为 `null`，因此会显示“尚未配置”。配置格式通过只说明数值与字段可以解析。若直接用该示例启动任务，程序会在连接前退出。
+
+以下回归使用假设备、内存控制台和脚本提供的液量读数，日志写入临时目录。测试覆盖正常任务、暂停恢复、提前归位、控制权丢失，以及计算倾倒目标期间收到停止的情况。
+
+```bash
+python -m unittest -v controller.tests.test_live_runner controller.tests.test_live_recovery
+```
 
 ## 2. 准备本机配置
 
@@ -85,6 +90,17 @@ python -m controller.run --mode live --config controller/live.local.json \
 ```
 
 支持红、绿、蓝、黄四种颜色，参数分别为 `red`、`green`、`blue`、`yellow`，目标为 5～50 mL。实验场景可启用交互暂停。正式测试用 `--scenario test`，读数中断后结束本次任务。真机入口不接受模拟读数 `--readings` 或模拟抓取规划 `--gpt`，异常后不会自动重新获取控制权或重试整项任务。
+
+交互实验中，读数中断且持瓶状态核验通过后，终端会提示选择下一步。暂停期间后台仍维持租约并监督反馈。
+
+| 选择 | 行为 |
+| --- | --- |
+| 1 检查 | 复核会话与持瓶状态，保持暂停 |
+| 2 继续 | 复核后先补读，沿用已倾倒次数和上次有效读数，再决定是否继续加液 |
+| 3 收尾 | 复核后直接归位，最终液量保留为未知。归位成功时记录 `completed=true`、`goal_reached=false` |
+| 4 终止 | 请求停止，不执行归位或松爪动作 |
+
+若已停止、丢失控制权或明确失去夹持，继续和收尾均会被拒绝。停止会撤销后续动作授权，已经发出的指令是否停稳仍需单独确认。
 
 入口使用实测优先策略，运动、接触或健康未知时原样显示。终端的连接和控制权表示本地会话及心跳状态，心跳距今按上次正常返回计算。末次反馈可能早于断连或关闭，不能用旧采样确认停稳。
 
