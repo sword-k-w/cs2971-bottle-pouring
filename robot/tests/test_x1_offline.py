@@ -131,6 +131,15 @@ class AdapterLimitsTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_vendor_motion_flags_are_ignored_but_reported(self):
+        start = device(status_msg(motion={"is_moving": True, "is_navigating": True}), 99.98)
+        result = adapt(make_round(start=start))
+        self.assertTrue(result.usable)
+        self.assertIsNone(result.feedback.base.is_moving)
+        self.assertIsNone(result.feedback.base.is_navigating)
+        self.assertIn("base reports is_moving (ignored)", result.warnings)
+        self.assertIn("base reports is_navigating (ignored)", result.warnings)
+
     def test_usable_round_maps_every_field(self):
         result = adapt(make_round())
         self.assertTrue(result.usable)
@@ -151,17 +160,18 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(feedback.lift.height_m, 0.78)
         self.assertEqual(feedback.grippers["left"].opening_rad, 0.1)
         self.assertEqual(feedback.grippers["left"].contact, "UNKNOWN")
-        # Base uses measured motion and odometry with the planar yaw.
-        self.assertIs(feedback.base.is_moving, False)
-        self.assertIs(feedback.base.is_navigating, False)
+        # Vendor motion flags are not trusted for gating: the base stays
+        # unknown and only odometry anchors it (see docs/x1-device.md).
+        self.assertIsNone(feedback.base.is_moving)
+        self.assertIsNone(feedback.base.is_navigating)
         self.assertEqual(feedback.base.odometry, (0.5, 0.0, 0.0))
         # Lift health is never reported by the archive schema.
         self.assertEqual(feedback.lift.health, "UNKNOWN")
         self.assertEqual(feedback.health, "UNKNOWN")
-        # Idle device states never establish measured standstill.
+        # Unknown motion never establishes measured movement.
         self.assertIsNone(feedback.arms["left"].is_moving)
         self.assertIsNone(feedback.grippers["right"].is_moving)
-        self.assertFalse(feedback.stationary)
+        self.assertTrue(feedback.stationary)
         # Host receive time anchors the atomic joint sample.
         self.assertEqual(feedback.sampled_at_s, 100.0)
         self.assertEqual(result.time_sources["left_arm"], "host_receive")

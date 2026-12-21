@@ -402,7 +402,8 @@ class LenientPolicyTests(unittest.TestCase):
         self.unknown_state()
         with self.session as session:
             state = session.preflight()
-            self.assertFalse(state.stationary)
+            self.assertTrue(state.stationary)
+            self.assertFalse(state.strictly_stationary)
             self.assertEqual(state.grippers["left"].contact, "UNKNOWN")
         self.assertEqual(self.sdk.calls, ["connect", "close"])
 

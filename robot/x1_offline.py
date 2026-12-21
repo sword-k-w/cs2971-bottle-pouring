@@ -328,17 +328,18 @@ class X1OfflineAdapter:
         if active_errors:
             warnings.add(f"active_error_count: {active_errors}")
 
-        # Base motion flags and odometry, only from measured reports.
+        # The vendor motion flags are not trusted for gating: their scope is
+        # ambiguous (chassis versus arm state) and caused false blocks on the
+        # real robot, so the base stays unknown and a reported True is only
+        # kept as a warning. See docs/x1-device.md.
         motion = _nested(status, "motion")
-        base_moving, base_navigating = motion.get("is_moving"), motion.get("is_navigating")
+        base_moving = base_navigating = None
         for field in ("is_moving", "is_navigating"):
             motion_value = motion.get(field)
-            if motion_value is not None and type(motion_value) is not bool:
+            if motion_value is True:
+                warnings.add(f"base reports {field} (ignored)")
+            elif motion_value is not None and type(motion_value) is not bool:
                 warnings.add(f"unexpected motion.{field} value")
-                if field == "is_moving":
-                    base_moving = None
-                else:
-                    base_navigating = None
         odometry = None
         base_time = times.get("start")
         if odom is None:

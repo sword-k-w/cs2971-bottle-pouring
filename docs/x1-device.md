@@ -51,6 +51,15 @@ PYTHON=exp/.venv/bin/python ./scripts/x1 --live --config controller/live.local.j
 
 单设备动作沿用相同前缀，按现场实际参数选择一个子命令。全局选项 `--live`、`--config`、`--timeout-s` 和 `--log` 放在子命令之前。只提供配置文件时仍使用假设备。动作超时默认 15 秒。
 
+## 底盘运动标志
+
+SDK 状态里的 `motion.is_moving` 与 `motion.is_navigating` **不作为任何门禁依据**（2026-12-21 团队决定，李文桢实测反馈）：厂商未明确这两个字段描述的是底盘还是机械臂状态，真机调试中曾因误判引发阻断。公共执行层的处理：
+
+- 适配器将 `base.is_moving`、`base.is_navigating` 恒置为 `None`（未知）；厂商报 `True` 时保留为告警 `base reports is_moving (ignored)`，原始读数不丢弃。
+- 底盘到达与静止判定**只信里程计实测**（连续采样、`base_position_tolerance_m` / `base_heading_tolerance_rad` 容差）。
+- `RobotFeedback.stationary` 采用实测语义：只有实测在动或实测导航才算不静止，未知一律放行；严格语义保留在 `strictly_stationary`（模拟后端与严格监督政策使用）。
+- 任务中底盘移动阶段与机械臂阶段严格割离；底盘移动经控制台接口写死（固定路线录制回放），不走公共执行层的底盘位置控制。
+
 ## 核对日志
 
 模拟与真机默认分别追加到 `logs/x1-mock.jsonl` 和 `logs/x1-live.jsonl`。每次运行都有独立的 `run_id`，首行记录命令参数和关键配置。可为一次实验单独指定文件。

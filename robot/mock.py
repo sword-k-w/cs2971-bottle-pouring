@@ -90,7 +90,7 @@ class MockRobot:
         s = self._state
         if (arm not in ("left", "right") or s.health != "OK"
                 or s.grippers[arm].contact != "CANDIDATE"
-                or not s.stationary
+                or not s.strictly_stationary
                 or s.arms[arm].tcp_pose.quaternion_xyzw[:2] != (0, 0)):
             raise RobotError("unverified_mock_hold")
 
@@ -236,7 +236,7 @@ class MockRobot:
             try:
                 if self._state.health != "OK":
                     raise ValueError("unhealthy_robot")
-                if not self._state.stationary:
+                if not self._state.strictly_stationary:
                     raise ValueError("unverified_start")
                 candidate, feedback = plan(self._state)
                 if feedback.is_moving is not False:
@@ -377,7 +377,7 @@ class _Arm(_Sides[ArmState]):
     @staticmethod
     def _target(state: RobotFeedback, path: Trajectory) -> ArmState:
         current = state.arms[path.arm]
-        if state.health != "OK" or not state.stationary:
+        if state.health != "OK" or not state.strictly_stationary:
             raise ValueError("unverified_start")
         if isinstance(path, JointTrajectory):
             if path.points[0].positions_rad != current.positions_rad:
