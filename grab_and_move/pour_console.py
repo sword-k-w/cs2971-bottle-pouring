@@ -1,0 +1,112 @@
+"""倒液姿态专用的 8088 HTTP 客户端，无 SDK 连接。"""
+
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import logging
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+from robot.errors import RobotError
+
+
+class JointJobConflict(RobotError):
+    """The console explicitly rejected submission with HTTP 409."""
+
+
+class PourConsole:
+    def __init__(self, server: str, console_port: int | None = None):
+        address = urlsplit(server if "://" in server else "//" + server)
+        if not address.hostname or address.scheme not in ("", "http", "x2"):
+            raise ValueError("需要控制台主机名或 HOST:PORT")
+        self.host = address.hostname
+        # Accept the previous SDK CLI syntax, but never open a gRPC connection.
+        self.port = console_port if console_port is not None else (
+            8088 if address.port in (None, 50051) or address.scheme == "x2" else address.port
+        )
+        if not 1 <= self.port <= 65535:
+            raise ValueError("控制台端口无效")
+        self._token = None
+        self._next_pulse = 0.
+
+    def _call(self, path, body=None):
+        conn = HTTPConnection(self.host, self.port, timeout=1.)
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers["x-control-token"] = self._token
+        try:
+            payload = None if body is None else json.dumps(body, allow_nan=False).encode()
+            conn.request("GET" if body is None else "POST", "/api/" + path, payload, headers)
+            response = conn.getresponse()
+            if path == "joints" and response.status == 409:
+                raise JointJobConflict("控制台关节任务冲突 HTTP 409")
+            if not 200 <= response.status < 300:
+                raise RobotError(f"控制台 {path} HTTP {response.status}")
+            data = json.load(response)
+            if not isinstance(data, dict) or data.get("error") or data.get("ok") is False:
+                raise RobotError(f"控制台拒绝 {path}")
+            return data
+        finally:
+            conn.close()
+
+    def status(self):
+        # Every motion wait polls this endpoint at 0.2 s intervals.
+        if self._token and monotonic() >= self._next_pulse:
+            self._call("control/heartbeat", {})
+            self._next_pulse = monotonic() + 1.
+        status = self._call("status?page=arms")
+        if self._token and status.get("mine") is not True:
+            raise RobotError("控制台控制权已丢失")
+        if (status.get("estopped") is not False or status.get("fault")
+                or status.get("recovery_only") or (status.get("drive") or {}).get("active")):
+            raise RobotError("控制台急停、故障、恢复模式或底盘正在驾驶")
+        return status
+
+    def ready(self):
+        # A foreground arms-page query wakes idle console telemetry.
+        deadline = monotonic() + 3.
+        while True:
+            status = self.status()
+            if status.get("connected") is True and not status.get("telemetry_paused"):
+                return status
+            if monotonic() >= deadline:
+                raise RobotError("控制台未连接或遥测暂停")
+            sleep(.2)
+
+    @contextmanager
+    def control(self):
+        if self._token:
+            raise RobotError("控制台会话已启动")
+        status = self.ready()
+        if (status.get("owned") is not False
+                or (status.get("job") or {}).get("state") in ("pending", "running")):
+            raise RobotError("控制台已被占用或有未完成任务")
+        reply = self._call("control/acquire", {})
+        token = reply.get("token")
+        if not isinstance(token, str) or not token:
+            raise RobotError("未取得控制台令牌")
+        self._token = token
+        self._next_pulse = 0.
+        try:
+            if reply.get("recovery_only"):
+                raise RobotError("控制台仅允许恢复")
+            yield
+        except BaseException:
+            # Includes Ctrl+C and ambiguous POST timeouts. Never retry a motion.
+            try:
+                self._call("stop", {})
+            except Exception:
+                logging.exception("控制台停止请求失败，请现场核实")
+            raise
+        finally:
+            try:
+                self._call("control/release", {})
+            finally:
+                self._token = None
+
+    def joints(self, side, target, speed):
+        if not self._token:
+            raise RobotError("尚未取得控制台控制权")
+        reply = self._call("joints", {"side": side, "targets": [list(target)], "speed": speed})
+        job = reply.get("job", reply)
+        return reply.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
