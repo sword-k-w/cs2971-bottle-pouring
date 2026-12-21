@@ -50,7 +50,7 @@ assert runtime.stop(reason="example_complete").confirmed
 
 ## 连接、控制租约与停止的离线验证
 
-[SupervisedSession](supervision.py) 供执行层管理连接和监督线程。现阶段通过 [FakeSDK](tests/test_supervision.py) 验证，尚未接入机器人厂商 SDK 或 `controller.run`。它实现管理侧的 `RobotRuntime`，完整的 `StagedRuntime` 后端仍需提供设备接口、阶段交接和现场校验。
+[SupervisedSession](supervision.py) 供执行层管理连接和监督线程。[X1Runtime](x1_runtime.py) 提供分阶段设备接口，通过 [X1Backend](x1_backend.py) 接入厂商 SDK。离线测试使用 [FakeSDK](tests/test_supervision.py)。`controller.run` 仍只支持模拟设备。
 
 ```bash
 python3 -m unittest robot.tests.test_supervision -v
@@ -62,9 +62,11 @@ python3 -m unittest robot.tests.test_supervision -v
 4. 失去租约、关键反馈异常或动作超时会撤销授权并触发[独立停止](stopping.py)。整机停止并行收集七个设备的证据，共用一次真实单调时钟预算。底盘单独停车的记录只覆盖底盘。未收到证据时不推断停稳。重复整机停止返回同一份 `StopResult`。管理方可调用 `wait_for_stop(timeout_s)` 等待后台停止记录，等待超时返回 `None`。控制故障即使停稳也保留 `FAULT`。
 5. 正常完成所有阶段后释放租约并关闭连接。持有租约但未完成时，退出先停止。清理异常保留在 `cleanup_errors`，优先传播原故障。停止未确认且没有原异常时抛出 `StopUnconfirmed`。
 
-各超时值均由组装方显式指定，测试值仅用于离线故障注入。设备适配器必须遵守超时、支持独立停止、核实停止反馈并处理迟到调用。Python 线程无法强制终止阻塞的 SDK 调用。控制台租约、SDK 心跳退出、设备停稳判据及通信中断处置尚待现场验证。
+各超时值均由组装方显式指定，测试值仅用于离线故障注入。设备适配器必须遵守超时、支持独立停止、核实停止反馈并处理迟到调用。Python 线程无法强制终止阻塞的 SDK 调用。已在现场验证控制台租约和无心跳过期行为，部署心跳间隔、设备停稳判据及通信中断处置仍需现场核验。
 
-真机数据的健康、停稳与夹持常有未知项。默认接受条件严格；现场组装传入 `SupervisionPolicy(measured_only=True)` 后改为**实测优先**：只拦实测到的坏状态（实测导航、非当前设备的实测运动、开场实测持瓶、持瓶期实测接触丢失），未知一律放行。该政策依赖操作员在场与急停，是部署前提，不替代任何人工监督。
+现场使用 `SupervisionPolicy(measured_only=True)`，由操作员在场监督并负责紧急处置。监督会话、总控和倾倒执行器共用同一判断规则。健康、运动、导航和夹爪接触标志未知时继续执行，交接报告保留未知的底盘状态（`base_stopped=None`）。明确的设备故障、急停已激活、意外运动、导航、开场已持瓶或持瓶期间明确失去接触会阻断任务。默认严格模式仍要求明确反馈。
+
+总控可直接读 `runtime.latest_sample`，无需额外请求设备。首轮采样前为 `None`，之后每轮更新 `feedback`、`warnings` 和 `rejections`。拒收的轮次没有可用的 `feedback`。该快照只供显示，断连后应一并查看采样时间和会话状态。失联、租约失效、动作超时和缺失任务计算必需的数据仍按执行错误处理。
 
 ## 离线只读反馈适配
 
@@ -76,7 +78,7 @@ python3 -m unittest robot.tests.test_x1_offline -v
 
 ## 真机执行后端
 
-[X1Backend](x1_backend.py) 实现 `SessionBackend` 协议，是监督框架接厂商 SDK 的那一层：连接、实时反馈、控制权、心跳、独立停止与断开。反馈复用离线适配器的翻译与拒绝规则，采样时间用连接时钟的宿主接收时间；拒绝的轮次直接抛错，不拼凑状态。停止只报告诚实证据——请求未发出记为未请求，停稳确认需真机建立判据前保持未知。`X1Connection` 协议与真实 `x2robot` 调用的对应关系写在模块注释里，现场验证前只用假连接测试。现场健康政策经 `AdapterLimits` 显式配置：body 与双夹爪持续 error 用 `benign_component_faults` 放行，升降没有部件健康项用 `accepted_missing_health` 放行，原始报告均保留在告警里。`preflight()` 提供急停、活动错误、部件健康、电量与现场文件清单的离线检查。`X1Backend` 加 `SupervisionPolicy(measured_only=True)` 的完整组合见 `test_x1_backend.py` 的 live 装配测试。
+[X1Backend](x1_backend.py) 实现 `SessionBackend` 协议，是监督框架接厂商 SDK 的那一层：连接、实时反馈、控制权、心跳、独立停止与断开。反馈复用离线适配器的翻译与拒绝规则，采样时间用连接时钟的宿主接收时间；拒绝的轮次直接抛错，不拼凑状态。停止请求与停稳确认分开记录。正常交接使用当前反馈，显式调用 `base.stop()` 会请求整机停止，不能用于普通交接。`X1Connection` 协议与真实 `x2robot` 调用的对应关系写在模块注释里，现场验证前只用假连接测试。现场健康政策经 `AdapterLimits` 显式配置：body 与双夹爪持续 error 用 `benign_component_faults` 放行，升降没有部件健康项用 `accepted_missing_health` 放行，原始报告均保留在告警里。`preflight()` 提供急停、活动错误、部件健康、电量与现场文件清单的离线检查。`X1Backend` 加 `SupervisionPolicy(measured_only=True)` 的完整组合见 `test_x1_backend.py` 的 live 装配测试。
 
 ```bash
 python3 -m unittest robot.tests.test_x1_backend -v
@@ -84,7 +86,11 @@ python3 -m unittest robot.tests.test_x1_backend -v
 
 ## 真机分阶段运行时
 
-[X1Runtime](x1_runtime.py) 把 `StagedRuntime`/`Robot` 接口装到监督会话上，业务模块用与 `MockRobot` 相同的接口驱动机器人：一个动作就是一次阻塞的 SDK 命令，经 `run_step` 下发与核实。轨迹逐点执行——每点先发关节目标，再按实测关节核对到达（`arrival_tolerance_rad`），未到达即触发会话停止；笛卡尔轨迹用注入的逆运动学（现场装配传组内运动学实现）。夹爪、升降、头部、底盘各有单段命令与到达核对。观测逐路读帧，缺必需帧则整次报错。动作成功只要求"未实测到运动"，与实测优先政策一致。退出未完成的会话会停止机器人，证据未确认时抛出 `StopUnconfirmed`，总控须按现场政策处理。
+[X1Runtime](x1_runtime.py) 把 `StagedRuntime`/`Robot` 接口装到监督会话上，业务模块用与 `MockRobot` 相同的接口驱动机器人：一个动作就是一次阻塞的 SDK 命令，经 `run_step` 下发与核实。轨迹逐点执行——每点先发关节目标，再按实测关节核对到达（`arrival_tolerance_rad`），未到达即触发会话停止；笛卡尔轨迹用注入的逆运动学（现场装配传组内运动学实现）。夹爪、升降、头部、底盘各有单段命令与到达核对。观测逐路读帧，缺必需帧则整次报错。退出未完成的会话会停止机器人，证据未确认时抛出 `StopUnconfirmed`，总控须按现场政策处理。
+
+底盘平移沿起始朝向计算目标，旋转使用相对角度。每次只下发一次命令，用里程计轮询核对平面位置和朝向，实测仍在移动时继续等待。起点有里程计时，途中短暂缺测可等待恢复，超时仍未核实到位则返回 `UNKNOWN` 并停止。实测优先模式下，起点缺少里程计时，依据阻塞式 SDK 调用成功和未报告运动判定相对命令完成，无法核实实际位移。该行为和 SDK 完成语义尚待真机验证。超过半圈的转向需要足够的中间采样以判断累计转角。
+
+`X1RuntimeConfig` 的 `base_position_tolerance_m` 和 `base_heading_tolerance_rad` 默认分别为 0.01 m 和 0.01 rad，尚未现场标定。非零平移或旋转的对应容差最多为本次指令幅度的一半，避免小幅修正时把原地不动判作到达。
 
 ```bash
 python3 -m unittest robot.tests.test_x1_runtime -v
@@ -92,7 +98,9 @@ python3 -m unittest robot.tests.test_x1_runtime -v
 
 ## 厂商 SDK 包装层
 
-[X1SdkConnection](x1_sdk.py) 在真机上实现 `X1Connection` 协议：gRPC 只读状态、四路相机帧、控制台租约（HTTP acquire/heartbeat/release，默认 8088 端口）、工作模式切换与各设备命令。接口名全部来自 x2robot 1.1.2 安装包的离线自省、现场只读脚本与组员控制代码；**行为**逐条标注 `[VERIFY]`，属真机验证项（停止只有臂/头的 reset，夹爪/升降/底盘无专用停止、夹爪单位、头部角度单位、底盘相对模式等）。x2robot/grpc/cv2 全部懒加载，模块本身可离线导入；离线测试用假厂商模块钉住调用映射。未获真机授权前不得构建或执行。
+[X1SdkConnection](x1_sdk.py) 通过 gRPC 读取状态、相机帧和发送设备命令，通过控制台 HTTP 接口管理租约（默认端口 8088）。头部角度使用弧度。夹爪开度单位、底盘相对运动和释放控制权后的模式切换仍需核验。厂商依赖懒加载，离线测试只用假设备。真机操作须先获得明确授权。
+
+普通停止通过控制台 `POST /api/stop` 请求整机停止。同一租约的多个设备共享一次成功请求，失败可重试，重新获得控制权后独立发送。请求成功不代表已确认停稳。急停 `POST /api/estop` 会触发固件锁存，仅作最后手段，恢复需要现场确认整机使能。
 
 ```bash
 python3 -m unittest robot.tests.test_x1_sdk -v

@@ -151,10 +151,7 @@ class FakeGrpc(SimpleNamespace):
 
     def insecure_channel(self, endpoint, options=None):
         self.calls.append(("grpc", "insecure_channel", endpoint, options))
-        return SimpleNamespace(closed=False)
-
-    def close_channel(self, channel):
-        channel.closed = True
+        return SimpleNamespace(close=Mock())
 
 
 class FakeX2Robot(SimpleNamespace):
@@ -232,8 +229,7 @@ class SdkConnectionTests(unittest.TestCase):
         self.assertEqual(round_data["joints"]["msg"]["name"], ["left_arm_joint1"])
         self.assertIn("received", round_data["odom"])
 
-    def test_acquire_lease_and_work_mode(self) -> None:
-        console: list = []
+    def setup_modes(self) -> None:
         system = self.sdk.SystemStub(None)
         system.reply("get_model_type", SimpleNamespace(model_type="EX001"))
         system.reply("set_work_mode", FakeExecutionResult())
@@ -241,6 +237,10 @@ class SdkConnectionTests(unittest.TestCase):
         control.reply("set_manipulator_control_mode", FakeExecutionResult())
         self.sdk.SystemStub = lambda channel: system
         self.sdk.RobotControlStub = lambda channel: control
+
+    def test_acquire_lease_and_work_mode(self) -> None:
+        console: list = []
+        self.setup_modes()
         self.connection.connect(5.0)
 
         def fake_console(path, method, token, body=None):
@@ -331,6 +331,37 @@ class SdkConnectionTests(unittest.TestCase):
         # Seven-device collection triggers exactly one stop-motion request.
         self.assertEqual(console, ["stop"])
 
+    def test_stop_is_sent_again_on_each_new_lease(self) -> None:
+        stops = []
+
+        def console(path, method, token, body=None):
+            if path == "status":
+                return {"connected": True, "owned": False, "estopped": False}
+            if path == "control/acquire":
+                return {"token": "lease"}
+            if path == "stop":
+                stops.append(token)
+            return {"ok": True}
+
+        self.setup_modes()
+        self.connection._console_client = console
+        for _ in range(2):
+            self.connection.connect(3.0)
+            self.connection.acquire(3.0)
+            self.assertTrue(self.connection.stop("base", 3.0))
+            self.assertTrue(self.connection.stop("head", 3.0))
+            self.connection.release(3.0)
+            self.connection.close(3.0)
+        self.assertEqual(stops, ["lease", "lease"])
+
+    def test_failed_stop_does_not_suppress_retry(self) -> None:
+        console = Mock(side_effect=[RobotError("failed"), {"ok": True}])
+        self.connection._console_client = console
+        with self.assertRaises(RobotError):
+            self.connection.stop("base", 3.0)
+        self.assertTrue(self.connection.stop("head", 3.0))
+        self.assertEqual(console.call_count, 2)
+
     def test_emergency_maps_to_console_estop(self) -> None:
         console: list = []
 
@@ -379,6 +410,35 @@ class SdkConnectionTests(unittest.TestCase):
         self.connection._stubs["left_arm"] = arm
         with self.assertRaisesRegex(RobotError, "joint_command_rejected"):
             self.connection.move_joint("left", (0, 0, 0, 0, 0, 0), 3.0)
+
+    def test_base_mode_switch_uses_the_same_deadline_as_motion(self) -> None:
+        chassis = Mock()
+        self.connection._stubs["chassis"] = chassis
+        self.connection._clock = Mock(side_effect=[100.0, 103.0, 104.0, 105.0])
+        with self.assertRaisesRegex(RobotError, "deadline"):
+            self.connection.move_base(0.5, 0, 3.0)
+        chassis.move_to_relative_position.assert_not_called()
+        self.connection.move_base(0.5, 0, 3.0)
+        self.assertEqual(chassis.move_to_relative_position.call_args.kwargs["timeout"], 2.0)
+
+    def test_stop_during_mode_switch_blocks_base_motion(self) -> None:
+        chassis = Mock()
+        self.connection._stubs["chassis"] = chassis
+        self.connection._console_client = Mock(return_value={"ok": True})
+        chassis.set_control_mode.side_effect = lambda *a, **kw: self.connection.stop("base", 1.0)
+        with self.assertRaisesRegex(RobotError, "action_interrupted"):
+            self.connection.move_base(0.5, 0, 3.0)
+        chassis.move_to_relative_position.assert_not_called()
+
+    def test_unconfirmed_stop_also_blocks_base_motion(self) -> None:
+        chassis = Mock()
+        self.connection._stubs["chassis"] = chassis
+        self.connection._console_client = Mock(side_effect=RobotError("stop_failed"))
+        with self.assertRaisesRegex(RobotError, "stop_failed"):
+            self.connection.stop("base", 1.0)
+        with self.assertRaisesRegex(RobotError, "action_interrupted"):
+            self.connection.move_base(0.5, 0, 3.0)
+        chassis.set_control_mode.assert_not_called()
 
     def test_read_frame_rgb_and_depth(self) -> None:
         sdk = self.sdk

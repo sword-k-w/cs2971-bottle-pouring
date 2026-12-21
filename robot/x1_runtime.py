@@ -24,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from math import isfinite
+from math import cos, hypot, isfinite, pi, remainder, sin, tau
 from time import monotonic, sleep
 from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
@@ -56,7 +56,7 @@ from .supervision import SupervisedSession, SupervisionLimits, SupervisionPolicy
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
 from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase
 from .x1_backend import X1Backend, X1Connection
-from .x1_offline import AdapterLimits, PinchPose
+from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose
 
 _T = TypeVar("_T", bound=DeviceState)
 InverseKinematics = Callable[[Arm, Pose, JointPositions], JointPositions]
@@ -69,11 +69,15 @@ class X1RuntimeConfig:
     calibration_id: str
     arrival_tolerance_rad: float
     closed_opening_rad: float
+    base_position_tolerance_m: float = 0.01
+    base_heading_tolerance_rad: float = 0.01
 
     def __post_init__(self) -> None:
         text(self.calibration_id, "calibration_id")
         for name, value in (("arrival_tolerance_rad", self.arrival_tolerance_rad),
-                            ("closed_opening_rad", self.closed_opening_rad)):
+                            ("closed_opening_rad", self.closed_opening_rad),
+                            ("base_position_tolerance_m", self.base_position_tolerance_m),
+                            ("base_heading_tolerance_rad", self.base_heading_tolerance_rad)):
             if type(value) not in (float, int) or not isfinite(value) or value < 0:
                 raise ValueError(f"Expected nonnegative {name}")
 
@@ -92,6 +96,7 @@ class X1Runtime:
         self._connection = connection
         self._clock = clock
         self._config = config
+        self._policy = policy
         self._ik = ik
         self._limits = supervision_limits
         self._adapter_limits = adapter_limits
@@ -124,6 +129,11 @@ class X1Runtime:
         return self._session.motion_state
 
     @property
+    def latest_sample(self) -> OfflineFeedback | None:
+        """Last adapter report for display, including warnings and rejected rounds."""
+        return self._backend.latest_sample
+
+    @property
     def session_id(self) -> str:
         return self._session.session_id
 
@@ -150,9 +160,8 @@ class X1Runtime:
 
     def _verify_hold(self, arm: Arm) -> None:
         state = self._session.sample(self._limits.io_timeout_s)
-        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
-        if (arm not in ("left", "right") or state.grippers[arm].contact == "NONE"
-                or state.base.is_navigating is True or any(d.is_moving is True for d in devices)):
+        if (arm not in ("left", "right") or not self._policy.accepts_contact(state, arm)
+                or not self._policy.accepts_idle(state)):
             raise RobotError("unverified_hold")
 
     def handoff(self, *, arm: Arm, handoff_id: str, observation_id: str) -> ArmRobot:
@@ -508,20 +517,66 @@ class _Head(_Reader[HeadState]):
 
 class _Base(_Reader[BaseState]):
     def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
-        def run() -> tuple[RobotFeedback, BaseState]:
-            remaining = ctx.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
-            state = self._view._runtime._session.sample(min(remaining,
-                                                            self._view._runtime._limits.io_timeout_s))
-            if state.base.odometry is None or state.base.is_navigating is True \
-                    or state.base.is_moving is True:
-                raise RobotError("unverified_base")
-            self._view._runtime._connection.move_base(distance, angle, remaining)
-            return state, self._view._runtime._session.sample(
-                min(remaining, self._view._runtime._limits.io_timeout_s)).base
+        finite(distance, "distance_m")
+        finite(angle, "angle_rad")
+        runtime = self._view._runtime
 
-        return self._view._runtime._execute(self._view._grant, ctx, "base", run)
+        def remaining() -> float:
+            seconds = ctx.deadline - runtime._clock()
+            if seconds <= 0:
+                raise RobotTimeout("deadline")
+            runtime._session.check()
+            return seconds
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            start = runtime._session.sample(remaining()).base
+            if start.is_navigating is True or start.is_moving is True:
+                raise RobotError("unverified_base")
+            if start.odometry is None and not runtime._policy.measured_only:
+                raise RobotError("unverified_base")
+            runtime._connection.move_base(distance, angle, remaining())
+            if start.odometry is None:
+                # Relative commands do not need a world pose. The blocking SDK
+                # reports completion, but no displacement can be inferred here.
+                while True:
+                    state = runtime._session.sample(remaining())
+                    if state.base.is_moving is not True:
+                        return state, state.base
+                    sleep(min(0.2, remaining()))
+
+            x, y, yaw = start.odometry
+            target_x, target_y = x + distance * cos(yaw), y + distance * sin(yaw)
+            pos_tol = runtime._config.base_position_tolerance_m
+            yaw_tol = runtime._config.base_heading_tolerance_rad
+            # A small correction must still show progress from its starting pose.
+            if distance:
+                pos_tol = min(pos_tol, abs(distance) / 2)
+            if angle:
+                yaw_tol = min(yaw_tol, abs(angle) / 2)
+
+            turned = 0.0
+            while True:
+                state = runtime._session.sample(remaining())
+                base = state.base
+                if base.odometry is None:
+                    # A gap cannot contradict a previously measured miss.
+                    if not runtime._policy.measured_only:
+                        raise RobotError("unverified_base")
+                    sleep(min(0.2, remaining()))
+                    continue
+                px, py, heading = base.odometry
+                # Unwrap successive samples so a full turn needs observed motion.
+                turned += remainder(heading - yaw, tau)
+                yaw = heading
+                error = angle - turned
+                if abs(angle) <= pi:
+                    error = remainder(error, tau)
+                if (base.is_moving is not True and hypot(px - target_x, py - target_y) <= pos_tol
+                        and abs(error) <= yaw_tol):
+                    return state, base
+                sleep(min(0.2, remaining()))
+
+        return runtime._execute(self._view._grant, ctx, "base", run)
 
     def move(self, distance_m: float, *, context: ActionContext) -> ExecutionResult[BaseState]:
         return self._move(distance_m, 0, context)

@@ -5,6 +5,7 @@ from typing import TypeVar
 from robot.errors import StopUnconfirmed
 from robot.interfaces import ArmRobot, Robot, RobotView, StagedRuntime
 from robot.results import StopResult
+from robot.supervision import SupervisionPolicy
 
 from ..types import Mode, PourReady, SessionPhase, Task
 from ..validation import (
@@ -23,7 +24,7 @@ class RuntimeSession:
 
     def __init__(self, runtime: StagedRuntime, *, measured_only: bool = False) -> None:
         self._runtime = runtime
-        self._measured_only = measured_only
+        self._policy = SupervisionPolicy(measured_only=measured_only)
         self._session_id = runtime.session_id
         self._stage: StageSession | None = None
         self._task: Task | None = None
@@ -72,22 +73,14 @@ class RuntimeSession:
         validate_initial_conditions(task, initial_volume_ml)
         validate_grasp_session(self, self._session_id)
         devices = self._runtime.grasp()
-        stage = StageSession(devices)
+        stage = StageSession(devices, self._policy)
         validate_grasp_session(stage, self._session_id)
         state = devices.get_state(timeout_s=1)
-        if state.session_id != self._session_id or state.health != "OK":
+        if state.session_id != self._session_id or not self._policy.accepts_health(state):
             raise ValueError("unverified_initial_feedback")
-        if self._runtime.motion_state != "IDLE":
+        if self._runtime.motion_state != "IDLE" or not self._policy.accepts_idle(state):
             raise ValueError("stationary_robot_required")
-        if self._measured_only:
-            # Only measured bad states block; unknown standstill and contact pass.
-            all_devices = (*state.arms.values(), *state.grippers.values(), state.base,
-                           state.lift, state.head)
-            if state.base.is_navigating is True or any(d.is_moving is True for d in all_devices):
-                raise ValueError("stationary_robot_required")
-        elif not state.stationary:
-            raise ValueError("stationary_robot_required")
-        if not self._measured_only and not state.empty_grippers:
+        if not self._policy.accepts_empty(state):
             raise ValueError("empty_grippers_required")
         self._previous_observation = stage.observation_id
         self._task = task
@@ -95,7 +88,7 @@ class RuntimeSession:
         return devices
 
     def _bind(self, devices: _View, ready: PourReady, phase: SessionPhase) -> _View:
-        stage = StageSession(devices)
+        stage = StageSession(devices, self._policy)
         validate_binding(stage, ready, phase)
         self._stage = stage
         return devices
@@ -106,6 +99,8 @@ class RuntimeSession:
         validate_grasp_session(self, self._session_id)
         validate_grasp_session(self.stage, self._session_id)
         validate_handoff(self._task, ready, self.stage, self._previous_observation)
+        if ready.robot.base_stopped is None and not self._policy.measured_only:
+            raise ValueError("base_not_stopped")
         devices = self._runtime.handoff(
             arm=ready.arm, handoff_id=ready.robot.handoff_id,
             observation_id=ready.robot.observation_id,
