@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from robot.errors import RobotError
-from robot.x1_sdk import X1SdkConnection
+from robot.x1_sdk import X1SdkConnection, _STATUS_POLL_TRIES
 
 
 @dataclasses.dataclass
@@ -170,7 +170,7 @@ def build(calls, *, console=None):
     x2robot = FakeX2Robot(calls)
     return X1SdkConnection("192.168.31.125:50051", console=console, sdk=sdk, grpc=grpc,
                            x2robot=x2robot, cv2=FakeCv2(), numpy=FakeNumpy(),
-                           clock=lambda: 100.0), sdk, grpc
+                           clock=lambda: 100.0, sleep=lambda _: None), sdk, grpc
 
 
 class SdkConnectionTests(unittest.TestCase):
@@ -282,6 +282,30 @@ class SdkConnectionTests(unittest.TestCase):
         self.assertEqual([p for p, _, _, _ in console], ["status", "control/acquire",
                                                                     "control/release"])
 
+    def test_acquire_retries_failed_console_post(self) -> None:
+        console: list = []
+        self.setup_modes()
+        self.connection.connect(5.0)
+        attempts = [0]
+
+        def fake_console(path, method, token, body=None):
+            console.append(path)
+            if path == "status":
+                return {"connected": True, "owned": False, "estopped": False,
+                        "fault": None, "recovery_only": False, "drive": {"active": False},
+                        "job": {"state": "succeeded"}}
+            if path == "control/acquire":
+                if attempts[0] == 0:
+                    attempts[0] += 1
+                    raise RobotError("console_control_acquire_failed")
+                return {"token": "t1"}
+            return {"ok": True}
+
+        self.connection._console_client = fake_console
+        self.connection.acquire(5.0)
+        self.assertEqual(console, ["status", "control/acquire", "control/acquire"])
+        self.assertEqual(self.connection._token, "t1")
+
     def test_acquire_refuses_unavailable_console(self) -> None:
         console: list = []
 
@@ -292,7 +316,26 @@ class SdkConnectionTests(unittest.TestCase):
         self.connection._console_client = fake_console
         with self.assertRaisesRegex(RobotError, "console_unavailable"):
             self.connection.acquire(5.0)
-        self.assertEqual(console, ["status"])
+        self.assertEqual(console, ["status"] * (1 + _STATUS_POLL_TRIES))
+
+    def test_acquire_retries_stale_console_status(self) -> None:
+        console: list = []
+        self.setup_modes()
+        self.connection.connect(5.0)
+
+        def fake_console(path, method, token, body=None):
+            console.append(path)
+            if path == "status":
+                # The first GET after an idle gap returns the stale flag; the
+                # second reports the real link state.
+                return {"connected": len(console) > 1, "owned": False, "estopped": False,
+                        "fault": None, "recovery_only": False, "drive": {"active": False},
+                        "job": {"state": "succeeded"}}
+            return {"token": "t1"} if path == "control/acquire" else {"ok": True}
+
+        self.connection._console_client = fake_console
+        self.connection.acquire(5.0)
+        self.assertEqual(console, ["status", "status", "control/acquire"])
 
     def test_recover_falls_back_to_whole_robot_enable(self) -> None:
         console: list = []
