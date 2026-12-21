@@ -121,6 +121,15 @@ class ControlManager:
             self.require(grant)
             return self._capture_epoch == grant.epoch and self._latest == observation_id
 
+    def finish_diagnostic(self) -> None:
+        """Close an idle equipment check before any task handoff."""
+        with self.lock:
+            grant = self._grant
+            if grant.phase != "grasp" or self._state != "IDLE" or self._active is not None:
+                raise RobotError("diagnostic_not_idle")
+            self._invalidate()
+            self._grant = Grant(grant.session_id, "finished", None, None, grant.epoch + 1)
+
     def publish(self, grant: Grant) -> tuple[str, int]:
         """Publish a uniquely identified mock capture only after all data is ready."""
         with self.lock:

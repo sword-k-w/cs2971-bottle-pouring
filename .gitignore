@@ -27,3 +27,4 @@ env/
 # Local X1 deployment settings and experiment records
 /controller/live.local.json
 /logs/live*.jsonl
+/logs/x1-*.jsonl

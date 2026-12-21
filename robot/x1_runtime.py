@@ -96,12 +96,14 @@ class X1Runtime:
         self, connection: X1Connection, *, pinch_pose: PinchPose, ik: InverseKinematics,
         adapter_limits: AdapterLimits, supervision_limits: SupervisionLimits,
         policy: SupervisionPolicy, config: X1RuntimeConfig,
+        diagnostic: bool = False,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._connection = connection
         self._clock = clock
         self._config = config
         self._policy = policy
+        self._diagnostic = diagnostic
         self._ik = ik
         self._limits = supervision_limits
         self._adapter_limits = adapter_limits
@@ -213,6 +215,17 @@ class X1Runtime:
             if state.grippers[grant.arm].contact == "CANDIDATE":
                 raise RobotError("release_unconfirmed")
             self._control_manager.transfer(grant, "finished")
+
+    def finish_diagnostic(self) -> None:
+        """Release a successful unloaded device check without simulating a task."""
+        if not self._diagnostic:
+            raise RobotError("not_a_diagnostic_session")
+        state = self._session.sample(self._limits.io_timeout_s)
+        with self._control_manager.lock:
+            self._session.check()
+            if not self._policy.accepts_idle(state) or not self._policy.accepts_empty(state):
+                raise RobotError("diagnostic_not_idle")
+            self._control_manager.finish_diagnostic()
 
     def _sample(self, grant: Grant, timeout_s: float) -> RobotFeedback:
         budget(timeout_s)

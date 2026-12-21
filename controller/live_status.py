@@ -9,11 +9,13 @@ from threading import Event, Lock, Thread
 from typing import TextIO
 from uuid import uuid4
 
+from robot.supervision import SessionStatus
+from robot.x1_offline import OfflineFeedback
 from robot.x1_runtime import X1Runtime
 
 from .interfaces import VolumeReader
 from .state_machine import TaskEvent, TaskLog, TaskState
-from .types import VolumeReading
+from .types import Mode, VolumeReading
 
 
 def _show(value: object) -> str:
@@ -29,7 +31,8 @@ def _show(value: object) -> str:
 class LiveOutput:
     """Append one timeline per run, even if startup or session cleanup fails."""
 
-    def __init__(self, stream: TextIO) -> None:
+    def __init__(self, stream: TextIO, *, mode: Mode = "live") -> None:
+        self.mode = mode
         self.stream = stream
         self.run_id = uuid4().hex
         self.lock = Lock()
@@ -38,7 +41,7 @@ class LiveOutput:
 
     def emit(self, kind: str, message: str, **fields: object) -> None:
         with self.lock:
-            row = dict(mode="live", run_id=self.run_id, timestamp=datetime.now(timezone.utc).isoformat(),  # noqa: UP017 - Python 3.10
+            row = dict(mode=self.mode, run_id=self.run_id, timestamp=datetime.now(timezone.utc).isoformat(),  # noqa: UP017 - Python 3.10
                        kind=kind, **fields)
             if self.write_error is None:
                 try:
@@ -60,16 +63,20 @@ class LiveOutput:
             message = ""  # ReportingReader already printed the sample.
         self.emit("event", message, state=event.state, progress=event.progress)
 
-    def sample(self, runtime: X1Runtime, log: TaskLog) -> None:
-        status = runtime.status
+    def sample(self, runtime: X1Runtime, log: TaskLog | str) -> None:
         stop = runtime.stop_result
-        phase = log.state
-        report = runtime.latest_sample
+        self.snapshot(runtime.session_id, log if isinstance(log, str) else log.state.value,
+                      runtime.latest_sample, runtime.status, stop.reason if stop else None)
+
+    def snapshot(self, session_id: str, phase: str, report: OfflineFeedback | None,
+                 status: SessionStatus | None = None, stop_reason: str | None = None) -> None:
         state = report.feedback if report else None
         warnings = report.warnings if report else ()
         rejected = report.rejections if report else ()
-        message = (f"[{phase.value}] 连接={status.connected} 控制权={status.lease_active}"
-                   f" 心跳距今={_show(status.heartbeat_age_s)}s {status.motion} {status.device or '-'}")
+        message = f"[{phase}] 只读"
+        if status:
+            message = (f"[{phase}] 连接={status.connected} 控制权={status.lease_active}"
+                       f" 心跳距今={_show(status.heartbeat_age_s)}s {status.motion} {status.device or '-'}")
         feedback = None
         if state:
             feedback = {
@@ -80,6 +87,9 @@ class LiveOutput:
             }
             message += (f" #{state.sample_seq} {state.health} 底盘={_show(state.base.odometry)}"
                         f" 移动={_show(state.base.is_moving)} 导航={_show(state.base.is_navigating)}")
+            if not status:
+                message += (f" 升降={state.lift.height_m:.3f}m"
+                            f" 头部={_show((state.head.yaw_rad, state.head.pitch_rad))}")
             for side, arm in state.arms.items():
                 grip = state.grippers[side]
                 message += (f" {side}={_show(arm.tcp_pose.position_m)}"
@@ -90,16 +100,16 @@ class LiveOutput:
         self._last_warnings = warnings
         if (changed and warnings) or rejected:
             message += "  " + " | ".join((*warnings, *rejected))
-        elif phase == TaskState.PAUSED and status.lease_active:
+        elif phase == TaskState.PAUSED and status and status.lease_active:
             message = ""  # Keep logging without overwriting the operator prompt.
-        if stop:
-            message += f"  停止原因 {stop.reason}"
-        self.emit("sample", message, session_id=runtime.session_id, state=phase,
-                  status=asdict(status), feedback=feedback, warnings=warnings, rejections=rejected,
-                  stop_reason=stop.reason if stop else None)
+        if stop_reason:
+            message += f"  停止原因 {stop_reason}"
+        self.emit("sample", message, session_id=session_id, state=phase,
+                  status=asdict(status) if status else None, feedback=feedback,
+                  warnings=warnings, rejections=rejected, stop_reason=stop_reason)
 
     @contextmanager
-    def monitor(self, runtime: X1Runtime, log: TaskLog, interval_s: float) -> Iterator[None]:
+    def monitor(self, runtime: X1Runtime, log: TaskLog | str, interval_s: float) -> Iterator[None]:
         done = Event()
 
         def watch() -> None:
