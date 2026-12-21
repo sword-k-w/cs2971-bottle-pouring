@@ -29,6 +29,8 @@ python -m unittest discover -s controller/tests -v
 
 第一条命令预设空筒，模拟两次倾倒和一次补读。日志 `logs/controller.jsonl` 分别记录归位是否完成和液量是否达标。默认使用实验场景，加上 `--scenario test --interactive --readings disconnected` 可演练正式测试中相机断连、人工复位后重新开始的流程。更多示例见[离线总控](docs/architecture.md#离线总控)。
 
+运行 `./scripts/x1 demo` 可直接观看带心跳、动作和液量输出的假设备演示。运行 `./scripts/x1 --help` 查看单设备调试命令，`./scripts/check-x1` 执行离线回归。各命令默认不连接真机，具体示例见 [X1 设备调试](docs/x1-device.md)。
+
 [X1 真机总控入口](docs/live-controller.md)支持独立配置、现场模块装配、终端状态和 JSONL 实验记录。可先用 `python -m controller.run --mode live --config controller/live.example.json --color blue --target-ml 40 --check-config` 离线检查。示例未接入现场抓取模块。
 
 启动[手机相机桥](perception/volume/README.md)后，运行 `python -m controller.adapters.volume` 可单独读取一次液量。要将手机读数接入模拟动作流程，参见[手机读数联调](docs/architecture.md#手机读数联调)。
