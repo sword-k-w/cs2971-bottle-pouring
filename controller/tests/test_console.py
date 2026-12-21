@@ -21,7 +21,9 @@ from robot.tests.test_x1_runtime import FakeX1, build
 from robot.tests.test_x1_sdk import build as sdk_build
 
 
-class ConsoleTests(unittest.TestCase):
+class ConsoleCase(unittest.TestCase):
+    """Vendor SDK stubs and an in-memory HTTP console sharing one simulated lease."""
+
     def setUp(self):
         self.now = 100.0
         self.job = {}
@@ -38,7 +40,6 @@ class ConsoleTests(unittest.TestCase):
         sdk.SystemStub = lambda channel: system
         self.fake = FakeX1(make_round())
         self.connection.read_state = self.fake.read_state
-        self.runtime = build(self.connection)
         for target, value in (
             ("robot.x1_sdk.HTTPConnection", self.http),
             ("grab_and_move.pour_console.HTTPConnection", Mock(side_effect=AssertionError)),
@@ -121,6 +122,18 @@ class ConsoleTests(unittest.TestCase):
         self.hook(data)
         return data
 
+    def use_fake_devices(self):
+        self.fake.round_data = upright_round()
+        self.connection.read_frame = self.fake.read_frame
+        self.connection.move_joint = self.fake.move_joint
+        self.connection.set_gripper = self.fake.set_gripper
+
+
+class ConsoleTests(ConsoleCase):
+    def setUp(self):
+        super().setUp()
+        self.runtime = build(self.connection)
+
     def prepare(self):
         held = HeldBottle(self.runtime.session_id, "blue", "left", (0, 0, 0), 0.5)
         prepare_pour_pose(RuntimeConsoleAdapter(self.runtime.grasp()), held)
@@ -135,10 +148,7 @@ class ConsoleTests(unittest.TestCase):
         self.runtime.finish()
 
     def test_task_switches_from_console_to_sdk_and_reset_with_one_lease(self):
-        self.fake.round_data = upright_round()
-        self.connection.read_frame = self.fake.read_frame
-        self.connection.move_joint = self.fake.move_joint
-        self.connection.set_gripper = self.fake.set_gripper
+        self.use_fake_devices()
 
         def prepare(devices):
             self.assertIn("set_gripper:left", self.fake.calls)

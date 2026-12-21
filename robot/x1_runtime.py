@@ -296,19 +296,31 @@ class X1Runtime:
             control.complete(context)
         return ExecutionResult[_T](rid, "SUCCEEDED", device_state, self._clock() - started)
 
+    def _action_remaining(self, context: ActionContext) -> float:
+        """Recheck the worker's authority after IK, blocking calls and polling waits.
+
+        A stop wakes the run_step caller immediately. Its worker can still be
+        computing a target or waiting for a response from an earlier segment.
+        """
+        control = self._control_manager
+        with control.lock:
+            if control.active is not context or control.motion_state != "EXECUTING":
+                raise RobotError("action_interrupted")
+            remaining = context.deadline - self._clock()
+            if remaining <= 0:
+                raise RobotTimeout("deadline")
+            self._session.check()
+            return remaining
+
     def _run_joint_segment(
         self, side: Arm, target: JointPositions, context: ActionContext,
     ) -> RobotFeedback:
-        remaining = context.deadline - self._clock()
-        if remaining <= 0:
-            raise RobotTimeout("deadline")
+        remaining = self._action_remaining(context)
         self._connection.move_joint(side, target, min(remaining, self._limits.io_timeout_s))
         # Real arms settle after the command; poll measured joints until the
         # target is reached or the request deadline expires.
         while True:
-            remaining = context.deadline - self._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._action_remaining(context)
             state = self._session.sample(min(remaining, self._limits.io_timeout_s))
             reached = state.arms[side].positions_rad
             if all(abs(a - b) <= self._config.arrival_tolerance_rad
@@ -319,7 +331,7 @@ class X1Runtime:
     def _run_trajectory(
         self, grant: Grant, context: ActionContext, trajectory: Trajectory,
     ) -> tuple[RobotFeedback, int]:
-        state = self._session.sample(self._limits.io_timeout_s)
+        state = self._session.sample(min(self._action_remaining(context), self._limits.io_timeout_s))
         current = state.arms[trajectory.arm].positions_rad
         last = 0
         points = cast(tuple[JointPoint | CartesianPoint, ...], trajectory.points)
@@ -481,9 +493,7 @@ class _Arm(_Sides[ArmState]):
 class _Gripper(_Sides[GripperState]):
     def _move(self, arm: Arm, opening: float, ctx: ActionContext) -> ExecutionResult[GripperState]:
         def run() -> tuple[RobotFeedback, GripperState]:
-            remaining = ctx.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(ctx)
             self._view._runtime._connection.set_gripper(arm, opening, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))
@@ -509,9 +519,7 @@ class _Lift(_Reader[LiftState]):
         finite(height_m, "height_m")
 
         def run() -> tuple[RobotFeedback, LiftState]:
-            remaining = context.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(context)
             self._view._runtime._connection.set_lift(height_m, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))
@@ -528,9 +536,7 @@ class _Head(_Reader[HeadState]):
         finite(pitch_rad, "pitch_rad")
 
         def run() -> tuple[RobotFeedback, HeadState]:
-            remaining = context.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(context)
             self._view._runtime._connection.set_head(yaw_rad, pitch_rad, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))

@@ -202,6 +202,21 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(connection.calls.count("move_joint:left"), 2)
             self.assertEqual(result.state.positions_rad, shift(LEFT_POSITIONS, 0.1))
 
+    def test_stop_during_first_segment_prevents_second_command(self):
+        connection = FakeX1(make_round())
+        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=10)
+            path = JointTrajectory("left", (JointPoint(0, LEFT_POSITIONS), JointPoint(1, TARGET),
+                                            JointPoint(2, shift(LEFT_POSITIONS, 0.1))))
+            connection.command_hook.side_effect = lambda *_: runtime.stop(reason="operator_stop")
+            result = robot.arm.execute_trajectory(path, context=ctx)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertEqual(runtime.phase, "stopped")
+            # Drain the single SDK worker before closing the fake connection.
+            runtime._pool.submit(lambda: None).result(timeout=1)
+            self.assertEqual(connection.calls.count("move_joint:left"), 1)
+
     def test_cartesian_trajectory_uses_ik(self):
         connection = FakeX1(make_round())
         with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
