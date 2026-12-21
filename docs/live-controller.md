@@ -115,3 +115,27 @@ python -m controller.run --mode live --config controller/live.local.json \
 - `result` 分别记录归位完成、液量达标、失败阶段、停止证据与运行时错误。即使退出时抛出 `StopUnconfirmed`，原始任务错误仍会保留。
 
 退出码 0 表示离线配置检查通过，或实际任务成功且日志写入正常。1 表示任务、运行时或记录失败，2 表示参数或配置有误。
+
+## 6. 实验日志汇总
+
+在仓库根目录运行。汇总只读取本地文件，无需现场配置、机器人或相机服务。第一条命令使用默认任务日志 `logs/live.jsonl`。第二条读取多个日志，按运行模式和场景分组，并将每轮结果写入新文件。
+
+```bash
+python3 -m controller.summary
+python3 -m controller.summary logs/*.jsonl --csv logs/runs.csv
+```
+
+每个 `run_id` 占一行，普通模拟总控的单行结果使用 `session_id`。相同记录只计一次，编号相同但内容冲突时中止。设备调试中的 `demo` 计入模拟任务，单设备动作、只读观测和租约验证不参与统计。损坏的 JSON 行会提示文件和行号。仅有任务开始记录时标为“缺结果”，不参与程序成功比例或均值计算。
+
+- `elapsed_s` 为起止时间差，包含暂停等待。没有起止时间时留空。单行模拟日志采用首尾事件时间。
+- `attempts` 统计倾倒，补读不增加次数。`pauses` 只统计进入暂停状态的次数。
+- `measured_ml` 取最终程序读数，读数未知时留空，保留此前读数的任务也遵守这条规则。`relative_error_pct` 为液量差绝对值除以目标液量再乘 100。组均值只使用有最终读数的轮次。
+- `success`、`completed`、`goal_reached` 分别表示程序成功、归位完成、程序判定液量达标。失败阶段、任务原因、停止证据和运行时错误分列保留。
+
+如有裁判实测值，可在导出的表中填写真机任务的 `judge_ml` 列，保留完整 `run_id`，另存为 UTF-8 CSV。也可以单独准备仅含 `run_id,judge_ml` 两列的文件。空读数跳过，模拟任务、找不到对应任务或同一轮有多条读数时拒绝关联。
+
+```bash
+python3 -m controller.summary logs/*.jsonl --judge-csv logs/judges.csv --csv logs/review.csv
+```
+
+`judge_error_pct` 单独计算裁判读数的相对误差。裁判读数不会覆盖程序结果，工具不自动判分。导出不会覆盖已有文件。`logs/` 下的 CSV 仅用于本地记录。

@@ -15,6 +15,7 @@ from controller.adapters.live import build_live_controller
 from controller.live_runner import LiveBindings
 from controller.live_status import LiveOutput
 from controller.run import main
+from controller.summary import summarize
 from controller.tests.test_live import (
     LiveGrasp,
     LiveHoldMonitor,
@@ -173,6 +174,23 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertTrue(result["completed"])
         self.assertTrue(result["goal_reached"])
         self.assertIn("release failed", result["runtime_error"])
+
+    def test_summary_tracks_success_and_disconnect_in_one_live_log(self):
+        self.assertEqual(self.invoke(), 0)
+        self.read.return_value = VolumeReading("error", reason="camera_disconnected")
+        self.assertEqual(self.invoke("--scenario", "test"), 1)
+        runs = {row.scenario: row for row in summarize([self.log])}
+        self.assertEqual(set(runs), {"experiment", "test"})
+        success, failure = runs["experiment"], runs["test"]
+        self.assertTrue(success.completed)
+        self.assertEqual(success.measured_ml, 40)
+        self.assertIsNone(success.judge_ml)
+        self.assertFalse(failure.completed)
+        self.assertIsNone(failure.relative_error_pct)
+        self.assertEqual(failure.failed_at, "POURING")
+        self.assertEqual(failure.stop_reason, "camera_disconnected")
+        self.assertFalse(failure.stop_confirmed)
+        self.assertIn("StopUnconfirmed", failure.runtime_error)
 
     def test_connect_failure_and_keyboard_interrupt_log_distinct_runs(self):
         self.connection.connect_hook.side_effect = [OSError("offline"), KeyboardInterrupt()]
