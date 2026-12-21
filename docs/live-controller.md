@@ -1,0 +1,82 @@
+# X1 真机总控入口
+
+`python -m controller.run` 默认使用模拟设备。显式选择 `--mode live` 后，入口使用公共 `X1Runtime`、现场业务模块和 HTTP 液量读数。每次调用只执行一项任务。当前已用假设备验证总控链路，现场运动学、抓取、持瓶监测和归位仍待接入。
+
+## 1. 离线检查
+
+在仓库根目录使用 Python 3.10 或更高版本。以下命令只解析任务参数与 JSON 配置，不加载现场模块，不创建 SDK 连接，不请求相机桥，也不写实验日志。
+
+```bash
+python -m controller.run --mode live --config controller/live.example.json \
+  --color blue --target-ml 40 --check-config
+python -m unittest controller.tests.test_live_runner -v
+```
+
+示例中 `site_module` 为 `null`，因此会显示“尚未配置”。配置格式通过只说明数值与字段可以解析。若直接用该示例启动任务，程序会在连接前退出。
+
+## 2. 准备本机配置
+
+复制 [live.example.json](../controller/live.example.json) 到 `controller/live.local.json`。本机配置和默认输出路径均已加入 Git 忽略列表。示例中的主机名、端口、标定编号、闭爪开度、关节限位和时间参数需要按现场条件核对。
+
+| 配置 | 用途 |
+| --- | --- |
+| `server`、`console_port` | X1 SDK 的 `主机:端口` 和控制台 HTTP 端口。控制台默认使用 8088 |
+| `site_module` | 可信的本地 Python 模块名，例如 `local_x1`。实际运行时会执行模块代码 |
+| `volume_url`、`read_timeout_s` | 相机桥的 HTTP `/read` 地址与超时。命令行 `--volume-url`、`--read-timeout-s` 可分别覆盖 |
+| `status_interval_s` | 终端与日志的状态采样间隔，示例为 1 秒。读取后台缓存，不增加 SDK 请求 |
+| `settle_s`、`max_attempts` | 回正后等待读数的秒数和最多倾倒次数 |
+| `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
+| `supervision` | 心跳、租约、后台采样和通信时限，见 [SupervisionLimits](../robot/supervision.py) |
+| `adapter` | 关节和夹爪范围、测量容差与已知良性告警，见 [AdapterLimits](../robot/x1_offline.py) |
+
+## 3. 现场模块接口
+
+现场模块导出 `build_bindings(task, progress)`，每轮创建一次。以下是调用约定，函数名应替换为现场实现。该函数只负责装配，设备连接及控制权由总控管理。业务模块在任务执行阶段才调用 `progress("...")` 上报进度。
+
+```python
+from controller.live_runner import LiveBindings
+
+def build_bindings(task, progress):
+    return LiveBindings(
+        pinch_pose=pinch_pose,
+        ik=solve_ik,
+        grasp_factory=make_grasp,
+        hold_factory=make_hold_monitor,
+        reset_factory=make_reset,
+    )
+```
+
+| 接口 | 输入与输出 |
+| --- | --- |
+| `pinch_pose(side, q, lift_m)` | 返回夹持中心位置和 xyzw 四元数，坐标系为 `chassis_base_link` |
+| `ik(side, pose, seed)` | 返回六个关节目标角，单位为弧度 |
+| `grasp_factory(devices)` | 返回本阶段的 `GraspAdapter` |
+| `hold_factory(view, ready)` | 返回暂停期间的 `HoldMonitor` |
+| `reset_factory(devices, ready)` | 返回归位阶段的 `ResetController` |
+
+各工厂签名见 [live 装配](../controller/adapters/live.py)。现场模块缺失或返回的对象不符合约定时，入口会在连接前退出。当前版本不依赖正在重构的抓取代码，也不会回退到示例工厂。
+
+## 4. 现场执行
+
+仅在获得真机授权、操作员在场且量筒已确认清空后使用。初始液量按 0 mL 记录。下方命令会尝试获取控制权并执行动作。
+
+```bash
+python -m controller.run --mode live --config controller/live.local.json \
+  --color blue --target-ml 40 --scenario experiment --interactive
+```
+
+支持红、绿、蓝、黄四种颜色，参数分别为 `red`、`green`、`blue`、`yellow`，目标为 5～50 mL。实验场景可启用交互暂停。正式测试用 `--scenario test`，读数中断后结束本次任务。真机入口不接受模拟读数 `--readings` 或模拟抓取规划 `--gpt`，异常后不会自动重新获取控制权或重试整项任务。
+
+入口使用实测优先策略，运动、接触或健康未知时原样显示。终端的连接和控制权表示本地会话及心跳状态，心跳距今按上次正常返回计算。末次反馈可能早于断连或关闭，不能用旧采样确认停稳。
+
+## 5. 实验记录
+
+默认追加到 `logs/live.jsonl`，可用 `--log` 指定独立文件。每行含 UTC 时间、`run_id`、`mode` 和 `kind`。首行记录参数与标定编号，设备会话建立后可按 `session_id` 关联采样和结果。
+
+- `start` 记录任务、场景和生效参数。日志无法打开时不会连接设备。
+- `event` 记录阶段、动作进度、倾倒次数与目标角度。`idle` 记录原有的进展超时提醒。
+- `sample` 记录连接、控制权、心跳、当前设备、请求编号、双臂、夹爪、底盘、头部、升降及告警。终端用 `?` 表示缺测，JSON 保留 `null` 或 `UNKNOWN`。
+- `reading` 每次实际读取一行，包含目标、读数、状态与原因。补读不增加倾倒次数。
+- `result` 分别记录归位完成、液量达标、失败阶段、停止证据与运行时错误。即使退出时抛出 `StopUnconfirmed`，原始任务错误仍会保留。
+
+退出码 0 表示离线配置检查通过，或实际任务成功且日志写入正常。1 表示任务、运行时或记录失败，2 表示参数或配置有误。

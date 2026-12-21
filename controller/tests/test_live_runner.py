@@ -1,0 +1,195 @@
+"""Run the live CLI through FakeX1 without a vendor SDK, hardware or network."""
+
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from controller.adapters.grasp import GraspAdapter
+from controller.adapters.live import build_live_controller
+from controller.live_runner import LiveBindings
+from controller.live_status import LiveOutput
+from controller.run import main
+from controller.tests.test_live import (
+    LiveGrasp,
+    LiveHoldMonitor,
+    LiveReset,
+    fake_fk,
+    fake_ik,
+    upright_round,
+)
+from controller.types import VolumeReading
+from robot.tests.test_x1_runtime import FakeX1
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "live.example.json"
+
+
+def fake_build(*args, **kwargs):
+    return build_live_controller(*args, **kwargs, clock=lambda: 101.0, sleep_fn=lambda _: None)
+
+
+class LiveRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.log = Path(temp.name) / "logs" / "live.jsonl"
+        self.site = Path(temp.name) / "site.json"
+        self.config = json.loads(EXAMPLE.read_text())
+        self.config["site_module"] = "local_x1"
+        self.args = ["--color", "blue", "--target-ml", "40", "--mode", "live",
+                     "--config", str(self.site), "--log", str(self.log)]
+        self.connection = FakeX1(upright_round())
+        self.stdout = StringIO()
+        self.stderr = StringIO()
+        self.bindings = LiveBindings(fake_fk, fake_ik, lambda d: GraspAdapter(LiveGrasp(d)),
+                                     LiveHoldMonitor, LiveReset)
+        self.module = SimpleNamespace(build_bindings=Mock(return_value=self.bindings))
+        self.sdk = Mock(return_value=self.connection)
+        self.load = Mock(return_value=self.module)
+        self.read = Mock(return_value=VolumeReading("ok", 40))
+
+    def invoke(self, *args):
+        self.site.write_text(json.dumps(self.config))
+        with redirect_stdout(self.stdout), redirect_stderr(self.stderr), \
+                patch("controller.live_runner.X1SdkConnection", self.sdk), \
+                patch("controller.live_runner.import_module", self.load), \
+                patch("controller.live_runner.build_live_controller", side_effect=fake_build), \
+                patch("controller.adapters.volume.HttpVolumeReader.read", self.read):
+            return main([*self.args, *args])
+
+    def rows(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_offline_check_never_loads_site_or_connects(self):
+        self.assertEqual(self.invoke("--check-config"), 0)
+        self.config["site_module"] = None
+        self.assertEqual(self.invoke("--check-config"), 0)
+        self.assertIn("尚未配置", self.stdout.getvalue())
+        with self.assertRaises(SystemExit):
+            self.invoke()
+        self.load.assert_not_called()
+        self.sdk.assert_not_called()
+        self.read.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_invalid_settings_fail_before_site_import(self):
+        for changes, extra in (
+            ({"console_port": -1}, []), ({"server": "http://device:1234"}, []),
+            ({"status_interval_s": 0}, []), ({"max_attempts": True}, []),
+            ({"volume_url": "not-http"}, []), ({"supervision": {}}, []),
+            ({"unexpected": True}, []), ({}, ["--gpt"]), ({}, ["--readings", "40"]),
+            ({}, ["--target-ml", "51"]), ({}, ["--mode", "mock"]),
+        ):
+            with self.subTest(changes=changes, extra=extra), patch.dict(self.config, changes), \
+                    self.assertRaises(SystemExit) as exc:
+                self.invoke(*extra)
+            self.assertEqual(exc.exception.code, 2)
+        self.sdk.assert_not_called()
+        self.load.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_missing_bindings_never_acquire_or_fall_back_to_mock(self):
+        self.module.build_bindings.return_value = None
+        self.assertEqual(self.invoke(), 1)
+        self.sdk.assert_not_called()
+        self.assertIn("LiveBindings", self.rows()[-1]["runtime_error"])
+
+    def test_full_task_logs_device_feedback_and_distinguishes_rereads(self):
+        self.read.side_effect = [VolumeReading("ok", 28), VolumeReading("unreadable"),
+                                 VolumeReading("ok", 40)]
+        self.assertEqual(self.invoke(), 0, self.stdout.getvalue())
+        self.load.assert_called_once_with("local_x1")
+        self.sdk.assert_called_once_with(self.config["server"], console_port=8088)
+        self.assertEqual(self.connection.calls[-2:], ["release", "close"])
+        rows = self.rows()
+        self.assertEqual(len({r["run_id"] for r in rows}), 1)
+        self.assertTrue(all(r["mode"] == "live" for r in rows))
+        samples = [r for r in rows if r["kind"] == "sample"]
+        self.assertTrue(samples[0]["status"]["lease_active"])
+        self.assertIsNotNone(samples[0]["status"]["heartbeat_age_s"])
+        self.assertEqual(samples[0]["feedback"]["grippers"]["left"]["contact"], "UNKNOWN")
+        self.assertFalse(samples[-1]["status"]["connected"])
+        self.assertEqual([r["volume_ml"] for r in rows if r["kind"] == "reading"], [28, None, 40])
+        self.assertEqual(rows[-1]["kind"], "result")
+        self.assertTrue(rows[-1]["success"])
+        self.assertEqual(rows[-1]["pour"]["attempts"], 2)
+        self.assertIn("pour attempt=2", self.stdout.getvalue())
+        self.assertIn("40 / 40 mL", self.stdout.getvalue())
+
+    def test_periodic_snapshot_during_action_uses_cached_feedback(self):
+        self.config["status_interval_s"] = .01
+        sampled = Event()
+        original = LiveOutput.sample
+
+        def inspect(output, runtime, log):
+            before = self.connection.calls.count("read_state")
+            original(output, runtime, log)
+            if runtime.status.device == "left_gripper" and not sampled.is_set():
+                self.assertEqual(self.connection.calls.count("read_state"), before)
+                sampled.set()
+
+        def wait_for_sample(*args):
+            self.assertTrue(sampled.wait(1))
+
+        self.connection.command_hook.side_effect = wait_for_sample
+        with patch.object(LiveOutput, "sample", inspect):
+            self.assertEqual(self.invoke(), 0, self.stdout.getvalue())
+        self.assertTrue(sampled.is_set())
+        self.assertTrue(any(r["status"]["device"] == "left_gripper" and r["status"]["request_id"]
+                            for r in self.rows() if r["kind"] == "sample"))
+
+    def test_explicit_device_fault_never_acquires(self):
+        self.connection.round_data["start"]["msg"]["safety"]["emergency_stop_active"] = True
+        self.assertEqual(self.invoke(), 1)
+        self.assertNotIn("acquire", self.connection.calls)
+        self.assertIn("emergency_stop_active", self.rows()[-2]["warnings"])
+        self.assertEqual(self.rows()[-2]["feedback"]["health"], "FAULT")
+        self.assertIn("unverified_feedback", self.rows()[-1]["runtime_error"])
+
+    def test_disconnect_keeps_original_error_and_unconfirmed_stop(self):
+        self.read.return_value = VolumeReading("error", reason="camera_disconnected")
+        self.assertEqual(self.invoke("--scenario", "test"), 1)
+        self.read.assert_called_once()
+        result = self.rows()[-1]
+        self.assertFalse(result["success"])
+        self.assertFalse(result["stop"]["confirmed"])
+        self.assertIn("StopUnconfirmed", result["runtime_error"])
+        self.assertEqual(result["failed_at"], "POURING")
+        self.assertEqual(result["error"], "camera_disconnected")
+        self.assertEqual(self.connection.calls.count("acquire"), 1)
+        self.assertEqual(self.connection.calls[-2:], ["release", "close"])
+
+    def test_release_error_does_not_erase_completed_task(self):
+        self.connection.release_hook.side_effect = OSError("release failed")
+        self.assertEqual(self.invoke(), 1)
+        result = self.rows()[-1]
+        self.assertEqual(self.connection.calls[-1], "close")
+        self.assertFalse(result["success"])
+        self.assertTrue(result["completed"])
+        self.assertTrue(result["goal_reached"])
+        self.assertIn("release failed", result["runtime_error"])
+
+    def test_connect_failure_and_keyboard_interrupt_log_distinct_runs(self):
+        self.connection.connect_hook.side_effect = [OSError("offline"), KeyboardInterrupt()]
+        for _ in range(2):
+            self.assertEqual(self.invoke(), 1)
+        results = [r for r in self.rows() if r["kind"] == "result"]
+        self.assertNotEqual(results[0]["run_id"], results[1]["run_id"])
+        self.assertIn("offline", results[0]["runtime_error"])
+        self.assertIn("KeyboardInterrupt", results[1]["runtime_error"])
+        self.assertEqual(self.connection.calls, ["connect", "close"] * 2)
+
+    def test_no_control_when_log_cannot_be_opened(self):
+        self.log.mkdir(parents=True)
+        self.assertEqual(self.invoke(), 1)
+        self.sdk.assert_not_called()
+        self.assertIn("无法写入", self.stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

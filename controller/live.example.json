@@ -1,0 +1,35 @@
+{
+  "server": "robot.example.invalid:50051",
+  "console_port": 8088,
+  "site_module": null,
+  "volume_url": "http://127.0.0.1:8444/read",
+  "read_timeout_s": 15,
+  "settle_s": 2,
+  "max_attempts": 20,
+  "status_interval_s": 1,
+  "runtime": {
+    "calibration_id": "example-only",
+    "arrival_tolerance_rad": 0.01,
+    "closed_opening_rad": 0.0,
+    "base_position_tolerance_m": 0.01,
+    "base_heading_tolerance_rad": 0.01
+  },
+  "supervision": {
+    "heartbeat_s": 3,
+    "lease_timeout_s": 10,
+    "sample_s": 0.25,
+    "feedback_timeout_s": 3,
+    "stop_timeout_s": 3,
+    "io_timeout_s": 2
+  },
+  "adapter": {
+    "sync_tolerance_s": 0.5,
+    "joint_tolerance_rad": 0.01,
+    "lift_tolerance_m": 0.005,
+    "joint_lower": [-2.70, -0.002, -2.76, -1.53, -1.36, -1.71],
+    "joint_upper": [2.70, 3.36, 0.002, 1.53, 1.36, 1.71],
+    "gripper_min_rad": -0.02,
+    "gripper_max_rad": 1.48,
+    "benign_component_faults": ["body", "left_gripper", "right_gripper"]
+  }
+}

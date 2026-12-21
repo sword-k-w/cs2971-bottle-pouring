@@ -1,0 +1,184 @@
+"""One operator-supervised X1 task with site-owned kinematics and transfer hooks."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from importlib import import_module
+from math import isfinite
+from pathlib import Path
+from threading import TIMEOUT_MAX
+from urllib.parse import urlsplit
+
+from robot.supervision import SupervisionLimits, SupervisionPolicy
+from robot.x1_offline import AdapterLimits, PinchPose
+from robot.x1_runtime import InverseKinematics, X1Runtime, X1RuntimeConfig
+from robot.x1_sdk import X1SdkConnection
+
+from .adapters.live import (
+    GraspFactory,
+    HoldFactory,
+    ResetFactory,
+    build_live_controller,
+)
+from .interfaces import VolumeReader
+from .live_status import LiveOutput, ReportingReader
+from .monitor import monitor_progress
+from .records import result_record, stop_record
+from .state_machine import Operator, TaskLog, TaskResult
+from .types import Scenario, Task
+
+
+@dataclass(frozen=True)
+class LiveBindings:
+    """Return from the trusted local site's build_bindings(task, progress) function."""
+
+    pinch_pose: PinchPose
+    ik: InverseKinematics
+    grasp_factory: GraspFactory
+    hold_factory: HoldFactory
+    reset_factory: ResetFactory
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if not callable(value):
+                raise TypeError(f"Missing callable {name}")
+
+
+@dataclass(frozen=True)
+class LiveConfig:
+    server: str
+    console_port: int
+    site_module: str | None
+    volume_url: str
+    read_timeout_s: float
+    settle_s: float
+    max_attempts: int
+    status_interval_s: float
+    runtime: X1RuntimeConfig
+    supervision: SupervisionLimits
+    adapter: AdapterLimits
+
+    @classmethod
+    def load(cls, path: Path) -> LiveConfig:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("Expected a JSON object")
+        for key in ("runtime", "supervision", "adapter"):
+            if not isinstance(data.get(key), dict):
+                raise TypeError(f"Missing JSON object {key}")
+        adapter = data.pop("adapter")
+        for key in ("joint_lower", "joint_upper", "benign_component_faults", "accepted_missing_health"):
+            if isinstance(adapter.get(key), list):
+                adapter[key] = tuple(adapter[key])
+        return cls(runtime=X1RuntimeConfig(**data.pop("runtime")),
+                   supervision=SupervisionLimits(**data.pop("supervision")),
+                   adapter=AdapterLimits(**adapter), **data)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.server, str) or not isinstance(self.volume_url, str):
+            raise TypeError("Expected server and volume_url strings")
+        server = urlsplit("x2://" + self.server.removeprefix("x2://"))
+        if (not server.hostname or not server.port or server.username is not None
+                or server.path or server.query or server.fragment or ":" in server.hostname
+                or any(c.isspace() for c in self.server)):
+            raise ValueError("Expected server host:port")
+        if type(self.console_port) is not int or not 1 <= self.console_port <= 65535:
+            raise ValueError("Invalid console_port")
+        if self.site_module is not None and (not isinstance(self.site_module, str)
+                or not all(part.isidentifier() for part in self.site_module.split("."))):
+            raise ValueError("Invalid site_module")
+        if type(self.max_attempts) is not int or self.max_attempts < 1:
+            raise ValueError("Invalid max_attempts")
+        for key in ("status_interval_s", "read_timeout_s", "settle_s"):
+            value = getattr(self, key)
+            if (type(value) not in (int, float) or not 0 <= value <= TIMEOUT_MAX
+                    or (key != "settle_s" and value == 0)):
+                raise ValueError(f"Invalid {key}")
+        low, high = self.adapter.gripper_min_rad, self.adapter.gripper_max_rad
+        if (any(lo >= hi for lo, hi in zip(self.adapter.joint_lower, self.adapter.joint_upper))
+                or not all(type(x) in (int, float) and isfinite(x) for x in (low, high))
+                or not low <= self.runtime.closed_opening_rad <= high):
+            raise ValueError("Invalid joint or gripper limits")
+
+
+def _bindings(module: str | None, task: Task, progress: Callable[[str], None]) -> LiveBindings:
+    if not module:
+        raise ValueError("Missing site_module")
+    bindings = import_module(module).build_bindings(task, progress)
+    if not isinstance(bindings, LiveBindings):
+        raise TypeError("Expected build_bindings() to return LiveBindings")
+    return bindings
+
+
+def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: Scenario,
+             operator: Operator | None, path: Path, warn_s: float, check_s: float) -> int:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            output = LiveOutput(stream)
+            output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
+                        task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
+                        site_module=config.site_module, measured_only=True, settle_s=config.settle_s,
+                        max_attempts=config.max_attempts, status_interval_s=config.status_interval_s,
+                        supervision=asdict(config.supervision),
+                        runtime=asdict(config.runtime), adapter=asdict(config.adapter))
+            if output.write_error:
+                return 1
+            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s)
+    except OSError as exc:
+        print(f"无法写入实验日志 {exc}", file=sys.stderr)
+        return 1
+
+
+def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveOutput,
+             scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float) -> int:
+    log = TaskLog(on_event=output.event)
+    runtime: X1Runtime | None = None
+    result: TaskResult | None = None
+    error = None
+    try:
+        hooks = _bindings(config.site_module, task, log.progress)
+        runtime, controller = build_live_controller(
+            X1SdkConnection(config.server, console_port=config.console_port),
+            pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,
+            supervision_limits=config.supervision, policy=SupervisionPolicy(measured_only=True),
+            config=config.runtime, reader=ReportingReader(reader, output, task.target_ml),
+            settle_s=config.settle_s, max_attempts=config.max_attempts,
+            grasp_factory=hooks.grasp_factory, hold_factory=hooks.hold_factory,
+            reset_factory=hooks.reset_factory, log=log, scenario=scenario, operator=operator,
+        )
+        with runtime, output.monitor(runtime, log, config.status_interval_s), monitor_progress(
+            log, lambda msg: output.emit("idle", msg, message_text=msg), warn_s=warn_s, check_s=check_s,
+        ):
+            result = controller.run(task, initial_volume_ml=0.0)
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - record third-party driver failures
+        # Keep the task result when cleanup separately raises StopUnconfirmed.
+        error = f"{type(exc).__name__}: {exc}"
+    if runtime is not None:
+        output.sample(runtime, log)
+    stop = runtime.stop_result if runtime else None
+    record: dict[str, object]
+    if result is None:
+        record = {
+            "task": asdict(task), "scenario": scenario, "session_id": runtime.session_id if runtime else None,
+            "success": False, "completed": False, "goal_reached": False, "stop": stop_record(stop),
+        }
+    else:
+        record = result_record(result, "http", stop, mode="live")
+        record.pop("mode")
+    if error:
+        record["success"] = False
+    message = f"completed={record['completed']} goal_reached={record['goal_reached']}"
+    if result and result.pour:
+        message += f"  倾倒 {result.pour.attempts} 次  读数 {result.pour.measured_ml} mL"
+    if result and result.error:
+        message += f"  {result.error}"
+    if stop:
+        message += f"  停止原因 {stop.reason}  停稳确认={stop.confirmed}"
+    if error:
+        message += f"  {error}"
+    output.emit("result", message, runtime_error=error, **record)
+    return 0 if record["success"] and not output.write_error else 1

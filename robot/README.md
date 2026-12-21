@@ -50,7 +50,7 @@ assert runtime.stop(reason="example_complete").confirmed
 
 ## 连接、控制租约与停止的离线验证
 
-[SupervisedSession](supervision.py) 供执行层管理连接和监督线程。[X1Runtime](x1_runtime.py) 提供分阶段设备接口，通过 [X1Backend](x1_backend.py) 接入厂商 SDK。离线测试使用 [FakeSDK](tests/test_supervision.py)。`controller.run` 仍只支持模拟设备。
+[SupervisedSession](supervision.py) 供执行层管理连接和监督线程。[X1Runtime](x1_runtime.py) 提供分阶段设备接口，通过 [X1Backend](x1_backend.py) 接入厂商 SDK。离线测试使用 [FakeSDK](tests/test_supervision.py)。`controller.run` 默认使用模拟设备，[真机入口](../docs/live-controller.md)通过 `--mode live` 和现场配置启用。
 
 ```bash
 python3 -m unittest robot.tests.test_supervision -v

@@ -244,6 +244,8 @@ class AdaptivePourController:
                 remaining = task.target_ml - last_known
                 profile = self.config.profiles[self._level(remaining)]
                 attempts += 1
+                if self.progress:
+                    self.progress(f"pour attempt={attempts} angle_deg={profile.angle_deg:g}")
                 speed = profile.angle_deg / profile.motion_s
                 tilt = executor.tilt_to(profile.angle_deg, speed)
                 if not tilt.success:

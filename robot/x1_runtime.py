@@ -52,7 +52,12 @@ from .results import (
     ValidationResult,
 )
 from .stopping import collect_stop
-from .supervision import SupervisedSession, SupervisionLimits, SupervisionPolicy
+from .supervision import (
+    SessionStatus,
+    SupervisedSession,
+    SupervisionLimits,
+    SupervisionPolicy,
+)
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
 from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase
 from .x1_backend import X1Backend, X1Connection
@@ -127,6 +132,14 @@ class X1Runtime:
     @property
     def motion_state(self) -> MotionState:
         return self._session.motion_state
+
+    @property
+    def status(self) -> SessionStatus:
+        return self._session.status
+
+    @property
+    def stop_result(self) -> StopResult | None:
+        return self._session.stop_result
 
     @property
     def latest_sample(self) -> OfflineFeedback | None:
