@@ -17,7 +17,7 @@ from .errors import ConnectionLost, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import RobotFeedback
 from .results import Device, DeviceStop, Failure, StopResult
 from .stopping import collect_stop
-from .types import ActionContext, Arm, MotionState
+from .types import ActionContext, Arm, MotionState, SessionPhase
 
 _T = TypeVar("_T")
 
@@ -98,6 +98,19 @@ class SupervisionPolicy:
         return contact != "NONE" if self.measured_only else contact == "CANDIDATE"
 
 
+@dataclass(frozen=True)
+class SessionStatus:
+    """Local supervision state for display. Reading it never calls the driver."""
+
+    phase: SessionPhase
+    motion: MotionState
+    device: Device | None
+    request_id: str | None
+    connected: bool
+    lease_active: bool
+    heartbeat_age_s: float | None
+
+
 class SupervisedSession:
     """Owner-side component for a staged runtime. Enter read-only, explicitly acquire once."""
 
@@ -113,6 +126,8 @@ class SupervisedSession:
         self._clock = clock
         self._control = ControlManager(self.session_id, clock=clock)
         self._opened = False
+        self._connected = False
+        self._last_pulse: float | None = None
         self._closed = False
         self._attempted = False
         self._leased = False
@@ -132,6 +147,19 @@ class SupervisedSession:
         return self._control.motion_state
 
     @property
+    def status(self) -> SessionStatus:
+        with self._control.lock:
+            now = self._clock()
+            active = self._control.active
+            return SessionStatus(
+                self._control.grant.phase, self.motion_state, self._control.active_device,
+                active.request_id if active else None,
+                self._connected and not self._closed,
+                self._leased and not self._quit.is_set() and now < self._lease_until,
+                None if self._last_pulse is None else max(0.0, now - self._last_pulse),
+            )
+
+    @property
     def stop_result(self) -> StopResult | None:
         with self._control.lock:
             return self._result
@@ -149,6 +177,7 @@ class SupervisedSession:
         self._opened = True
         try:
             self._backend.connect(self.session_id, self._limits.io_timeout_s)
+            self._connected = True
             self.preflight()
         except BaseException:
             self._cleanup()
@@ -201,6 +230,7 @@ class SupervisedSession:
             if now >= until or (self._ready and now >= self._lease_until):
                 raise ConnectionLost("lease_expired")
             self._lease_until = until
+            self._last_pulse = now
 
     def sample(self, timeout_s: float) -> RobotFeedback:
         """Read one accepted sample synchronously, alongside the monitor threads."""

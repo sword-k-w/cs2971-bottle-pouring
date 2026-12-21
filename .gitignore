@@ -23,3 +23,7 @@ env/
 
 # Local offline task history
 /logs/controller.jsonl
+
+# Local X1 deployment settings and experiment records
+/controller/live.local.json
+/logs/live*.jsonl
