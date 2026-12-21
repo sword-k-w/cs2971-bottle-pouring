@@ -31,12 +31,12 @@ import json
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
 from math import isfinite
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any, Literal
 
 from ._checks import finite, text
-from .errors import RobotError
+from .errors import RobotError, RobotTimeout
 from .feedback import SensorFrame
 from .results import Device
 
@@ -75,6 +75,7 @@ class X1SdkConnection:
         self._robot: Any = None
         self._token: str | None = None
         self._stop_lock = Lock()
+        self._stop_requested = Event()
         self._stop_sent = False
 
     # -- session -----------------------------------------------------------
@@ -237,7 +238,12 @@ class X1SdkConnection:
         except BaseException:
             self._console("control/release", "POST", token)
             raise
-        self._token = token
+        # A stop ends one supervised lease. Reconnecting the same wrapper
+        # must not carry that lease's deduplication into the next task.
+        with self._stop_lock:
+            self._token = token
+            self._stop_requested = Event()
+            self._stop_sent = False
 
     def heartbeat(self, timeout_s: float) -> None:
         self._console("control/heartbeat", "POST", self._token)
@@ -287,16 +293,21 @@ class X1SdkConnection:
         # The console's regular stop-motion request. The vendor emergency stop
         # latches at the firmware level and needs the whole-robot enable flow,
         # so it stays a separate last resort (see emergency()).
+        requested = self._stop_requested
+        requested.set()
         with self._stop_lock:
+            if requested is not self._stop_requested:
+                return False  # A delayed worker cannot act on a newer lease.
             if self._stop_sent:
                 return True
-            self._console("stop", "POST", self._token)
+            self._console("stop", "POST", self._token, timeout_s=timeout_s)
             self._stop_sent = True
             return True
 
     def emergency(self, timeout_s: float) -> None:
         """Vendor emergency stop via the console. Latches until on-site recovery."""
-        self._console("estop", "POST", self._token)
+        self._stop_requested.set()
+        self._console("estop", "POST", self._token, timeout_s=timeout_s)
 
     def move_joint(self, side: str, positions: tuple[float, ...], timeout_s: float) -> None:
         sdk, _ = self._load_modules()
@@ -333,12 +344,22 @@ class X1SdkConnection:
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None:
         finite(distance_m, "distance_m")
         finite(angle_rad, "angle_rad")
+        stop_requested = self._stop_requested
+        if stop_requested.is_set():
+            raise RobotError("action_interrupted")
+        deadline = self._clock() + timeout_s
         sdk, _ = self._load_modules()
         mode = self._stubs["chassis"].set_control_mode(
             sdk.ChassisControlModeParam(mode=sdk.ChassisControlMode.RELATIVE), timeout=timeout_s)
         self._check(mode, "chassis_mode_rejected")
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise RobotTimeout("deadline")
+        # A stop request cancels this move even if the console has yet to reply.
+        if stop_requested.is_set() or stop_requested is not self._stop_requested:
+            raise RobotError("action_interrupted")
         result = self._stubs["chassis"].move_to_relative_position(
-            sdk.ChassisPosition(x=distance_m, y=0.0, yaw=angle_rad), timeout=timeout_s)
+            sdk.ChassisPosition(x=distance_m, y=0.0, yaw=angle_rad), timeout=remaining)
         self._check(result, "base_command_rejected")
 
     # -- internals ---------------------------------------------------------
@@ -348,10 +369,10 @@ class X1SdkConnection:
             raise RobotError(code)
 
     def _console(self, path: str, method: str, token: str | None = None,
-                 body: dict[str, Any] | None = None) -> dict[str, Any]:
+                 body: dict[str, Any] | None = None, *, timeout_s: float = 5) -> dict[str, Any]:
         if self._console_client is not None:
             return self._console_client(path, method, token, body)
-        connection = HTTPConnection(self._console_host, self._console_port, timeout=5)
+        connection = HTTPConnection(self._console_host, self._console_port, timeout=timeout_s)
         try:
             headers = {}
             if token:

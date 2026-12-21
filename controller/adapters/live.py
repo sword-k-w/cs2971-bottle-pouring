@@ -80,14 +80,14 @@ def build_live_controller(
     )
 
     def pour_executor(devices: ArmRobot, ready: PourReady) -> PourExecutor:
-        return ArmRobotPourExecutor(devices, ready, measured_only=True)
+        return ArmRobotPourExecutor(devices, ready, measured_only=policy.measured_only)
 
     pour = AdaptivePourController(
         AdaptivePourConfig(settle_s=settle_s, max_attempts=max_attempts, retry_read_errors=False),
         aligner=aligner, sleep_fn=sleep_fn, progress=log.progress,
     )
     controller = TaskController(
-        robot=RuntimeSession(runtime, measured_only=True),
+        robot=RuntimeSession(runtime, measured_only=policy.measured_only),
         grasp_factory=grasp_factory or (lambda devices: GraspAdapter(
             ExampleGrasp(devices, provider, progress=log.progress))),
         executor_factory=pour_executor,

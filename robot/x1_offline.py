@@ -317,7 +317,8 @@ class X1OfflineAdapter:
             if key not in dict(_COMPONENT_DEVICES) and value != "ok":
                 suffix = " (known benign)" if key in self._limits.benign_component_faults else ""
                 warnings.add(f"component_health: {key}={value}{suffix}")
-        if safety.get("emergency_stop_active") is True:
+        emergency = safety.get("emergency_stop_active") is True
+        if emergency:
             warnings.add("emergency_stop_active")
         fault_alerts = safety.get("fault_alerts")
         if isinstance(fault_alerts, list) and fault_alerts:
@@ -418,8 +419,11 @@ class X1OfflineAdapter:
         assert joints is not None and status is not None and head is not None
         assert head_yaw is not None and head_pitch is not None and lift_m is not None
         joints_time = times["joints"]
-        overall: Health = "OK" if all(v == "OK" for v in health_by_device.values()) else \
-            "FAULT" if any(v == "FAULT" for v in health_by_device.values()) else "UNKNOWN"
+        overall: Health = "UNKNOWN"
+        if emergency or "FAULT" in health_by_device.values():
+            overall = "FAULT"
+        elif all(v == "OK" for v in health_by_device.values()):
+            overall = "OK"
         feedback = RobotFeedback(
             session_id=session_id,
             sample_seq=sample_seq,

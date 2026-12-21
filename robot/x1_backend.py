@@ -17,7 +17,7 @@ authorization**.
   in ``AdapterLimits.benign_component_faults`` (body and both grippers on
   EX001, per the team decision) keep their raw report as a warning and do not
   block. Devices without any component report stay ``UNKNOWN``; accepting
-  ``UNKNOWN`` feedback is a supervision policy that has not been decided yet.
+  ``UNKNOWN`` feedback is controlled by SupervisionPolicy.
 - ``stop_device`` issues the raw stop and returns honest evidence: a stop
   request that was not sent is ``requested=False``, and confirmation stays
   ``None`` until a measured standstill criterion is established on site.
@@ -36,7 +36,7 @@ from ._checks import text
 from .errors import RobotError
 from .feedback import RobotFeedback, SensorFrame
 from .results import Device, DeviceStop, Failure
-from .x1_offline import AdapterLimits, PinchPose, X1OfflineAdapter
+from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdapter
 
 # SDK calls each live wrapper must map, for the real-machine verification pass:
 # connect      -> channel setup and read-only handshake
@@ -102,6 +102,7 @@ class X1Backend:
         self._clock = clock
         self._session_id: str | None = None
         self._sample_seq = 0
+        self.latest_sample: OfflineFeedback | None = None
         self._opened = False
         self._acquired = False
         self.rollback_errors: list[Exception] = []
@@ -119,6 +120,7 @@ class X1Backend:
         round_data = self._connection.read_state(timeout_s)
         result = self._adapter.adapt(round_data, self._session_id, self._sample_seq + 1,
                                      now_s=self._clock())
+        self.latest_sample = result
         if not result.usable:
             raise RobotError("unverified_feedback: " + "; ".join(result.rejections))
         self._sample_seq += 1

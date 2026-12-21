@@ -406,6 +406,12 @@ class LenientPolicyTests(unittest.TestCase):
             self.assertEqual(state.grippers["left"].contact, "UNKNOWN")
         self.assertEqual(self.sdk.calls, ["connect", "close"])
 
+    def test_unknown_health_does_not_mask_a_device_fault(self) -> None:
+        self.sdk.state = replace(self.sdk.state, health="UNKNOWN",
+                                 head=replace(self.sdk.state.head, health="FAULT"))
+        with self.assertRaisesRegex(RobotError, "unverified_feedback"), self.session:
+            self.fail("device fault passed preflight")
+
     def test_measured_navigation_blocks_start(self) -> None:
         self.unknown_state()
         self.sdk.state = replace(self.sdk.state, base=replace(self.sdk.state.base,

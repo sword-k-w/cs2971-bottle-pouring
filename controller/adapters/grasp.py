@@ -5,8 +5,17 @@ from typing import Any
 from uuid import uuid4
 
 from ..interfaces import GraspBackend, HoldReport, RobotSession
-from ..types import BottleState, CylinderState, GraspResult, PourReady, RobotState, Task, Vector3
+from ..types import (
+    BottleState,
+    CylinderState,
+    GraspResult,
+    PourReady,
+    RobotState,
+    Task,
+    Vector3,
+)
 from ..validation import validate_grasp_session, validate_handoff
+from .stage import StageSession
 
 
 def _identifier(value: object) -> str:
@@ -53,7 +62,10 @@ def _to_ready(task: Task, report: HoldReport, robot: RobotSession) -> PourReady:
     context = _post_hold_context(report, robot)
     scene = context["scene"]
     payload = scene["payload"]
-    motion = context["robot_status"]["motion"]
+    status = context.get("robot_status", {})
+    motion = status.get("motion", {}) if isinstance(status, dict) else None
+    if not isinstance(motion, dict):
+        raise TypeError("invalid_handoff_data")
     measured = report["measurements"]
     if context["target"] != task.color:
         raise ValueError("grasp_target_mismatch")
@@ -61,7 +73,9 @@ def _to_ready(task: Task, report: HoldReport, robot: RobotSession) -> PourReady:
         raise ValueError("missing_held_bottle")
     if context.get("arm", "auto") not in ("auto", payload["arm"]):
         raise ValueError("grasp_arm_mismatch")
-    if motion["is_moving"] is not False or motion["is_navigating"] is not False:
+    measured_only = robot.mode == "live" and isinstance(robot, StageSession) and robot.policy.measured_only
+    flags = (motion.get("is_moving"), motion.get("is_navigating"))
+    if any(flag is not False and not (measured_only and flag is None) for flag in flags):
         raise ValueError("base_not_stopped")
     if payload["trial_verified"] is not True or measured["grip_verified"] is not True:
         raise ValueError("grip_not_verified")
@@ -81,7 +95,7 @@ def _to_ready(task: Task, report: HoldReport, robot: RobotSession) -> PourReady:
         robot=RobotState(
             mode=robot.mode, session_id=robot.session_id, handoff_id=uuid4().hex,
             observation_id=context["observation_id"],
-            holding=scene["holding"], base_stopped=True,
+            holding=scene["holding"], base_stopped=None if None in flags else True,
             grip_verified=measured["grip_verified"], upright=measured["upright"],
         ),
     )

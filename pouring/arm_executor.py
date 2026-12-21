@@ -11,6 +11,7 @@ from controller.validation import validate_binding
 from robot.errors import RobotError
 from robot.feedback import RobotFeedback
 from robot.interfaces import ArmRobot
+from robot.supervision import SupervisionPolicy
 from robot.trajectory import CartesianPoint, CartesianTrajectory
 from robot.types import Pose
 
@@ -35,19 +36,9 @@ class ArmRobotPourExecutor:
         self._cycle_already_upright = False
 
     def _check_feedback(self, feedback: RobotFeedback) -> None:
-        if feedback.session_id != self.ready.robot.session_id or feedback.health != "OK":
-            raise ValueError("unverified_hold")
-        if self.measured_only:
-            # Unknown standstill and unknown contact pass under the site policy;
-            # only measured bad states block.
-            devices = (*feedback.arms.values(), *feedback.grippers.values(), feedback.base,
-                       feedback.lift, feedback.head)
-            if feedback.base.is_navigating is True or any(d.is_moving is True for d in devices):
-                raise ValueError("unverified_hold")
-            if feedback.grippers[self.ready.arm].contact == "NONE":
-                raise ValueError("unverified_hold")
-        elif (not feedback.stationary
-              or feedback.grippers[self.ready.arm].contact != "CANDIDATE"):
+        policy = SupervisionPolicy(measured_only=self.measured_only)
+        if (feedback.session_id != self.ready.robot.session_id or not policy.accepts_health(feedback)
+                or not policy.accepts_idle(feedback) or not policy.accepts_contact(feedback, self.ready.arm)):
             raise ValueError("unverified_hold")
 
     def _upright_pose(self, feedback: RobotFeedback) -> Pose:

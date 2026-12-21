@@ -12,11 +12,12 @@ from uuid import uuid4
 
 from controller.adapters.grasp import GraspAdapter
 from controller.adapters.live import build_live_controller
+from controller.adapters.stage import StageSession
 from controller.examples.grasp_example import sample_hold_report
 from controller.examples.module_fixtures import TASK, sample_reader
 from controller.interfaces import GraspFailure, HoldReport, RobotSession
 from controller.types import Color, PourReady, PourState, ResetResult
-from robot.errors import StopUnconfirmed
+from robot.errors import RobotError, StopUnconfirmed
 from robot.interfaces import Robot, RobotView
 from robot.supervision import SupervisionLimits, SupervisionPolicy
 from robot.tests.test_x1_offline import joints_msg, make_round
@@ -89,6 +90,10 @@ class LiveGrasp:
         report = sample_hold_report(robot.session_id, color, uuid4().hex,
                                     hold.observation_id, after.observation_id)
         report["request"]["environment"] = "live"
+        base = after.state.base
+        report["request"]["context"]["robot_status"]["motion"] = {
+            "is_moving": base.is_moving, "is_navigating": base.is_navigating,
+        }
         return report
 
 
@@ -157,6 +162,50 @@ class LiveControllerTests(unittest.TestCase):
         self.assertEqual(runtime.phase, "finished")
         self.assertGreater(sum(c.startswith("move_joint:") for c in connection.calls), 0)
         self.assertIn("set_gripper:left", connection.calls)
+
+    def test_unknown_health_motion_and_contact_do_not_block_live_task(self):
+        data = upright_round()
+        status = data["start"]["msg"]
+        status["motion"] = {}
+        status["safety"]["component_health"] = {"right_gripper": "error"}
+        connection = FakeX1(data)
+        runtime, controller = build(connection)
+        self.assertIsNone(runtime.latest_sample)
+        with runtime:
+            result = controller.run(TASK, initial_volume_ml=0)
+            self.assertTrue(result.success, result.error)
+            report = runtime.latest_sample
+            self.assertEqual(report.feedback.health, "UNKNOWN")
+            self.assertEqual(report.feedback.arms["left"].health, "UNKNOWN")
+            self.assertIsNone(report.feedback.base.is_moving)
+            self.assertEqual(report.feedback.grippers["left"].contact, "UNKNOWN")
+            self.assertIn("component_health: right_gripper=error (known benign)", report.warnings)
+        self.assertFalse(any(call.startswith("stop:") for call in connection.calls))
+
+    def test_handoff_preserves_unknown_motion_only_under_site_policy(self):
+        connection = FakeX1(upright_round())
+        connection.round_data["start"]["msg"]["motion"] = {}
+        runtime, _ = build(connection)
+        with self.assertRaises(StopUnconfirmed), runtime:
+            devices = runtime.grasp()
+            adapter = GraspAdapter(LiveGrasp(devices))
+            strict = adapter.run(TASK, StageSession(devices))
+            self.assertEqual(strict.error, "base_not_stopped")
+            accepted = adapter.run(TASK, StageSession(devices, POLICY))
+            self.assertTrue(accepted.success, accepted.error)
+            self.assertIsNone(accepted.ready.robot.base_stopped)
+
+    def test_explicit_fault_remains_visible_and_blocks_acquisition(self):
+        for fault in ({"emergency_stop_active": True}, {"component_health": {"head": "error"}}):
+            with self.subTest(fault=fault):
+                data = upright_round()
+                data["start"]["msg"]["safety"].update(fault)
+                connection = FakeX1(data)
+                runtime, _ = build(connection)
+                with self.assertRaisesRegex(RobotError, "unverified_feedback"), runtime:
+                    self.fail("faulty feedback passed preflight")
+                self.assertEqual(runtime.latest_sample.feedback.health, "FAULT")
+                self.assertNotIn("acquire", connection.calls)
 
     def test_measured_hold_loss_stops_before_handoff(self):
         connection = FakeX1(upright_round())

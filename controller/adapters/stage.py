@@ -1,8 +1,9 @@
 """Bridge a scoped device view to the existing task-level RobotSession protocol."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from robot.interfaces import RobotView
+from robot.supervision import SupervisionPolicy
 
 from ..types import Mode, SessionPhase
 
@@ -10,6 +11,7 @@ from ..types import Mode, SessionPhase
 @dataclass(frozen=True)
 class StageSession:
     view: RobotView
+    policy: SupervisionPolicy = field(default_factory=SupervisionPolicy)
 
     @property
     def session_id(self) -> str:
