@@ -1,3 +1,165 @@
+# 抓放瓶与底盘移动
+
+已实现底盘示教与回放、双臂倒液姿态调整。抓取和放瓶仍为接口占位，调用时会抛出 `NotImplementedError`。
+
+| 动作 | 调用 | 完成条件 |
+| --- | --- | --- |
+| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color)` | 选中目标颜色，试提确认夹持，记录原瓶位 |
+| [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
+| [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
+| [放下瓶子](place.py) | `place_bottle(devices, held)` | 瓶子稳定放回原位，夹爪松开，机械臂撤回 |
+
+## 目录约定
+
+| 目录 | 职责 |
+| --- | --- |
+| `grab_and_move/` | 推理入口、抓取、移动、倒液姿态、放瓶，以及运行时用到的路线读取和控制台客户端 |
+| `tools/` | 单条路线录制 `record_route`、多轮示教 `record_demo`、转向标定 `live_turn`、日志分析 `move_log`、轨迹分段 `preprocess`、批处理与绘图 `preprocess_demo`、标准路线合成 `build_routes` |
+| `test/` | 单元测试 `test_*.py`、倒液姿态验证 `live_prepare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
+
+推理模块不导入 `tools` 或 `test`。地图放在 `maps/`，默认路线放在 `routes/`，示范和实验记录共用 `test/runs/`。旧的 `test.live_move --manual` 命令仍会转交给 `tools.record_demo`。
+
+## 标准去程与回程
+
+[标准去程](routes/to_tray_2.json) 和 [标准回程](routes/return_home.json) 使用 `tray_map_01` 的全局坐标。运行以下命令会从 `demo_01` 的六份示范重新计算五阶段分段，更新这两份文件，并在 `test/runs/demo_01/processed/comparison.png` 生成与原始地图轨迹的对比图。可以用 `--output` 和 `--figure` 指定其他路线目录和图像路径。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.build_routes
+```
+
+- 两个方向分别合成。每个托盘取三次抵达与三次出发的平均位姿，航向按圆周平均。每个方向用三次拐角转向前后的平均位置作为固定转心。
+- 每段行驶按弧长比例对齐、等权平均，沿全段线性分摊首尾位置修正，使转向时位置不变。阶段间共用边界位姿。对比图按原始定位点到标准折线的最短距离统计偏离。
+- 版本 2 的 `start`、`goal` 和 `reference` 中的位姿依次为 x、y、航向，单位为米、米、弧度。`ROTATE` 在原地转向，`DRIVE` 的参考点间隔约 5 cm。全局坐标路线供后续闭环控制使用，当前 `move_base` 仅支持版本 1 的里程计回放。
+
+## 旧版底盘连续示教
+
+在仓库根目录执行，`HOST:PORT` 换成现场 SDK 地址。先从第一托盘出发录去程，再从第二托盘出发独立录归位。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.record_route to_tray_2 --server HOST:PORT
+exp/.venv/bin/python -m grab_and_move.tools.record_route return_home --server HOST:PORT
+```
+
+1. 在起点停稳，回车开始录制。脚本只读底盘状态和里程计，不申请控制权。
+2. 用操控台连续驾驶。转弯、倒车和原地旋转都可以连续完成，无需打点。
+3. 终点停稳后再按回车。检查打印的终点坐标和朝向。Ctrl+C 只取消录制，底盘仍由操控台控制。
+
+旧版里程计录制与回放默认使用 `grab_and_move/routes/odometry/` 下的 `to_tray_2.json` 和 `return_home.json`。默认不会覆盖。重录可以在录制和回放命令中使用同一个 `--dir 目录`。每帧记录经过时间、里程计 x、y 和偏航角，单位为秒、米、米、弧度。轮询间隔 0.1 秒，另计通信耗时。连续采样间隔超过 0.5 秒或里程计跳变的记录不用于回放。
+
+### 网页手动驾驶，Python 只记录和测误差
+
+保持网页控制台接管。两段分开执行，使用同一个轮次编号。下一轮将两条命令中的 `--round 1` 改为 `--round 2`，依次递增。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.record_demo to_tray_2 --server 192.168.31.125:50051 --round 1 --measure
+exp/.venv/bin/python -m grab_and_move.tools.record_demo return_home --server 192.168.31.125:50051 --round 1 --measure
+exp/.venv/bin/python -m grab_and_move.tools.move_log --manual
+```
+
+每段起点停稳后在终端按回车，看到“录制中”再切回网页驾驶。到终点停稳后，回终端按回车保存。脚本只读取里程计和起终点的运动状态，不申请控制权，不发送运动或停车指令。Ctrl+C 只取消记录，停车仍由驾驶者负责。
+
+`--measure` 会提示手动输入相对地面标记的前偏厘米、左偏厘米、逆时针偏角度数，反向填负数，例如 `2 -1 3`。回车可跳过。请在人工修正停车位置前测量。
+
+手动记录单独保存在 `grab_and_move/test/runs/manual/`，不会创建或覆盖示教文件。没有示教文件时可直接录制，脚本显示本段相对终点，跳过单段示教误差和到位判断。已有示教时，脚本会比较本次和示教的相对终点，超出 3 cm 或 3° 的记录也计入误差统计。
+
+无论是否有示教，汇总都会统计已录入的地面误差。相邻同轮的去程和回程还会计算往返首尾偏差与两段交接偏差，要求里程计坐标系连续。手动驾驶偏差和里程计漂移都会影响数值，实际停靠偏差请看地面实测。
+
+### 同时记录里程计和地图坐标
+
+在网页启动定位，保持同一张地图和连续的里程计坐标系。由网页接管驾驶，脚本只读。连续记录五轮往返可运行
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.record_demo --with-map --rounds 5 --server 192.168.31.125:50051
+```
+
+每段先在起点停稳，按回车，看到“录制中”再驾驶。终点停稳并等定位稳定后按回车保存。脚本按去程、回程交替提示，每段都需要单独按回车开始。可追加 `--measure` 录入地面偏差。Ctrl+C 只中断记录，当前未完成段不会保存，已保存的路段会保留。
+
+从指定轮次续录时用 `--round 3 --rounds 3` 录第 3 至第 5 轮。也可单独录一段，例如补录第 2 轮回程。以下第二条命令可随时查看本组汇总。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.record_demo return_home --with-map --round 2 --server 192.168.31.125:50051
+exp/.venv/bin/python -m grab_and_move.tools.move_log --with-map
+```
+
+默认保存至 `grab_and_move/test/runs/manual_map/`，与原来的 `manual/` 分开。每段独立保存，重复录制不会覆盖已有文件。汇总按时间顺序匹配相邻、同轮的去程和回程，分别计算两个坐标系中的首尾距离和朝向偏差。重复录制完整轮次会重复计入，可用 `--log-dir` 隔离实验组。
+
+每个 JSON 的 `samples` 为原格式的里程计记录，`map_samples` 为同索引的地图位姿，`stamps` 为两路原始纳秒时间戳。两路相对时间均以起点里程计时间为零点。脚本用 `GetOdometry` 和 `GetPoseStream` 核对坐标系和采样时间。地图位姿缺失、过期或与里程计相差超过 100 ms 时，该帧地图记录填 `null`，不复用旧值。起终点要求两路数据均有效。里程计中断时会提示并重试，中间缺失的样本不插值。
+
+### 录制三轮往返示范
+
+在网页启动 `tray_map_01` 定位并接管驾驶。在第一托盘出发位停稳后运行下方命令。`demo_01` 已有三轮示范，新录制时请使用未占用的目录。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.record_demo --server 192.168.31.125:50051 --rounds 3 --demo-dir grab_and_move/test/runs/demo_02
+```
+
+`--demo-dir` 自动启用双坐标记录。每段按回车开始，看到“录制中”再驾驶。每到一个托盘停稳后都要按回车保存，等下一段提示出现再按一次回车开始。不要将往返合录成一段。
+
+目录顶层保留带时间戳的原始记录。每段通过校验后会另存到 `round_1/`、`round_2/`、`round_3/` 下的 `to_tray_2.json` 或 `return_home.json`。文件保留两套坐标，现有 `load_route` 读取其中的里程计轨迹。脚本不会替换默认路线或发送运动命令。地图缺帧、轨迹不连续、位姿跳变或疑似往返合录（地图终点到起点的距离不足途中最远距离的一半）时只保留原始记录。
+
+若需补录第 2 轮回程，从第二托盘出发，将 `--rounds 3` 换成 `return_home --round 2`，保留其他参数。已通过校验的同名路线不会被覆盖。若要另录一整组，请更换目录。
+
+### 离线拆分示范轨迹
+
+在仓库根目录运行以下命令。默认读取 `demo_01/round_1` 至 `round_3` 的六份示范。可以用 `--demo-dir`、`--rounds` 和 `--output` 更换输入目录、轮数和输出目录。此命令不连接机器人。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.preprocess_demo
+```
+
+分段函数 `grab_and_move.tools.preprocess.split_stages(map_samples)` 使用全局地图位姿。低平移速度（≤ 0.035 m/s）且角速度绝对值 ≥ 2°/s 的帧间变化视为转向候选。同一地点 8 cm 范围内的补转合并，累计净转角至少 45° 才记为主转向。当前针对两托盘间的 L 形路线，预期三次主转向，中间穿插两段向前行驶。缺帧、跳变或阶段不匹配会报错。
+
+默认输出在 `grab_and_move/test/runs/demo_01/processed/`，重复运行会刷新以下三个派生文件，保留源示范。
+
+- `stages.json` 按轮次和方向保存五个阶段。首尾帧号从 0 计，相邻阶段共用边界帧。位姿为地图中的 x、y、航向，单位为米、米、弧度。`ROTATE` 的 `delta_yaw_rad` 左正右负，`DRIVE` 的 `reference` 每约 5 cm 采一点并保留首尾，`length_m` 为参考折线长度。
+- `trajectories.png` 将参考点、转向和原轨迹叠在同一地图坐标系中。
+- `heading.png` 展示连续展开的航向和分段时间，含原示范中的等待时间。阶段起止时间仅用于回查记录。
+
+### 网页手动原地转圈标定
+
+在地面标出底盘初始朝向，确认整圈转动范围净空、双爪空载且有人值守急停。网页接管并启用速度遥控，脚本只读状态和里程计。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.tools.live_turn both --turns 3 --server 192.168.31.125:50051
+```
+
+1. 先左转，再右转。每个方向独立对齐地面标记，在静止时按回车开始。使用相同的低速设置，沿一个方向连续转 3 圈。用地面标记人工数圈，避免反向补转。
+2. 在网页停车，确认停稳后回终端按回车。按地面实测输入多转的角度，正好对齐填 `0`，多转 2° 填 `2`，少转 2° 填 `-2`。两个方向的符号规则相同。圈数或角度不确定时直接回车，跳过系数计算。Ctrl+C 无法停车。
+3. 每个方向的原始数据和结果独立保存在 `grab_and_move/test/runs/turn/`。仅补测单向时，把 `both` 换成 `left` 或 `right`。
+
+程序逐帧累计相邻偏航角的最短有符号差，按指定旋转方向为正。误差等于里程计累计角度减去地面参考角度，负值表示少记。参考系数等于地面参考角度除以里程计累计角度，程序不会自动应用。采样间隔超过 0.5 秒、里程计跳变、反向回转超过 5° 或实测与累计读数相差至少半圈时保留完成采集的原始记录并跳过标定。
+
+### 旧版里程计自动回放
+
+先离线检查两条路线，默认不连接机器人。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.test.live_move to_tray_2
+exp/.venv/bin/python -m grab_and_move.test.live_move return_home
+```
+
+真机空爪测试前，将底盘放在与该次示教一致的物理起点和朝向，释放操控台控制权。确认路径净空、双爪空载、有人值守急停后，在对应命令后追加 `--server HOST:PORT --execute-empty`。每次只回放一条路线。底盘测试仍使用 X1Runtime，退出码 2 表示无法确认停稳，需现场核实。
+
+回放以当前底盘为原点，保留平移约 4 cm 或转向约 4° 的路点及终点，通过 X1 的里程计导航接口整段发送。速度由导航器决定，示教时的等待时间不会复现。默认到位条件为位置误差 ≤ 3 cm、朝向误差 ≤ 3°、运动和导航标志均为假。执行中偏离路点超过 12 cm、10 秒未检测到进展或总超时 180 秒会中止。以上参数待现场验证。
+
+此流程不使用视觉重新定位托盘，也不检测动态障碍物。起点偏差和里程计漂移会影响实际停靠位置。模拟只验证坐标变换和控制流程。真机的导航方向、轨迹跟随和停靠精度尚未验证。
+
+### 自动回放的多轮往返记录
+
+真机回放自动保存到 `grab_and_move/test/runs/`，每段独立一个 JSON 文件。离线模拟不写入实验记录。两次命令单独执行，确认去程停稳并核实回程起点后再运行回程。将 `HOST:PORT` 换为现场 SDK 地址。
+
+```bash
+exp/.venv/bin/python -m grab_and_move.test.live_move to_tray_2 --server HOST:PORT --execute-empty --round 1 --measure
+exp/.venv/bin/python -m grab_and_move.test.live_move return_home --server HOST:PORT --execute-empty --round 1 --measure
+exp/.venv/bin/python -m grab_and_move.tools.move_log
+```
+
+同一轮使用相同的 `--round` 编号。下一轮改为 2、3 等。不同实验组可在三条命令中使用相同的 `--log-dir` 路径来隔离记录。
+
+在两个托盘前分别标记标准底盘中心和朝向。加 `--measure` 后，控制会话退出、现场确认停稳后，按目标朝向测量并输入三个数。前、左、逆时针为正，单位依次为厘米、厘米、度。例如 `2 -1 3` 表示偏前 2 cm、偏右 1 cm、逆时针偏 3°。回车可以跳过，缺测值不参与地面误差统计。先记录再人工调整。
+
+单段里程计误差比较本次起点坐标系内的实测终点与示教目标。汇总还会对相邻、同轮且到位的去程和回程计算往返首尾偏差及中间交接偏差，前提是中途没有重置里程计。首尾偏差包含示教路线本身未闭合的部分。程序到位与退出时的停稳确认分开记录。
+
 ## 倒液姿态
 
 目标为绝对关节角，单位为度。无论哪只手持瓶，两臂都调整到各自目标。
@@ -41,3 +203,13 @@ exp/.venv/bin/python -m grab_and_move.test.live_prepare --server HOST:8088 --exe
 ```
 
 先记录指定夹爪开度，接管后和运动时持续比对。开度须大于 0.15 rad 且小于 0.72 rad，与初始值相差不得超过 0.04 rad。持物标志整机共用，明确报告未持物或丢失已有信号会中止。标志从开始就未知时，依赖人工确认和开度监测，无法发现开度不变的滑落。传入 `HeldBottle` 时以其开度为基准，要求持物信号明确。脚本不验证瓶身是否直立，不执行实际倾倒。退出码 0 表示只读查询成功或双臂任务进度均已达到 100%，1 表示失败，130 表示手动中断。
+
+## 与总控的分工
+
+- 抓取阶段由 `grasp_factory` 创建的控制器依次调用 `pick_bottle`、`move_base` 和 `prepare_pour_pose`。随后控制器需单独采集新观测、验证直立持瓶和交接几何并生成 `HoldReport`。总控的 [GraspAdapter](../controller/adapters/grasp.py) 校验报告并生成 `PourReady`。
+- 出液对准、倾倒和回正由 `pouring/` 负责，详见[交接协议](../docs/interfaces.md)。
+- 归位阶段由 `reset_factory` 创建的控制器复核交接状态，调用返程移动和放瓶。
+
+上述接入流程待实现。倒液姿态调整需单独安排控制权交接，不能与总控会话同时持有控制权。跨阶段只保存抓取记录等数据，不复用旧设备权限。动作失败时抛出异常，调用方停止后续动作并向总控报告失败。
+
+底盘目标和原瓶位共用同一里程计原点。可用 `bottom_odom_m` 指定临时放置点。抓取时的记录不能替代交接时在 `chassis_base_link` 下重新测量的瓶口和量筒口坐标。
