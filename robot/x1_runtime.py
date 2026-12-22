@@ -21,15 +21,16 @@ no SDK is imported or executed.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from math import isfinite
+from math import degrees, isfinite
 from time import monotonic, sleep
 from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
 
-from ._checks import finite, text
+from ._checks import finite, text, vector
 from .control import ControlManager, Grant, budget
 from .errors import ObservationError, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import (
@@ -54,11 +55,12 @@ from .results import (
 from .stopping import collect_stop
 from .supervision import SupervisedSession, SupervisionLimits, SupervisionPolicy
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
-from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase
+from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase, Vector3
 from .x1_backend import X1Backend, X1Connection
 from .x1_offline import AdapterLimits, PinchPose
 
 _T = TypeVar("_T", bound=DeviceState)
+_JOINT_TRACE = logging.getLogger("robot.joints")
 InverseKinematics = Callable[[Arm, Pose, JointPositions], JointPositions]
 
 
@@ -236,7 +238,7 @@ class X1Runtime:
 
     def _execute(
         self, grant: Grant, context: ActionContext, device: Device,
-        run: Callable[[], tuple[RobotFeedback, _T]], duration_s: float = 0,
+        run: Callable[[], tuple[RobotFeedback, _T]], duration_s: float = 0, *, navigation: bool = False,
     ) -> ExecutionResult[_T]:
         control = self._control_manager
         started = self._clock()
@@ -246,7 +248,8 @@ class X1Runtime:
             if error:
                 return ExecutionResult[_T](rid, "REJECTED", None, 0, error)
         try:
-            _, device_state = self._session.run_step(context, lambda: self._pool.submit(run))
+            _, device_state = self._session.run_step(context, lambda: self._pool.submit(run),
+                                                      navigation=navigation)
         except RobotTimeout:
             return ExecutionResult[_T](
                 rid, "UNKNOWN", None, self._clock() - started,
@@ -274,6 +277,15 @@ class X1Runtime:
                 raise RobotTimeout("deadline")
             state = self._session.sample(min(remaining, self._limits.io_timeout_s))
             reached = state.arms[side].positions_rad
+            if _JOINT_TRACE.isEnabledFor(logging.DEBUG):
+                errors = [degrees(q - goal) for q, goal in zip(reached, target)]
+                worst = max(range(len(errors)), key=lambda i: abs(errors[i]))
+                _JOINT_TRACE.debug(
+                    "[反馈] %s 实测°=[%s] [误差]°=[%s] 最大=J%d %.3f° 容差=%.3f° 剩余=%.3fs",
+                    side, ", ".join(f"{degrees(q):.3f}" for q in reached),
+                    ", ".join(f"{e:+.3f}" for e in errors), worst + 1, abs(errors[worst]),
+                    degrees(self._config.arrival_tolerance_rad), context.deadline - self._clock(),
+                )
             if all(abs(a - b) <= self._config.arrival_tolerance_rad
                    for a, b in zip(reached, target)):
                 return state
@@ -402,6 +414,60 @@ class _Arm(_Sides[ArmState]):
     def _device(self, arm: Arm) -> Device:
         return "left_arm" if arm == "left" else "right_arm"
 
+    def move_joints(
+        self, arm: Arm, target: JointPositions, *, speed_rad_s: float, context: ActionContext,
+        monitor: Callable[[RobotFeedback], None],
+    ) -> ExecutionResult[ArmState]:
+        runtime = self._view._runtime
+        vector(target, 6, "target")
+        finite(speed_rad_s, "speed_rad_s")
+        limits = runtime._adapter_limits
+        if (arm not in ("left", "right") or speed_rad_s <= 0
+                or any(not lo <= q <= hi for q, lo, hi in
+                       zip(target, limits.joint_lower, limits.joint_upper, strict=True))):
+            raise RobotError("invalid_joint_target")
+
+        def budget_s() -> float:
+            runtime._session.check()
+            remaining = context.deadline - runtime._clock()
+            if remaining <= 0:
+                raise RobotTimeout("deadline")
+            return min(remaining, runtime._limits.io_timeout_s)
+
+        def run() -> tuple[RobotFeedback, ArmState]:
+            before = runtime._session.sample(budget_s())
+            monitor(before)
+            start = before.arms[arm]
+            if start.is_moving is True:
+                raise RobotError("arm_not_stopped")
+            duration = max(abs(q - t) for q, t in zip(start.positions_rad, target)) / speed_rad_s
+            if runtime._clock() + duration >= context.deadline:
+                raise RobotTimeout("deadline")
+            job = runtime._connection.start_joint_job(arm, target, speed_rad_s, budget_s())
+            consecutive = 0
+            while True:
+                done = runtime._connection.joint_job_done(job, budget_s())
+                state = runtime._session.sample(budget_s())
+                monitor(state)
+                measured = state.arms[arm]
+                errors = tuple(q - t for q, t in zip(measured.positions_rad, target, strict=True))
+                tolerance = runtime._config.arrival_tolerance_rad
+                _JOINT_TRACE.debug(
+                    "[反馈] %s 实测°=[%s] [误差]°=[%s] 容差=%.3f° 剩余=%.3fs",
+                    arm, ", ".join(f"{degrees(q):.3f}" for q in measured.positions_rad),
+                    ", ".join(f"{degrees(e):+.3f}" for e in errors),
+                    degrees(tolerance), context.deadline - runtime._clock(),
+                )
+                if done and measured.is_moving is not True and max(map(abs, errors)) <= tolerance:
+                    consecutive += 1
+                    if consecutive == 2:
+                        return state, measured
+                else:
+                    consecutive = 0
+                sleep(0.2)
+
+        return runtime._execute(self._view._grant, context, self._device(arm), run)
+
     def validate_trajectory(self, trajectory: Trajectory, *, context: ActionContext) -> ValidationResult:
         with self._view._runtime._control_manager.lock:
             error = self._view._runtime._control_manager.check(
@@ -507,6 +573,44 @@ class _Head(_Reader[HeadState]):
 
 
 class _Base(_Reader[BaseState]):
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        runtime = self._view._runtime
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            def budget_s() -> float:
+                runtime._session.check()
+                remaining = context.deadline - runtime._clock()
+                if remaining <= 0:
+                    raise RobotTimeout("route_timeout")
+                return min(remaining, runtime._limits.io_timeout_s)
+
+            before = runtime._session.sample(budget_s())
+            if (before.base.odometry is None or before.base.is_moving is not False
+                    or before.base.is_navigating is not False):
+                raise RobotError("unverified_base")
+            # Recheck the caller's grip and route constraints on the dispatch sample.
+            if arrived(before):
+                raise RobotError("route_start_at_goal")
+            runtime._connection.start_route(points, budget_s())
+            consecutive = 0
+            while True:
+                state = runtime._session.sample(budget_s())
+                base = state.base
+                if base.is_navigating is None or base.is_moving is None or base.odometry is None:
+                    raise RobotError("missing_route_feedback")
+                if arrived(state) and not base.is_navigating and not base.is_moving:
+                    consecutive += 1
+                    if consecutive == 2:
+                        return state, base
+                else:
+                    consecutive = 0
+                sleep(0.1)
+
+        return runtime._execute(self._view._grant, context, "base", run, navigation=True)
+
     def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
         def run() -> tuple[RobotFeedback, BaseState]:
             remaining = ctx.deadline - self._view._runtime._clock()

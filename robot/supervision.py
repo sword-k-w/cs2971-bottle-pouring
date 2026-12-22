@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
+import logging
 from threading import TIMEOUT_MAX, Event, Thread
 from time import monotonic
 from types import TracebackType
@@ -17,9 +18,10 @@ from .errors import ConnectionLost, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import RobotFeedback
 from .results import Device, DeviceStop, Failure, StopResult
 from .stopping import collect_stop
-from .types import ActionContext, MotionState
+from .types import ActionContext, Arm, MotionState
 
 _T = TypeVar("_T")
+_TRACE = logging.getLogger(__name__)
 
 
 class SessionBackend(Protocol):
@@ -63,6 +65,16 @@ class SupervisionLimits:
             raise ValueError("Monitoring intervals must be shorter than expiry times")
 
 
+class ManualHoldMonitor(Protocol):
+    """Check an operator-supplied grip on each grasp sample, including before acquisition."""
+
+    arm: Arm
+
+    def check(self, state: RobotFeedback) -> None:
+        """Raise on an invalid grip. Must not perform I/O or wait under the control lock."""
+        ...
+
+
 @dataclass(frozen=True)
 class SupervisionPolicy:
     """Acceptance rules for one site. Unknown readings never block unless strict.
@@ -75,6 +87,8 @@ class SupervisionPolicy:
     """
 
     measured_only: bool = False
+    # Only for a supervised test that starts with an already grasped object.
+    manual_hold: ManualHoldMonitor | None = None
 
 
 class SupervisedSession:
@@ -98,10 +112,12 @@ class SupervisedSession:
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
         self._feedback: RobotFeedback | None = None
+        self._rejected_sample: RobotFeedback | None = None
         self._quit = Event()
         self._workers: list[Thread] = []
         self._stopping = False
         self._step: Event | None = None
+        self._navigation: ActionContext | None = None
         self._stopped = Event()
         self._result: StopResult | None = None
         self.cleanup_errors: list[Exception] = []
@@ -149,7 +165,8 @@ class SupervisedSession:
         devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
         return (state.base.is_navigating is True
                 or any(d.is_moving is True for d in devices)
-                or any(g.contact == "CANDIDATE" for g in state.grippers.values()))
+                or (self._policy.manual_hold is None
+                    and any(g.contact == "CANDIDATE" for g in state.grippers.values())))
 
     def acquire(self) -> ControlManager:
         """Called once by the owner thread. Share this manager with all staged views."""
@@ -212,14 +229,23 @@ class SupervisedSession:
                 raise RobotError("replayed_feedback")
             if max(stamps) > now or now >= until or (self._ready and now >= self._feedback_until):
                 raise ConnectionLost("feedback_expired")
+            hold = self._policy.manual_hold
+            if hold is not None and self._control.grant.phase == "grasp":
+                if (state.base.is_moving is not False or state.base.is_navigating is not False
+                        or state.grippers[hold.arm].contact == "NONE"):
+                    raise RobotError("unverified_manual_hold")
+                hold.check(state)
             if self._ready:
                 moving = self._control.active_device if self.motion_state == "EXECUTING" else None
+                navigating = (moving == "base" and self._navigation is not None
+                              and self._control.active is self._navigation)
                 if self._policy.measured_only:
-                    if state.base.is_navigating is True or any(
+                    if (state.base.is_navigating is True and not navigating) or any(
                         d.is_moving is True and name != moving for name, d in devices.items()
                     ):
                         raise RobotError("unverified_motion")
-                elif state.base.is_navigating is not False or any(
+                elif (state.base.is_navigating is None
+                      or (state.base.is_navigating and not navigating)) or any(
                     d.is_moving is None or (d.is_moving and name != moving) for name, d in devices.items()
                 ):
                     raise RobotError("unverified_motion")
@@ -233,7 +259,13 @@ class SupervisedSession:
             return state
 
     def _sample(self) -> None:
-        self._accept(self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s)))
+        state = self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s))
+        try:
+            self._accept(state)
+        except RobotError:
+            # Only the feedback worker uses this sample. Never publish it as accepted.
+            self._rejected_sample = state
+            raise
 
     def _monitor(self, name: str, interval: float, check: Callable[[], None]) -> None:
         while not self._quit.wait(interval):
@@ -241,10 +273,25 @@ class SupervisedSession:
                 check()
             except Exception as exc:  # noqa: BLE001 - any driver failure revokes the lease
                 with self._control.lock:
-                    if not self._quit.is_set() and self._control.grant.phase != "finished":
-                        reason = exc.args[0] if isinstance(exc, RobotError) and exc.args else None
-                        self._begin_stop(reason if isinstance(reason, str) and reason.strip()
-                                         else name + "_failed", fault=True)
+                    if self._quit.is_set() or self._control.grant.phase == "finished":
+                        return  # check() already reported expiry, or another stop won.
+                    detail = exc.args[0] if isinstance(exc, RobotError) and exc.args else None
+                    reason = detail if isinstance(detail, str) and detail.strip() else name + "_failed"
+                    device = self._control.active_device
+                    self._begin_stop(reason, fault=True)
+                # Start the stop before doing any log I/O. Preserve SDK exceptions
+                # even when the public stop reason is just feedback_failed/lease_failed.
+                _TRACE.debug("[监督中断] 设备=%s 原因=%s 异常=%s 详情=%s",
+                             device, reason, type(exc).__name__, exc)
+                state = self._rejected_sample if name == "feedback" else None
+                if state is not None:
+                    _TRACE.debug(
+                        "[异常反馈] 序号=%d 健康=%s is_moving=%s is_navigating=%s "
+                        "left=%.3f rad (%s) right=%.3f rad (%s)",
+                        state.sample_seq, state.health, state.base.is_moving, state.base.is_navigating,
+                        state.grippers["left"].opening_rad, state.grippers["left"].contact,
+                        state.grippers["right"].opening_rad, state.grippers["right"].contact,
+                    )
                 return
 
     def _fault(self) -> str | None:
@@ -263,13 +310,24 @@ class SupervisedSession:
         with self._control.lock:
             if not self._ready or self._quit.is_set() or self._control.grant.phase == "finished":
                 raise RobotError("inactive_session")
-            if fault := self._fault():
-                self._begin_stop(fault, fault=True)
-                if fault == "action_timeout":
-                    raise RobotTimeout(fault)
-                raise ConnectionLost(fault)
+            fault = self._fault()
+            if not fault:
+                return
+            device = self._control.active_device
+            active = self._control.active
+            feedback_until, lease_until = self._feedback_until, self._lease_until
+            self._begin_stop(fault, fault=True)
+        # The watchdog and command thread both call check(). Whichever detected
+        # expiry revoked the request already, so _monitor will not log it again.
+        exc = RobotTimeout(fault) if fault == "action_timeout" else ConnectionLost(fault)
+        now = self._clock()
+        _TRACE.debug("[监督中断] 设备=%s 原因=%s 异常=%s 反馈剩余=%.3fs 控制权剩余=%.3fs 动作剩余=%s",
+                     device, fault, type(exc).__name__, feedback_until - now,
+                     lease_until - now, f"{active.deadline - now:.3f}s" if active else "无")
+        raise exc
 
-    def run_step(self, ctx: ActionContext, enqueue: Callable[[], Future[_T]]) -> _T:
+    def run_step(self, ctx: ActionContext, enqueue: Callable[[], Future[_T]], *,
+                 navigation: bool = False) -> _T:
         """Run one approved segment. Only nonblocking submission is serialized with revocation.
 
         The owner first reserves the request with ControlManager.check(submit=True).
@@ -284,11 +342,14 @@ class SupervisedSession:
                 raise RobotError("inactive_or_busy_request")
             if control.motion_state == "VALIDATING":
                 control.dispatch(ctx)
+            if navigation and control.active_device == "base":
+                self._navigation = ctx
             try:
                 pending = enqueue()
                 pending.add_done_callback(lambda _: done.set())
                 self._step = done
             except BaseException:
+                self._navigation = None
                 self._begin_stop("submission_failed", fault=True)
                 raise
         try:
@@ -308,6 +369,7 @@ class SupervisedSession:
         finally:
             with control.lock:
                 self._step = None
+                self._navigation = None
 
     def stop(self, *, reason: str) -> StopResult:
         return self._stop(reason, fault=False)

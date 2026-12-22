@@ -18,7 +18,8 @@ Mapping summary (see each method):
                 is a separate last resort (emergency())
 - recover    -> recovery-only console lease + /api/recover, falling back to the
                 whole-robot enable /api/motors/recover (verified on site)
-- commands   -> set_joint_positions / set_position / set_lift_position /
+- commands   -> console /api/joints for speed-controlled targets,
+                set_joint_positions / set_position / set_lift_position /
                 set_pose / set_control_mode + move_to_relative_position
 - release    -> console control/release; [VERIFY] work-mode hand-back
 - close      -> channel and robot teardown, safe after partial setup
@@ -28,19 +29,22 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
-from math import isfinite
+from math import degrees, isfinite, radians
 from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 
-from ._checks import finite, text
+from ._checks import finite, text, vector
 from .errors import RobotError
 from .feedback import SensorFrame
 from .results import Device
+from .types import Vector3
 
 ConsoleCall = Callable[[str, str, str | None, dict[str, Any] | None], dict[str, Any]]
+_JOINT_TRACE = logging.getLogger("robot.joints")
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -298,11 +302,75 @@ class X1SdkConnection:
         """Vendor emergency stop via the console. Latches until on-site recovery."""
         self._console("estop", "POST", self._token)
 
+    def _joint_status(self, timeout_s: float) -> dict[str, Any]:
+        status = self._console("status", "GET", self._token, timeout_s=timeout_s)
+        if (status.get("mine") is not True or status.get("estopped") is not False
+                or status.get("connected") is not True
+                or status.get("fault") or status.get("recovery_only")
+                or (status.get("drive") or {}).get("active")):
+            raise RobotError("console_control_unavailable")
+        return status.get("job") or {}
+
+    def start_joint_job(self, side: str, positions: tuple[float, ...], speed_rad_s: float,
+                        timeout_s: float) -> str:
+        """Mirror the console's applyJoints. Never retry an ambiguous submission."""
+        vector(positions, 6, "positions")
+        finite(speed_rad_s, "speed_rad_s")
+        if side not in ("left", "right") or not radians(.2) <= speed_rad_s <= radians(17):
+            raise RobotError("invalid_joint_job")
+        deadline = self._clock() + timeout_s
+        previous = self._joint_status(timeout_s)
+        if previous.get("state") in ("pending", "running"):
+            raise RobotError("console_job_busy")
+        with self._stop_lock:
+            remaining = deadline - self._clock()
+            if not self._token or self._stop_sent or remaining <= 0:
+                raise RobotError("console_joint_submission_aborted")
+        _JOINT_TRACE.debug("[发送] %s /api/joints 目标°=[%s] 速度=%.1f°/s", side,
+                           ", ".join(f"{degrees(q):.3f}" for q in positions), degrees(speed_rad_s))
+        reply = self._console("joints", "POST", self._token, body={
+            "side": side, "targets": [list(positions)], "speed": speed_rad_s,
+        }, timeout_s=remaining)
+        job = reply.get("job", reply)
+        job_id = reply.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
+        # Some console versions only acknowledge submission. Bind to a new job
+        # under this exclusive lease, never the previous job's success.
+        remaining = deadline - self._clock()
+        if not job_id and remaining > 0:
+            job = self._joint_status(remaining)
+            if job.get("kind") == "joints":
+                job_id = job.get("id")
+        if not isinstance(job_id, str) or not job_id or job_id == previous.get("id"):
+            raise RobotError("console_joint_job_unconfirmed")
+        return job_id
+
+    def joint_job_done(self, job_id: str, timeout_s: float) -> bool:
+        job = self._joint_status(timeout_s)
+        if job.get("id") != job_id or job.get("kind") != "joints":
+            raise RobotError("console_joint_job_changed")
+        state = job.get("state")
+        _JOINT_TRACE.debug("[控制台] 任务=%s 状态=%s 进度=%s", job_id, state, job.get("progress"))
+        if state not in ("pending", "running", "succeeded") or job.get("error"):
+            _JOINT_TRACE.debug("[控制台] 任务异常 %s", job.get("error"))
+            raise RobotError(f"console_joint_job_{state}")
+        return state == "succeeded"
+
     def move_joint(self, side: str, positions: tuple[float, ...], timeout_s: float) -> None:
         sdk, _ = self._load_modules()
         arm = self._stubs["left_arm" if side == "left" else "right_arm"]
-        result = arm.set_joint_positions(sdk.JointPositions(positions=list(positions)),
-                                         timeout=timeout_s)
+        command = sdk.JointPositions(positions=list(positions))
+        if _JOINT_TRACE.isEnabledFor(logging.DEBUG):
+            _JOINT_TRACE.debug("[发送] %s 目标°=[%s] SDK超时=%.3fs", side,
+                               ", ".join(f"{degrees(q):.3f}" for q in positions), timeout_s)
+        try:
+            result = arm.set_joint_positions(command, timeout=timeout_s)
+        except Exception as exc:
+            _JOINT_TRACE.debug("[SDK] %s 调用异常 %s %s", side, type(exc).__name__, exc)
+            raise
+        if _JOINT_TRACE.isEnabledFor(logging.DEBUG):
+            _JOINT_TRACE.debug("[SDK] %s is_success=%s error_code=%s error_message=%r", side,
+                               getattr(result, "is_success", None), getattr(result, "error_code", None),
+                               getattr(result, "error_message", None))
         self._check(result, "joint_command_rejected")
 
     def set_gripper(self, side: str, opening_rad: float, timeout_s: float) -> None:
@@ -330,6 +398,30 @@ class X1SdkConnection:
             sdk.HeadPose(pitch=pitch_rad, yaw=yaw_rad), timeout=timeout_s)
         self._check(result, "head_command_rejected")
 
+    def start_route(self, points: tuple[Vector3, ...], timeout_s: float) -> None:
+        """Submit a whole demonstration as one robot-relative odometry chunk."""
+        sdk, _ = self._load_modules()
+        chassis = self._stubs["chassis"]
+        if not points or any(len(p) != 3 or not all(map(isfinite, p)) for p in points):
+            raise ValueError("invalid_route")
+        mode = sdk.CoordinateSystemModeParam(coordinate_system_mode=sdk.CoordinateSystemMode.ODOMETRY)
+        path = sdk.ChassisPositionList(chunk_id=0, positions=[
+            sdk.ChassisPosition(x=x, y=y, yaw=yaw) for x, y, yaw in points
+        ])
+        deadline = self._clock() + timeout_s
+        for call, args in (
+            (chassis.set_trajectory_coord_system_mode, (mode,)),
+            (chassis.reset_navigation_chunk_id, ()),
+            (chassis.send_relative_pose_based_robot_to_navigation, (path,)),
+        ):
+            # Never hold the independent stop lock while waiting on an SDK RPC.
+            with self._stop_lock:
+                if self._stop_sent or not self._token:
+                    raise RobotError("route_without_control")
+            remaining = deadline - self._clock()
+            if remaining <= 0 or call(*args, timeout=remaining).is_success is not True:
+                raise RobotError("route_rejected")
+
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None:
         finite(distance_m, "distance_m")
         finite(angle_rad, "angle_rad")
@@ -348,10 +440,10 @@ class X1SdkConnection:
             raise RobotError(code)
 
     def _console(self, path: str, method: str, token: str | None = None,
-                 body: dict[str, Any] | None = None) -> dict[str, Any]:
+                 body: dict[str, Any] | None = None, *, timeout_s: float = 5.) -> dict[str, Any]:
         if self._console_client is not None:
             return self._console_client(path, method, token, body)
-        connection = HTTPConnection(self._console_host, self._console_port, timeout=5)
+        connection = HTTPConnection(self._console_host, self._console_port, timeout=timeout_s)
         try:
             headers = {}
             if token:
@@ -362,7 +454,7 @@ class X1SdkConnection:
                 (b"{}" if method == "POST" else None)
             connection.request(method, "/api/" + path, body=payload, headers=headers)
             response = connection.getresponse()
-            if response.status != 200:
+            if response.status != 200 and not (path == "joints" and response.status in (201, 202)):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())
             if result.get("error") or result.get("ok") is False:
