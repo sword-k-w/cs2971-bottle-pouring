@@ -151,3 +151,18 @@ python -m unittest discover -s controller/tests -v
 ```
 
 更多设计与迁移细节见[架构规范](../docs/module-boundaries.md#兼容性审查)。
+
+## 试验中的地图定位与底盘速度接口
+
+[base_velocity.py](base_velocity.py) 提供两种适配器。`X1Runtime` 的 `base.follow_velocity` 在已有控制会话内绑定 `connection.velocity_base("sdk", check=check)`，用于 `move_base` 的标准地图路线。控制台驾驶保留给对比测试，失败时不会换通道重发。会话采样核对健康、充电、故障、避障、双臂状态和夹持反馈，每阶段发零速后复核停稳。速度更新中断 250 ms 时独立监测线程请求停止会话。
+
+| kind | 地图位姿读取 | 速度控制 |
+| --- | --- | --- |
+| `sdk` | gRPC `get_pose_stream` 读取一帧 | 保存原模式，切换并核对 VELOCITY，以 `set_velocity` 发送 vel_x、vel_y=0 和 vel_yaw |
+| `console` | HTTP `/api/rpc` 采样 `ChassisController/GetPoseStream` | `/api/drive/enable`、`/api/drive` 的 x 和 yaw、`/api/drive/disable` |
+
+两版共用已有控制台租约和状态检查。控制台适配器自身只使用 HTTP，现有 X1 连接的初始化和申请租约仍使用 SDK。上层传入的 `check()` 必须在会话无效、超时、内置规划器仍在运行、载荷或安全反馈异常时抛错。上层还需核实地图身份与初始停稳状态，维护心跳并提供独立停止和丢指令保护。
+
+`velocity_mode()` 作用域内，`get_map_pose()` 返回带设备时间戳的米、弧度位姿，`set_base_velocity(v, w)` 每条非零指令消耗一帧新定位。检查地图帧名、递增时间戳、四元数、控制台设备时间和本地耗时。200 ms 的有效期用于拒绝过期输入，不能自动撤销已发出的速度。定位异常或命令失败应立即退出作用域，不能忽略错误继续执行。`stop_base()` 请求零速，退出时也会请求零速。停车是否成功需独立实测确认。
+
+现场待验证项包括控制台 RPC 流采样的响应结构、同时发送 x 和 yaw、SDK 位置规划器状态、最小有效速度、连续反馈频率、断链停车和模式恢复。离线测试使用注入的假连接，不接触硬件。

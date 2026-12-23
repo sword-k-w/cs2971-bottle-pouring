@@ -8,7 +8,7 @@ from math import radians
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
-from robot.errors import RobotError, RobotTimeout
+from robot.errors import RobotError, RobotTimeout, TransientReadError
 
 from .console_feedback import fresh_stamp
 
@@ -32,8 +32,11 @@ class PourConsole:
         self._token = None
         self._next_pulse = 0.
 
-    def _call(self, path, body=None):
-        conn = HTTPConnection(self.host, self.port, timeout=1.)
+    def _call(self, path, body=None, *, timeout_s=1.):
+        conn = HTTPConnection(self.host, self.port, timeout=timeout_s)
+        operation = body.get("key", path) if path == "rpc" and isinstance(body, dict) else path
+        feedback = (path == "status" and body is None) or (
+            path == "rpc" and operation in ("RobotStatus/GetRobotStatus", "ChassisController/GetOdometry"))
         headers = {"Content-Type": "application/json"}
         if self._token:
             headers["x-control-token"] = self._token
@@ -44,11 +47,19 @@ class PourConsole:
             if path == "joints" and response.status == 409:
                 raise JointJobConflict("控制台关节任务冲突 HTTP 409")
             if not 200 <= response.status < 300:
-                raise RobotError(f"控制台 {path} HTTP {response.status}")
+                if feedback and response.status in (502, 503, 504):
+                    raise TransientReadError(f"控制台 {operation} HTTP {response.status}")
+                raise RobotError(f"控制台 {operation} HTTP {response.status}")
             data = json.load(response)
             if not isinstance(data, dict) or data.get("error") or data.get("ok") is False:
                 raise RobotError(f"控制台拒绝 {path}")
             return data
+        except (TimeoutError, ConnectionError) as exc:
+            if feedback:
+                raise TransientReadError(f"控制台 {operation} 通信失败，{exc}") from exc
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(f"控制台 {operation} 超时（{timeout_s:g} 秒）") from exc
+            raise
         finally:
             conn.close()
 
@@ -93,14 +104,16 @@ class PourConsole:
             sleep(.2)
 
     @contextmanager
-    def control(self):
+    def control(self, *, motion=True, lease_timeout_s=None):
+        """非运动配置请求只归还控制权，避免出错时触发全机停止。"""
         if self._token:
             raise RobotError("控制台会话已启动")
         status = self.ready()
         if (status.get("owned") is not False
                 or (status.get("job") or {}).get("state") in ("pending", "running")):
             raise RobotError("控制台已被占用或有未完成任务")
-        reply = self._call("control/acquire", {})
+        lease_timeout = lease_timeout_s if lease_timeout_s is not None else (1. if motion else 5.)
+        reply = self._call("control/acquire", {}, timeout_s=lease_timeout)
         token = reply.get("token")
         if not isinstance(token, str) or not token:
             raise RobotError("未取得控制台令牌")
@@ -112,14 +125,15 @@ class PourConsole:
             yield
         except BaseException:
             # Includes Ctrl+C and ambiguous POST timeouts. Never retry a motion.
-            try:
-                self._call("stop", {})
-            except Exception:
-                logging.exception("控制台停止请求失败，请现场核实")
+            if motion:
+                try:
+                    self._call("stop", {})
+                except Exception:
+                    logging.exception("控制台停止请求失败，请现场核实")
             raise
         finally:
             try:
-                self._call("control/release", {})
+                self._call("control/release", {}, timeout_s=lease_timeout)
             finally:
                 self._token = None
 

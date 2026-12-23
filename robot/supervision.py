@@ -6,7 +6,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 import logging
-from threading import TIMEOUT_MAX, Event, Thread
+from threading import TIMEOUT_MAX, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
 from typing import Protocol, TypeVar, get_args
@@ -112,6 +112,8 @@ class SupervisedSession:
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
         self._feedback: RobotFeedback | None = None
+        # Serialize acquisition through acceptance. The watchdog and stop path never wait on this lock.
+        self._feedback_lock = Lock()
         self._rejected_sample: RobotFeedback | None = None
         self._quit = Event()
         self._workers: list[Thread] = []
@@ -211,7 +213,16 @@ class SupervisedSession:
         budget(timeout_s)
         if not self._opened or self._closed:
             raise RobotError("not_in_session")
-        return self._accept(self._backend.feedback(min(timeout_s, self._limits.io_timeout_s)))
+        end = self._clock() + timeout_s
+        if not self._feedback_lock.acquire(timeout=min(timeout_s, TIMEOUT_MAX)):
+            raise RobotTimeout("feedback_timeout")
+        try:
+            remaining = end - self._clock()
+            if remaining <= 0:
+                raise RobotTimeout("feedback_timeout")
+            return self._accept(self._backend.feedback(min(remaining, self._limits.io_timeout_s)))
+        finally:
+            self._feedback_lock.release()
 
     def _accept(self, state: RobotFeedback) -> RobotFeedback:
         devices = {
@@ -259,13 +270,14 @@ class SupervisedSession:
             return state
 
     def _sample(self) -> None:
-        state = self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s))
-        try:
-            self._accept(state)
-        except RobotError:
-            # Only the feedback worker uses this sample. Never publish it as accepted.
-            self._rejected_sample = state
-            raise
+        with self._feedback_lock:
+            state = self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s))
+            try:
+                self._accept(state)
+            except RobotError:
+                # Only the feedback worker uses this sample. Never publish it as accepted.
+                self._rejected_sample = state
+                raise
 
     def _monitor(self, name: str, interval: float, check: Callable[[], None]) -> None:
         while not self._quit.wait(interval):

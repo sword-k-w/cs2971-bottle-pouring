@@ -5,8 +5,9 @@ Protocol conformance alone does not authorize a motion.
 """
 
 from collections.abc import Callable, Collection
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
+from .base_velocity import VelocityBase, VelocityGuard
 from .feedback import (
     ArmState,
     BaseState,
@@ -68,6 +69,16 @@ class LiftControl(LiftReader, Protocol):
 
 class BaseReader(Protocol):
     def get_state(self) -> BaseState: ...
+
+
+@runtime_checkable
+class VelocityControl(Protocol):
+    """Optional X1 capability. The runtime owns authorization and the stop path."""
+
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]: ...
 
 
 class BaseControl(BaseReader, Protocol):

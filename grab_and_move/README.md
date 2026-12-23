@@ -1,15 +1,15 @@
 # 抓放瓶与底盘移动
 
-已实现移动前后姿态调整、底盘示教与回放、双臂倒液姿态调整。抓取和放瓶仍为接口占位，调用时会抛出 `NotImplementedError`。
+已实现移动前后姿态调整、底盘示教与回放、双臂倒液姿态调整。[视觉抓瓶](PICK.md)已有逐轮规划和流程控制，待接入真机控制台适配器。放瓶入口仍为占位。
 
 | 动作 | 调用 | 完成条件 |
 | --- | --- | --- |
-| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color)` | 选中目标颜色，试提确认夹持，记录原瓶位 |
+| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶和半区，Python 选择流程，最终由左爪持瓶并保留首帧关键点 |
 | [准备移动](move_pose.py) | `prepare_move("HOST:8088", held)` | 机身升至 50 cm，右臂、左臂依次完成关节回零任务 |
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
-| [放下瓶子](place.py) | `place_bottle(devices, held)` | 瓶子稳定放回原位，夹爪松开，机械臂撤回 |
+| [放下瓶子](place.py) | `place_bottle(devices, held, bottom_odom_m=point)` | 瓶子稳定放到指定位置，夹爪松开，机械臂撤回 |
 
 ## 目录约定
 
@@ -17,7 +17,7 @@
 | --- | --- |
 | `grab_and_move/` | 推理入口、抓取、移动、倒液姿态、放瓶，以及运行时用到的路线读取和控制台客户端 |
 | `tools/` | 单条路线录制 `record_route`、多轮示教 `record_demo`、转向标定 `live_turn`、日志分析 `move_log`、轨迹分段 `preprocess`、批处理与绘图 `preprocess_demo`、标准路线合成 `build_routes` |
-| `test/` | 单元测试 `test_*.py`、移动前后姿态验证 `live_move_pose`、倒液姿态验证 `live_prepare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
+| `test/` | 单元测试 `test_*.py`、移动前后姿态验证 `live_move_pose`、倒液姿态验证 `live_prepare`、双通道底盘对比 `live_compare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
 
 推理模块不导入 `tools` 或 `test`。地图放在 `maps/`，默认路线放在 `routes/`，示范和实验记录共用 `test/runs/`。旧的 `test.live_move --manual` 命令仍会转交给 `tools.record_demo`。
 
@@ -31,7 +31,7 @@ exp/.venv/bin/python -m grab_and_move.tools.build_routes
 
 - 两个方向分别合成。每个托盘取三次抵达与三次出发的平均位姿，航向按圆周平均。每个方向用三次拐角转向前后的平均位置作为固定转心。
 - 每段行驶按弧长比例对齐、等权平均，沿全段线性分摊首尾位置修正，使转向时位置不变。阶段间共用边界位姿。对比图按原始定位点到标准折线的最短距离统计偏离。
-- 版本 2 的 `start`、`goal` 和 `reference` 中的位姿依次为 x、y、航向，单位为米、米、弧度。`ROTATE` 在原地转向，`DRIVE` 的参考点间隔约 5 cm。全局坐标路线供后续闭环控制使用，当前 `move_base` 仅支持版本 1 的里程计回放。
+- 版本 2 的 `start`、`goal` 和 `reference` 中的位姿依次为 x、y、航向，单位为米、米、弧度。`ROTATE` 在原地转向，`DRIVE` 的参考点间隔约 5 cm。
 
 ## 准备移动与移动结束
 
@@ -72,6 +72,114 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_move_pose finish --server 192
 ```
 
 两条命令都不会驾驶底盘。持瓶测试时确认指定侧夹稳、另一爪空载，将 `--execute-empty` 换成 `--execute-held left` 或 `--execute-held right`。省略执行参数时即使指定动作也只读。执行参数会直接启动所选动作，无二次提示。关节读数仅供核对。若提示任务完成后读取状态失败，请先用只读命令核实，避免重复执行。
+
+## 移动模块默认使用 SDK
+
+总控在已取得控制权的 X1 会话中调用 `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)`。空爪时省略 `held`。执行前确认已在 `tray_map_01` 开启定位、起点和朝向正确、内置位置规划已停用、路线净空且有人值守急停。程序不会自行启动定位或切换地图。
+
+[move.py](move.py) 默认加载五阶段地图路线，通过 `X1Runtime` 读取 SDK 整机反馈、里程计、夹爪状态和地图位姿，经 SDK 切换速度模式、发速度并恢复原模式。仍需要 8088 后台服务提供控制权、心跳、设备时间、状态核对和独立停车通道，无需打开网页。若会话不支持 SDK 速度控制或执行中断，不会自动改用控制台驾驶或里程计回放。
+
+[route_execution.py](route_execution.py) 与空爪对比脚本共用起点检查、五阶段跟踪、限速、停稳复核和超时监测。对比脚本使用独立的空爪测试会话，整机检查走控制台。正式调用还会在每次采样时核对会话和夹持反馈。显式指定 `directory` 保留旧版 v1 里程计路线接口，供 `test.live_move` 使用。
+
+## 五阶段跟踪与离线仿真
+
+`load_standard_route("to_tray_2")` 和 `load_standard_route("return_home")` 返回不可变的 `StandardRoute`。默认要求文件标注 `tray_map_01`，校验阶段顺序、参考点、方向、首尾衔接和折线长度。文件中的地图名不能证明真机当前启用了这张地图。
+
+[tracking.py](tracking.py) 每次只计算一个控制周期，输入、输出使用米、秒和弧度。
+
+- `pose_error(current, goal)` 返回平面距离和有符号最短角差。正角差表示左转。
+- `track_rotation(current, goal)` 只按航向误差控制转向，转动期间不按转向中心偏差停车。第 1、3、5 阶段停稳后再验收位置，容差分别为 3、3、2 cm，航向容差均为 1°。起点校验、定位跳变检测和转角范围检查仍然生效。
+- `track_drive(current, stage, progress)` 返回 `(ControlOutput, progress)`。每个直行阶段从 0 m 开始，进度单调不减。前视点沿本段参考折线取前方 18 cm，最远到本段终点。偏离超过 8 cm、进度跳变或越过终点仍未到位会抛出 `TrackingError`。
+- `ControlOutput(v, w, reached)` 的速度上限为 0.10 m/s 和 0.20 rad/s。一般在距离终点 8 mm 内收尾，角度控制目标为验收容差的一半。每个阶段都要停车后重新核对，`reached` 仅代表当前观测满足控制器的结束条件。以上参数只做过离线测试。
+
+在仓库根目录运行
+
+```bash
+exp/.venv/bin/python -m grab_and_move.test.simulate_tracking
+exp/.venv/bin/python -m unittest discover -s grab_and_move/test -t .
+exp/.venv/bin/python -m unittest discover -s robot/tests -t .
+```
+
+结果默认写入 `test/runs/tracking/`，使用 `--output` 更换目录。仿真采用 0.1 s 周期的差速运动学，连续至少三个周期达到目标且施加速度为零才切换阶段。验收位置容差依次为 3、2、3、2、2 cm，航向容差依次为 1、3、1、3、1°。
+
+- `tracking.png` 显示两条路线的轨迹和逐阶段位置、航向偏差。标称组从目标起点出发，起点偏移组加 2 cm 和 +6°。组合扰动组加 2 cm 和 −5°，线速度倍率 0.92、角速度倍率 1.06、每轴位置噪声标准差 1.5 mm、航向噪声标准差 0.003 rad，指令延迟一个周期。
+- `trials.csv` 记录 30 组组合扰动试验，每组连续运行三次往返，只有首次出发加入起点偏移。每段沿用上段模拟停车位姿。
+- `turn_shifts.csv` 单独模拟六段原始示范中的转向净位移，假设位移随转角线性累积。图中紫色为第 2 轮。地图位置变化也可能来自定位误差。此试验没有叠加组合扰动。
+
+仿真没有模拟底盘惯性、速度死区、载荷、碰撞或定位失效。[两种底盘通信适配器](../robot/base_velocity.py) 均已读到真机定位数据。SDK 已通过一次零速试验，标准路线闭环执行和持瓶移动仍待真机验证。
+
+## SDK 与控制台真机对比
+
+[live_compare.py](test/live_compare.py) 对两种通道使用相同的地图路线、跟踪器、10 Hz 目标控制频率和限速（0.05 m/s、0.12 rad/s）。`sdk` 用 gRPC 读取地图位姿和下发速度，`console` 用 HTTP 的只读 RPC 和速度遥控。两者都依赖控制台服务（默认 8088）检查状态，执行时还通过它申请控制权、维持心跳和请求异常停车。单次执行只用一个通道，不会自动切换。
+
+### 直接通过控制台服务启动定位
+
+机器人上的 HTTP 服务（默认端口 8088）需要保持运行。无需打开网页，也不需要在本机启动浏览器。若网页或其他程序仍在接管，先退出速度遥控并释放控制权。确认机器人停稳且没有导航任务后，在尚未启动定位时单独运行以下命令。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --start-localization
+```
+
+此命令只使用 HTTP。它检查地图列表和停稳状态，临时接管，向 `/api/rpc` 提交一次 `Navigation/StartLocalization`，使用标准路线地图 `tray_map_01` 和 `use_init_pose=false`。提交后释放控制权，等待连续 3 帧时间戳递增的有效 `map` 位姿。不会发出驾驶命令或停止已有定位。
+
+定位配置时，申请和释放控制权各等待最多 5 秒，启动请求等待最多 8 秒。释放应答超时会只读检查控制权。启动应答丢失时不会重发，确认控制权释放后仍会检查位姿流。即使已有位姿输出，也无法仅凭位姿流核实地图名称和匹配精度。此时先核对地图再进行运动测试。
+
+### 只读检查定位
+
+在仓库根目录运行。无参数时只校验本地路线。`--check` 依次读取两个通道各 30 帧，不申请控制权、不切换模式、不发速度。确认底盘静止、`tray_map_01` 已启动定位，检查两个通道是否均有 30/30 帧有效。出现超时、重复帧、坐标系或解析错误时，先查看日志并排查。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --check
+```
+
+### 分项空爪试验
+
+确认地图、起点和朝向正确，双爪空载、双臂收好、内置位置规划停用，退出网页速度遥控并释放控制权。全程确保行驶及转向范围净空，有人值守实体急停。程序无法核实实际地图名称、规划器设置或现场净空。每次执行都要在终端输入 `GO`，完成一项并核实已停车后再进行下一项。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --execute-empty --backend sdk --trial zero
+```
+
+输入 `GO` 后，脚本先用所选通道只读检查 3 帧地图位姿。失败时不申请控制权，检查记录保存在日志的 `precheck.samples`，不计入运动统计。接管后重新读取定位，确认停稳和起点再进入速度模式。若两路 `GetPoseStream` 都超时，请核实地图定位，必要时单独运行 `--start-localization`，待 `--check` 通过后再继续。
+
+将 `--backend sdk` 换成 `--backend console` 测另一通道。建议每项按相同的地面标记复位，交替测试两个通道，各重复三次。逐项验证通过后再增加运动范围。
+
+| `--trial` | 测试内容 |
+| --- | --- |
+| `zero` | 进入速度模式并持续发零速约 1 秒，检查底盘是否保持静止 |
+| `turn` | 从当前朝向原地左转 12° |
+| `drive` | 沿当前朝向前进 15 cm |
+| `to_tray_2` | 标准五阶段去程，第一托盘到第二托盘 |
+| `return_home` | 标准五阶段回程，第二托盘到第一托盘 |
+
+标准路线五个阶段的起点位置容差依次为 2.5、3、2、3、2 cm，起点航向容差依次为 3、3、3、1、3°。每阶段结束发零速，再检查运动标志和地图位姿至少连续稳定 0.35 秒。定位跳变、控制权丢失、故障、超时或 Ctrl+C 会中止试验并尝试停车。非零速度更新中断 250 ms 时，本机监测线程尝试通过控制台请求停车。断网或进程退出时软件无法保证停车。
+
+### 只读通信失败后的续跑
+
+`live_compare` 的 SDK 空爪标准去回程支持短暂的只读通信故障恢复。输入 `GO` 即确认本次行程可能短暂停车后自动继续，停车期间请保持路径和转身范围净空。人工中止请按 Ctrl+C，紧急情况使用实体急停。
+
+行驶或转向中遇到状态查询 HTTP 502、503、504 等短暂通信错误，程序先向 SDK 发零速。收到应答且速度监测未超时后，每次最多尝试 5 轮复核，超过 6 秒不再恢复，单次行程最多恢复两次。每轮使用原控制权和速度模式，重新查询健康状态、运动标志、里程计和实时 `map` 位姿。定位须持续更新并稳定至少 0.35 秒，距离中断前最后位姿不超过 2.5 cm、航向差不超过 3°。通过后按当前位置和原阶段目标重算速度，保留行驶段进度。事件单独记录在 `recoveries` 中。
+
+控制权丢失、急停、定位过期或跳变、速度指令结果不明、监测超时都将终止执行。不会自动重新接管、启动定位或重发非零速度。控制器只从新鲜地图帧判断定位流是否恢复，无法独立核实地图名称。启动前仍需确认使用原地图。持瓶任务和正式 `move_base` 保持原来的异常停车策略。
+
+已退出并确认停稳和释放控制权的试验，可用 `--resume-from` 指定一次完整行程中途发生只读通信故障的 JSON 日志。先离线核对断点，将 `LOG_PATH` 替换为原始记录路径。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --backend sdk --trial return_home --resume-from LOG_PATH
+```
+
+确认机器人仍在中断位置、地图和路线未变、现场满足空爪测试条件后，追加 `--execute-empty`，需要地面测量时再加 `--measure`。脚本在接管前和切换模式前后复核断点，不会从头回放。手动续跑另存为新日志并单独汇总。
+
+### 对比结果
+
+执行命令可加 `--measure`，释放控制权后按目标朝向输入地面标记偏差，依次为前偏 cm、左偏 cm、逆时针偏角 °，反向为负。回车跳过。现场试验各自保存在 `test/runs/compare/` 下的时间戳 JSON 中。可用 `--log-dir` 分开不同批次，汇总时指定同一目录。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_compare --summary
+```
+
+按项目和通道统计成功率与有效帧计数，其他列为成功试验的中位数。读取耗时包含地图位姿和控制台状态请求，指令耗时测到接口应答为止。最慢停稳时间从阶段停车请求计到稳定确认，包含观察窗口。终点平面距离和绝对航向误差分别按地图与地面实测汇总。地面测量可用于检查定位偏差。
 
 ## 旧版底盘连续示教
 
@@ -254,4 +362,4 @@ exp/.venv/bin/python -m grab_and_move.test.live_prepare --server HOST:8088 --exe
 
 上述接入流程待实现。倒液姿态调整需单独安排控制权交接，不能与总控会话同时持有控制权。跨阶段只保存抓取记录等数据，不复用旧设备权限。动作失败时抛出异常，调用方停止后续动作并向总控报告失败。
 
-底盘目标和原瓶位共用同一里程计原点。可用 `bottom_odom_m` 指定临时放置点。抓取时的记录不能替代交接时在 `chassis_base_link` 下重新测量的瓶口和量筒口坐标。
+视觉抓瓶仅记录首帧半区和像素位置，`original_bottom_odom_m` 为 `None`。放瓶需要提供与底盘目标共用里程计原点的三维放置点 `bottom_odom_m`。抓取时的记录不能替代交接时在 `chassis_base_link` 下重新测量的瓶口和量筒口坐标。

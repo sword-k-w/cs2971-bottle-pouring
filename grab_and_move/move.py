@@ -1,4 +1,4 @@
-"""用操控台示教的两条独立轨迹移动底盘。"""
+"""默认按地图标准路线用 SDK 闭环移动。显式传入旧目录时回放里程计轨迹。"""
 
 from collections.abc import Callable
 from math import radians
@@ -7,22 +7,24 @@ from time import monotonic
 
 from robot.errors import RobotError
 from robot.feedback import RobotFeedback
-from robot.interfaces import Robot
+from robot.interfaces import Robot, VelocityControl
 
 from .pick import HeldBottle
-from .routes import ODOMETRY_DIR, BaseGoal, Route, angle, load_route
+from .route_execution import follow_stages
+from .routes import BaseGoal, Route, angle, load_route, load_standard_route
 
 
 def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
-              directory: Path = ODOMETRY_DIR, timeout_s: float = 180.,
+              directory: Path | None = None, timeout_s: float = 180.,
               on_sample: Callable[[RobotFeedback], None] | None = None) -> None:
-    """以当前位姿为起点，回放 to_tray_2 或 return_home，并核实到位与停稳。"""
-    points = load_route(goal, directory)
+    """使用现有受监督会话。地图路线须已启动定位，SDK 失败时不切换通道。"""
+    route = load_standard_route(goal) if directory is None else None
+    points = load_route(goal, directory) if directory is not None else []
     session = devices.session_id
     if held is not None and held.session_id != session:
         raise RobotError("wrong_bottle_session")
 
-    def pose(state: RobotFeedback) -> BaseGoal:
+    def validate(state: RobotFeedback) -> None:
         base = state.base
         if on_sample is not None:
             on_sample(state)
@@ -35,17 +37,32 @@ def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
                 raise RobotError("grip_changed")
         elif any(grip.contact == "CANDIDATE" for grip in state.grippers.values()):
             raise RobotError("unexpected_gripper_contact")
-        return BaseGoal(*base.odometry)
 
     obs = devices.get_observation(required=(), timeout_s=1.)
-    start = pose(obs.state)
+    validate(obs.state)
     if obs.state.base.is_moving or obs.state.base.is_navigating:
         raise RobotError("base_not_stopped")
+    if route is not None:
+        base = devices.base
+        if not isinstance(base, VelocityControl):
+            raise RobotError("sdk_velocity_unavailable")
+        ctx = devices.create_action_context(observation_id=obs.observation_id,
+                                            capture_seq=obs.capture_seq, timeout_s=timeout_s)
+        result = base.follow_velocity(
+            context=ctx, validate=validate,
+            follow=lambda transport, guard: follow_stages(transport, guard, lambda _: route.stages),
+        )
+        if result.request_id != ctx.request_id or result.status != "SUCCEEDED":
+            raise RobotError(result.error.code if result.error else "route_failed")
+        return
+
+    start = BaseGoal(*obs.state.base.odometry)
     last_pose, last_change = points[0], monotonic()
 
     def arrived(state: RobotFeedback) -> bool:
         nonlocal last_pose, last_change
-        here = pose(state).relative_to(start)
+        validate(state)
+        here = BaseGoal(*state.base.odometry).relative_to(start)
         if min(here.distance(p) for p in points) > 0.12:
             raise RobotError("route_deviation")
         if here.distance(last_pose) > 0.01 or abs(angle(here.yaw_rad - last_pose.yaw_rad)) > radians(1):

@@ -398,6 +398,37 @@ class X1SdkConnection:
             sdk.HeadPose(pitch=pitch_rad, yaw=yaw_rad), timeout=timeout_s)
         self._check(result, "head_command_rejected")
 
+    def velocity_base(self, kind: Literal["sdk", "console"], *, check: Callable[[], None]):
+        """Bind one experimental transport to this lease, without changing modes.
+
+        The supervising action must check its session/deadline, planner state,
+        payload and safety feedback. No transport is selected automatically.
+        """
+        from .base_velocity import ConsoleVelocityBase, SdkVelocityBase
+
+        token = self._token
+
+        def authorized():
+            check()
+            with self._stop_lock:
+                if not token or token != self._token or self._stop_sent:
+                    raise RobotError("velocity_without_control")
+
+        def request(path, body, timeout):
+            if not token or token != self._token:
+                raise RobotError("velocity_lease_changed")
+            return self._console(path, "GET" if body is None else "POST", token,
+                                 body=body, timeout_s=timeout)
+
+        authorized()
+        if kind == "console":
+            return ConsoleVelocityBase(request, authorized, clock=self._clock)
+        if kind == "sdk":
+            sdk, _ = self._load_modules()
+            return SdkVelocityBase(request, authorized, chassis=self._stubs["chassis"],
+                                   sdk=sdk, clock=self._clock)
+        raise ValueError("Unknown velocity transport")
+
     def start_route(self, points: tuple[Vector3, ...], timeout_s: float) -> None:
         """Submit a whole demonstration as one robot-relative odometry chunk."""
         sdk, _ = self._load_modules()

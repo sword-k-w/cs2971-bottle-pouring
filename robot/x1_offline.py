@@ -329,6 +329,13 @@ class X1OfflineAdapter:
 
         # Base motion flags and odometry, only from measured reports.
         motion = _nested(status, "motion")
+        energy = _nested(status, "energy")
+        velocity_ready = (
+            safety.get("emergency_stop_active") is False and fault_alerts == [] and active_errors == 0
+            and energy.get("has_power_fault") is False and energy.get("is_charging") is False
+            and not motion.get("is_path_blocked") and not motion.get("blocked_reason")
+            and all(execution.get(f"arm_state_{side}") == "idle" for side in ("left", "right"))
+        )
         base_moving, base_navigating = motion.get("is_moving"), motion.get("is_navigating")
         for field in ("is_moving", "is_navigating"):
             motion_value = motion.get(field)
@@ -447,6 +454,7 @@ class X1OfflineAdapter:
                 base_navigating, odometry,
                 sampled_at_s=base_time if base_time is not None else joints_time,
                 is_moving=base_moving, health=health_by_device["base"],
+                velocity_ready=velocity_ready,
             ),
             head=HeadState(
                 head_yaw, head_pitch,

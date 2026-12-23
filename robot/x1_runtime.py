@@ -31,6 +31,7 @@ from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
 
 from ._checks import finite, text, vector
+from .base_velocity import VelocityBase, VelocityGuard
 from .control import ControlManager, Grant, budget
 from .errors import ObservationError, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import (
@@ -573,6 +574,51 @@ class _Head(_Reader[HeadState]):
 
 
 class _Base(_Reader[BaseState]):
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]:
+        """Run one map route with SDK feedback and writes on the current supervised lease."""
+        runtime = self._view._runtime
+        session = runtime._session
+
+        def sample() -> RobotFeedback:
+            session.check()
+            remaining = context.deadline - runtime._clock()
+            if remaining <= 0:
+                raise RobotTimeout("route_timeout")
+            state = session.sample(min(remaining, runtime._limits.io_timeout_s))
+            if (state.base.velocity_ready is not True or state.base.is_navigating is not False
+                    or state.base.is_moving is None):
+                raise RobotError("unverified_velocity_feedback")
+            validate(state)
+            return state
+
+        def motion():
+            base = sample().base
+            return base.is_moving, base.is_navigating
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            factory = getattr(runtime._connection, "velocity_base", None)
+            if factory is None:
+                raise RobotError("sdk_velocity_unavailable")
+            if sample().base.is_moving:
+                raise RobotError("base_not_stopped")
+            with VelocityGuard(stop=lambda: session.stop(reason="velocity_timeout"),
+                               read_motion=motion, clock=runtime._clock) as guard:
+                def check():
+                    session.check()
+                    guard.check()
+
+                base = factory("sdk", check=check)
+                follow(base, guard)
+            state = sample()
+            if state.base.is_moving:
+                raise RobotError("route_stop_unconfirmed")
+            return state, state.base
+
+        return runtime._execute(self._view._grant, context, "base", run)
+
     def follow_route(
         self, points: tuple[Vector3, ...], *, context: ActionContext,
         arrived: Callable[[RobotFeedback], bool],

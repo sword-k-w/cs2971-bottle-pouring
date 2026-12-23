@@ -124,25 +124,31 @@ class MoveLog:
             print("本段里程计误差", describe(self.data["odom_error"]), flush=True)
 
     def measure(self):
-        while True:
-            try:
-                text = input("现场确认已停稳后，输入相对地面标记的前偏cm 左偏cm 左转°，回车跳过 > ")
-            except (EOFError, KeyboardInterrupt):
-                return
-            if not text.strip():
-                return
-            try:
-                values = list(map(float, text.split()))
-                if len(values) == 3 and all(map(isfinite, values)):
-                    break
-            except ValueError:
-                pass
-            print("请用空格分隔三个数字，后、右、右转填负数。")
+        values = read_ground_error()
+        if values is None:
+            return
         self.data["ground_error"] = values
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(self.data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         temp.replace(self.path)
         print("已记录地面误差", describe(values))
+
+
+def read_ground_error():
+    while True:
+        try:
+            text = input("现场确认已停稳后，输入相对地面标记的前偏cm 左偏cm 左转°，回车跳过 > ")
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not text.strip():
+            return
+        try:
+            values = list(map(float, text.split()))
+            if len(values) == 3 and all(map(isfinite, values)):
+                return values
+        except ValueError:
+            pass
+        print("请用空格分隔三个数字，后、右、右转填负数。")
 
 
 def describe(error):

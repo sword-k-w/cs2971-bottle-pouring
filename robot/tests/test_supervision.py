@@ -99,6 +99,24 @@ class SupervisionTests(unittest.TestCase):
         with self.assertRaises(RobotError), self.session:
             self.fail("must not reconnect")
 
+    def test_foreground_sample_cannot_overtake_monitor_feedback(self) -> None:
+        entered, finish = Event(), Event()
+        with self.session as session, ThreadPoolExecutor(max_workers=1) as pool:
+            def blocked():
+                entered.set()
+                finish.wait(1.)
+
+            self.sdk.sample_hook.side_effect = blocked
+            pending = pool.submit(session._sample)
+            try:
+                self.assertTrue(entered.wait(.5))
+                with self.assertRaisesRegex(RobotTimeout, "feedback_timeout"):
+                    session.sample(.01)
+            finally:
+                finish.set()
+            pending.result(timeout=1.)
+            self.assertEqual(session.sample(.1).sample_seq, self.sdk.sample)
+
     def test_bad_initial_feedback_closes_without_claim(self) -> None:
         self.sdk.state = replace(self.sdk.state, base=replace(self.sdk.state.base, is_moving=None))
         with self.assertRaisesRegex(RobotError, "initial_state"), self.session:

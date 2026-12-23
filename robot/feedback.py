@@ -67,6 +67,7 @@ class LiftState(DeviceState):
 class BaseState(DeviceState):
     is_navigating: bool | None
     odometry: tuple[float, float, float] | None = None  # x_m, y_m, yaw_rad in odom
+    velocity_ready: bool = False  # SDK safety and execution flags checked for velocity control
 
     def __post_init__(self) -> None:
         super().__post_init__()

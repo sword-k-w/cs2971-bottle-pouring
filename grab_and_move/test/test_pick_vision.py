@@ -1,0 +1,210 @@
+"""四图消息、独立零位系、模型输出与控制台调用之间的边界。"""
+
+import base64
+from dataclasses import replace
+import json
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock
+import zlib
+
+from grab_and_move.pick import PickConsole, pick_bottle
+from grab_and_move.pick_gpt import EndPose, Snapshot, VIEWS, build_request, gpt_pose_planner
+from grab_and_move.pick_plan import PlanError
+from robot.feedback import Observation
+from robot.fixtures import sample_feedback, sample_frames
+
+
+ZERO = (0., 0., 0.)
+CAL = {"id": "test", "tcp_offset_m": {"left": (.10, 0., 0.), "right": (.12, 0., 0.)}}
+
+
+def observation(seq):
+    frames = sample_frames(seq)
+    for i, name in enumerate(tuple(VIEWS)[:3]):
+        frames[name] = replace(frames[name], shape=(4, 4, 3), data=bytes([30*i, 21, 42])*16)
+    return Observation("demo", str(seq), seq, seq, sample_feedback("demo"), frames, "test")
+
+
+def answer(payload):
+    msg = SimpleNamespace(refusal=None, content=json.dumps(payload))
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=msg)])
+
+
+def unpack(request):
+    return json.loads(request["messages"][1]["content"][0]["text"])
+
+
+class VisionTest(TestCase):
+    def setUp(self):
+        self.poses = {"left": EndPose("left_zero", (.15, .02, .03), ZERO),
+                      "right": EndPose("right_zero", (.24, -.06, .04), ZERO)}
+        self.devices = Mock(session_id="demo")
+        self.devices.get_observation.side_effect = (observation(i) for i in range(1, 80))
+        self.devices.confirms_observation.return_value = True
+        self.console = Mock(spec=PickConsole)
+        self.console.snapshot.side_effect = self.snapshot
+        # 两个流程用同一组像素，半区完全取决于首轮回复。
+        self.identification = dict(capture_seq=1, target_color="blue", side="right",
+                                   bottle_center_pixel=[1, 2], bottle_top_pixel=[1, 0],
+                                   bottle_bottom_pixel=[1, 3])
+        self.console.grip_verified.return_value = True
+        self.console.reached.side_effect = self.reached
+        self.console.move_and_wait.side_effect = self.move
+        self.client = Mock()
+        self.api = self.client.chat.completions.create
+        self.api.side_effect = self.respond
+        self.plan = gpt_pose_planner(self.client, "mock-model")
+
+    def snapshot(self, obs):
+        return Snapshot(obs, self.poses["left"], self.poses["right"], CAL)
+
+    def move(self, arm, pose, sample):
+        self.assertEqual(arm+"_zero", pose.frame)
+        self.poses[arm] = pose
+
+    def reached(self, task, start, current):
+        n = current.observation.capture_seq-start.observation.capture_seq
+        return n >= (3 if task.action == "lift" and task.arm == "right" else 1)
+
+    def respond(self, **request):
+        data = unpack(request)
+        if request["response_format"]["json_schema"]["name"] == "identify_bottle":
+            self.console.grip_and_wait.assert_not_called()
+            self.console.move_and_wait.assert_not_called()
+            return answer(self.identification)
+        position = data["arms"][data["arm"]]["endpoint"]["position_m"]
+        position[2 if data["subtask"]["action"] == "lift" else 0] += .10
+        return answer(dict(capture_seq=data["capture_seq"], frame=data["frame"],
+                           position_m=position, rpy_deg=ZERO))
+
+    def run_pick(self):
+        return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan)
+
+    def test_images_and_task_on_every_request(self):
+        held = self.run_pick()
+        self.assertEqual(held.arm, "left")
+        self.assertIsNone(held.original_bottom_odom_m)
+        self.assertEqual(held.initial_detection.side, "right")
+        self.assertEqual(held.initial_detection.bottle_bottom_pixel, (1, 3))
+        self.assertEqual(self.api.call_count, 7)
+        self.assertEqual(self.api.call_count, self.console.move_and_wait.call_count+1)
+        data = []
+        for index, call in enumerate(self.api.call_args_list):
+            request = call.kwargs
+            item = unpack(request)
+            content = request["messages"][1]["content"]
+            self.assertEqual(len(content), 9)
+            for i, view in enumerate(VIEWS):
+                self.assertTrue(content[i*2+1]["text"].startswith(view))
+                image = content[i*2+2]["image_url"]["url"]
+                self.assertTrue(image.startswith("data:image/png;base64,"))
+                png = base64.b64decode(image.split(",")[1])
+                raw = zlib.decompress(png[41:41+int.from_bytes(png[33:37], "big")])
+                if i < 3:
+                    self.assertEqual(raw[1:4], bytes([30*i, 21, 42]))
+                else:
+                    self.assertEqual(raw, bytes([0, 50, 60, 0, 70, 0]))
+            schema = request["response_format"]["json_schema"]
+            if index == 0:
+                self.assertEqual(schema["name"], "identify_bottle")
+                self.assertEqual(set(schema["schema"]["required"]), set(self.identification))
+                self.assertEqual(item, dict(capture_seq=1, target_color="blue", head_rgb_size_px=[4, 4]))
+                continue
+            self.assertEqual(schema["name"], "next_end_pose")
+            self.assertEqual(item["initial_detection"], self.identification)
+            self.assertEqual(item["bottle_side"], "right")
+            data.append(item)
+            self.assertNotIn("goal", item)
+            self.assertNotIn("choices", item)
+            self.assertEqual(item["color"], "blue")
+            self.assertEqual(len(item["full_task"]), 9)
+            self.assertEqual(item["frame"], item["arm"]+"_zero")
+            self.assertEqual(item["arms"]["left"]["endpoint"]["frame"], "left_zero")
+            self.assertEqual(item["arms"]["right"]["endpoint"]["frame"], "right_zero")
+        self.assertEqual([d["arm"] for d in data], ["right"]*5+["left"])
+        self.assertEqual(len({d["capture_seq"] for d in data}), len(data))
+        for turn in data[1:4]:
+            self.assertEqual(turn["subtask_start"], data[1]["subtask_start"])
+        self.assertEqual(data[2]["previous_target"], data[2]["arms"]["right"]["endpoint"])
+        self.assertIsNone(data[-1]["previous_target"])
+        self.assertEqual(data[-1]["subtask"]["action"], "receive")
+        self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
+        self.console.stop.assert_not_called()
+
+    def test_left_flow(self):
+        self.identification["side"] = "left"
+        held = self.run_pick()
+        self.assertEqual(held.initial_detection.side, "left")
+        self.assertEqual(self.console.grip_and_wait.call_args_list[0].args[:2], ("left", "open"))
+        calls = [unpack(c.kwargs) for c in self.api.call_args_list[1:]]
+        self.assertTrue(all(item["arm"] == "left" for item in calls))
+        self.assertEqual([item["subtask"]["action"] for item in calls],
+                         ["grasp", "lift", "stage", "lower", "retreat", "regrasp", "lift"])
+
+    def test_no_right_release_if_left_unconfirmed(self):
+        self.console.grip_verified.side_effect = lambda arm, sample: arm == "right"
+        with self.assertRaises(PlanError):
+            self.run_pick()
+        self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("left", "close"))
+        self.console.stop.assert_called_once()
+
+    def test_wrong_arm_stale_reply_and_unbounded_commands_rejected(self):
+        for change in ({"frame": "left_zero"}, {"capture_seq": 99}, {"speed": .1},
+                       {"position_m": [.41, 0., 0.]}, {"rpy_deg": [0., 21., 0.]},
+                       {"position_m": [.24, .08, .04], "rpy_deg": [0., 0., 18.]}):
+            self.setUp()
+            payload = dict(capture_seq=2, frame="right_zero", position_m=[.25, -.06, .04], rpy_deg=ZERO)
+            self.api.side_effect = [answer(self.identification), answer({**payload, **change})]
+            with self.subTest(change=change), self.assertRaises(PlanError):
+                self.run_pick()
+            self.console.move_and_wait.assert_not_called()
+            self.console.stop.assert_called_once()
+
+    def test_missing_stale_and_invalid_frames(self):
+        initial = observation(1)
+        for name in VIEWS:
+            frames = dict(initial.frames)
+            del frames[name]
+            sample = self.snapshot(replace(initial, frames=frames))
+            with self.assertRaises(PlanError):
+                self.plan.identify("red", sample)
+        self.api.assert_not_called()
+        stale = dict(observation(2).frames)
+        stale["left_wrist_rgb"] = initial.frames["left_wrist_rgb"]
+        self.devices.get_observation.side_effect = [initial, replace(observation(2), frames=stale)]
+        with self.assertRaises(PlanError):
+            self.run_pick()
+        self.api.assert_called_once()
+        self.console.move_and_wait.assert_not_called()
+
+    def test_invalid_identification_stops_before_opening(self):
+        for change in ({"side": "unknown", "bottle_center_pixel": None, "bottle_top_pixel": None,
+                        "bottle_bottom_pixel": None}, {"side": "center"}, {"target_color": "red"},
+                       {"capture_seq": 2}, {"capture_seq": True}, {"action": "open"},
+                       {"bottle_center_pixel": [4, 0]}, {"bottle_bottom_pixel": [0, -1]},
+                       {"bottle_top_pixel": [0, 4]}, {"bottle_center_pixel": None},
+                       {"bottle_top_pixel": [True, 0]}, {"bottle_bottom_pixel": [2]}):
+            self.setUp()
+            self.identification.update(change)
+            with self.subTest(change=change), self.assertRaises(PlanError):
+                self.run_pick()
+            self.api.assert_called_once()
+            self.console.grip_and_wait.assert_not_called()
+            self.console.move_and_wait.assert_not_called()
+            self.console.stop.assert_called_once()
+
+    def test_replaced_initial_observation_stops_before_opening(self):
+        self.devices.confirms_observation.return_value = False
+        with self.assertRaisesRegex(PlanError, "识别期间"):
+            self.run_pick()
+        self.devices.confirms_observation.assert_called_once_with("1")
+        self.console.grip_and_wait.assert_not_called()
+        self.console.move_and_wait.assert_not_called()
+        self.console.stop.assert_called_once()
+
+    def test_cross_arm_history_blocked(self):
+        sample = self.snapshot(observation(1))
+        detection = self.plan.identify("blue", sample)
+        with self.assertRaises(PlanError):
+            build_request("offline", detection, 6, sample, sample.left, sample.right)

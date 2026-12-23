@@ -25,8 +25,8 @@ def read_route(path):
 
 
 class ReplayConsole(PourConsole):
-    def rpc(self, key, **data):
-        return self._call("rpc", {"key": key, "data": data})
+    def rpc(self, key, *, timeout_s=1., **data):
+        return self._call("rpc", {"key": key, "data": data}, timeout_s=timeout_s)
 
     def command(self, key, **data):
         if not self._token:
@@ -36,12 +36,7 @@ class ReplayConsole(PourConsole):
         if reply.get("is_success") is not True:
             raise RobotError(f"{key} 未确认成功")
 
-    def feedback(self):
-        status = self.status()
-        if (status.get("connected") is not True or status.get("telemetry_paused")
-                or status["drive"].get("enabled") is not False
-                or (status.get("job") or {}).get("state") in ("running", "pending")):
-            raise RobotError("控制台不就绪")
+    def motion_flags(self):
         state = json.loads(self.rpc("RobotStatus/GetRobotStatus")["json"])
         safety, motion, execution = state["safety"], state["motion"], state["execution"]
         components = safety["component_health"]
@@ -58,6 +53,15 @@ class ReplayConsole(PourConsole):
         flags = motion["is_moving"], motion["is_navigating"]
         if any(type(f) is not bool for f in flags):
             raise RobotError("运动状态未知")
+        return flags
+
+    def feedback(self):
+        status = self.status()
+        if (status.get("connected") is not True or status.get("telemetry_paused")
+                or status["drive"].get("enabled") is not False
+                or (status.get("job") or {}).get("state") in ("running", "pending")):
+            raise RobotError("控制台不就绪")
+        flags = self.motion_flags()
         odom = self.rpc("ChassisController/GetOdometry")
         stamp = odom["header"]["stamp"]
         ts = stamp["sec"] + stamp["nanosec"] * 1e-9

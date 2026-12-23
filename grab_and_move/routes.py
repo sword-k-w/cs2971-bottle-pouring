@@ -1,4 +1,4 @@
-"""路线目录、位姿计算和旧版里程计示范读取。"""
+"""路线目录、位姿计算和五阶段地图路线与旧版里程计示范读取。"""
 
 from dataclasses import dataclass
 import json
@@ -80,3 +80,86 @@ def load_route(route: Route, directory: Path = ODOMETRY_DIR) -> list[BaseGoal]:
     if not isinstance(data, dict) or data.get("route") != route or data.get("version") != 1:
         raise ValueError(f"示教文件的路线或版本不匹配 {path}")
     return waypoints(data.get("samples"))
+
+
+@dataclass(frozen=True)
+class Stage:
+    kind: Literal["ROTATE", "DRIVE"]
+    start: BaseGoal
+    goal: BaseGoal
+    reference: tuple[BaseGoal, ...]
+    delta_yaw_rad: float
+    length_m: float  # 原地转向记为 0，直行取实算的参考折线长度
+
+
+@dataclass(frozen=True)
+class StandardRoute:
+    name: Route
+    map_name: str
+    start: BaseGoal
+    goal: BaseGoal
+    stages: tuple[Stage, ...]
+
+
+def _number(value) -> bool:
+    return type(value) in (int, float) and isfinite(value)
+
+
+def _map_pose(row) -> BaseGoal:
+    if not isinstance(row, list) or len(row) != 3 or not all(map(_number, row)):
+        raise ValueError("地图位姿需要三个有限数值")
+    return BaseGoal(*row)
+
+
+def _read_stage(raw, number: int, previous: BaseGoal) -> Stage:
+    turning = number % 2 == 1
+    if (not isinstance(raw, dict) or type(raw.get("stage")) is not int
+            or raw["stage"] != number or raw.get("kind") != ("ROTATE" if turning else "DRIVE")
+            or not isinstance(raw.get("reference"), list)):
+        raise ValueError(f"阶段 {number} 类型或顺序错误")
+    start, goal = _map_pose(raw.get("start")), _map_pose(raw.get("goal"))
+    delta = angle(goal.yaw_rad - start.yaw_rad)
+    if (start != previous or not _number(raw.get("delta_yaw_rad"))
+            or abs(delta - raw["delta_yaw_rad"]) > 1e-6):
+        raise ValueError(f"阶段 {number} 位姿不连续或转角不符")
+    points = tuple(_map_pose(p) for p in raw["reference"])
+    length = 0.
+    if turning:
+        if (points or start.distance(goal) > 1e-6 or raw.get("length_m") is not None
+                or not radians(45) <= abs(delta) <= radians(135)):
+            raise ValueError(f"阶段 {number} 不是原地转向")
+    else:
+        if len(points) < 2 or points[0] != start or points[-1] != goal:
+            raise ValueError(f"阶段 {number} 参考点首尾与目标不符")
+        for a, b in zip(points, points[1:]):
+            step = a.distance(b)
+            bearing = atan2(b.y_m - a.y_m, b.x_m - a.x_m)
+            if (not 0 < step <= .10 or abs(angle(bearing - a.yaw_rad)) > radians(30)
+                    or abs(angle(b.yaw_rad - a.yaw_rad)) > radians(30)):
+                raise ValueError(f"阶段 {number} 参考点间距或方向异常")
+            length += step
+        if not _number(raw.get("length_m")) or abs(length - raw["length_m"]) > 1e-6:
+            raise ValueError(f"阶段 {number} 长度不符")
+    return Stage(raw["kind"], start, goal, points, delta, length)
+
+
+def load_standard_route(name: Route, directory: Path = ROUTE_DIR, *,
+                        map_name: str = "tray_map_01") -> StandardRoute:
+    """读取版本 2 全局地图路线，不转换为相对里程计轨迹。"""
+    path = route_path(directory, name)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or data.get("version") != 2 or data.get("route") != name
+            or data.get("frame") != "map" or not map_name or data.get("map_name") != map_name
+            or data.get("pose_columns") != ["x_m", "y_m", "yaw_rad"]
+            or not isinstance(data.get("stages"), list) or len(data["stages"]) != 5):
+        raise ValueError(f"地图、路线、版本或阶段数不匹配 {path}")
+    start, goal = _map_pose(data.get("start")), _map_pose(data.get("goal"))
+    stages = []
+    previous = start
+    for i, raw in enumerate(data["stages"], 1):
+        stage = _read_stage(raw, i, previous)
+        stages.append(stage)
+        previous = stage.goal
+    if previous != goal:
+        raise ValueError("最后阶段与路线终点不符")
+    return StandardRoute(name, map_name, start, goal, tuple(stages))
