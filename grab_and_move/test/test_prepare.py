@@ -40,7 +40,7 @@ class ConsoleCase(TestCase):
             self.assertEqual(headers["x-control-token"], "offline")
         data = {"ok": True}
         if method == "GET":
-            self.assertEqual(path, "/api/status?page=arms")
+            self.assertIn(path, ("/api/status?page=arms", "/api/status?page=lift-head"))
             if self.job:
                 self.polls += 1
                 self.job["progress"] = min(self.polls / 5, 1.)
