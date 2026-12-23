@@ -20,6 +20,7 @@ class ConsoleCase(TestCase):
         self.owned = False
         self.contact = None
         self.grip = .501
+        self.height_m = .40
         self.job = {}
         self.positions = {"left": [0.] * 6, "right": [0.] * 6}
         self.polls = 0
@@ -27,7 +28,7 @@ class ConsoleCase(TestCase):
         self.hook = lambda status: None
         self.http = self.enterContext(patch("grab_and_move.pour_console.HTTPConnection"))
         self.http.return_value.request.side_effect = self.request
-        for module in ("prepare_pour", "pour_console"):
+        for module in ("prepare_pour", "pour_console", "move_pose"):
             self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: self.t))
             self.enterContext(patch(f"grab_and_move.{module}.sleep", self.advance))
 
@@ -46,13 +47,18 @@ class ConsoleCase(TestCase):
                 if self.polls == 6:
                     self.job.update(state="succeeded", finished=self.t)
                     cmd = self.jobs[-1]
-                    self.positions[cmd["side"]] = cmd["targets"][0]
+                    if self.job["kind"] == "lift":
+                        self.height_m = cmd["target"]
+                    else:
+                        side = cmd["side"] if "side" in cmd else cmd["sides"][0]
+                        self.positions[side] = cmd["targets"][0]
             readings = {
                 "health": {"health": {"active_error_count": 0},
                            "safety": {"emergency_stop_active": False, "fault_alerts": []},
                            "motion": {"is_navigating": False, "is_moving": bool(self.job)},
                            "execution": {"is_holding_object": self.contact}},
                 "left_grip": {"position": self.grip}, "right_grip": {"position": -.01},
+                "lift": {"position": self.height_m}, "mode": {"mode": 1},
                 "left_joints": {"position": self.positions["left"]},
                 "right_joints": {"position": self.positions["right"]},
             }
@@ -69,13 +75,13 @@ class ConsoleCase(TestCase):
                 data["token"] = "offline"
             elif path == "/api/control/release":
                 self.owned = False
-            elif path == "/api/joints":
+            elif path in ("/api/joints", "/api/lift"):
                 self.assertTrue(self.owned)
                 if self.jobs:
                     self.assertGreaterEqual(self.polls, 5)
                 self.jobs.append(json.loads(body))
                 self.polls = 0
-                self.job = dict(kind="joints", state="running", id=str(len(self.jobs)))
+                self.job = dict(kind=path.split("/")[-1], state="running", id=str(len(self.jobs)))
                 if not self.ack_only:
                     data["job_id"] = self.job["id"]
             else:
