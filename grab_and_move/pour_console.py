@@ -1,13 +1,16 @@
-"""倒液姿态专用的 8088 HTTP 客户端，无 SDK 连接。"""
+"""移动前后与倒液姿态共用的 8088 HTTP 客户端，无 SDK 连接。"""
 
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 import logging
+from math import radians
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
-from robot.errors import RobotError
+from robot.errors import RobotError, RobotTimeout
+
+from .console_feedback import fresh_stamp
 
 
 class JointJobConflict(RobotError):
@@ -62,14 +65,30 @@ class PourConsole:
             raise RobotError("控制台急停、故障、恢复模式或底盘正在驾驶")
         return status
 
-    def ready(self):
-        # A foreground arms-page query wakes idle console telemetry.
-        deadline = monotonic() + 3.
+    def ready(self, *, required=(), optional=()):
+        """唤醒遥测。各通道异步刷新，等到同一份状态中的指定读数都有效。"""
+        deadline = monotonic() + (5. if required or optional else 3.)
         while True:
             status = self.status()
+            expired = monotonic() >= deadline
             if status.get("connected") is True and not status.get("telemetry_paused"):
-                return status
-            if monotonic() >= deadline:
+                pending = []
+                for key in (*required, *optional):
+                    if key.endswith("_joints") and status.get("arm_poll_paused"):
+                        pending.append(key)
+                        continue
+                    try:
+                        fresh_stamp(status, key)
+                    except RobotError:
+                        pending.append(key)
+                if not pending:
+                    return status
+                if expired:
+                    missing = [key for key in pending if key in required]
+                    if missing:
+                        raise RobotTimeout(f"等待控制台反馈超时，缺失或过期项 {', '.join(missing)}")
+                    return status
+            elif expired:
                 raise RobotError("控制台未连接或遥测暂停")
             sleep(.2)
 
@@ -104,9 +123,26 @@ class PourConsole:
             finally:
                 self._token = None
 
-    def joints(self, side, target, speed):
+    def _submit_job(self, path, body):
         if not self._token:
             raise RobotError("尚未取得控制台控制权")
-        reply = self._call("joints", {"side": side, "targets": [list(target)], "speed": speed})
+        reply = self._call(path, body)
         job = reply.get("job", reply)
         return reply.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
+
+    def joints(self, side, target, speed):
+        return self._submit_job("joints", {"side": side, "targets": [list(target)], "speed": speed})
+
+    def joint_home(self, side):
+        """与网页 jointHome 一致，单臂六关节回零，面板默认 5°/s。"""
+        if side not in ("right", "left"):
+            raise ValueError("无效的回零侧")
+        return self._submit_job("joints", {
+            "sides": [side], "targets": [[0.] * 6], "speed": radians(5.),
+        })
+
+    def lift(self, height_m: float):
+        """控制台升降绝对高度，面板默认 5 cm/s。"""
+        if not 0. <= height_m <= .78:
+            raise ValueError("升降目标超出控制台范围")
+        return self._submit_job("lift", {"target": height_m, "speed": .05})

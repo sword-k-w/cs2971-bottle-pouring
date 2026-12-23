@@ -1,11 +1,13 @@
 # 抓放瓶与底盘移动
 
-已实现底盘示教与回放、双臂倒液姿态调整。抓取和放瓶仍为接口占位，调用时会抛出 `NotImplementedError`。
+已实现移动前后姿态调整、底盘示教与回放、双臂倒液姿态调整。抓取和放瓶仍为接口占位，调用时会抛出 `NotImplementedError`。
 
 | 动作 | 调用 | 完成条件 |
 | --- | --- | --- |
 | [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color)` | 选中目标颜色，试提确认夹持，记录原瓶位 |
+| [准备移动](move_pose.py) | `prepare_move("HOST:8088", held)` | 机身升至 50 cm，右臂、左臂依次完成关节回零任务 |
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
+| [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
 | [放下瓶子](place.py) | `place_bottle(devices, held)` | 瓶子稳定放回原位，夹爪松开，机械臂撤回 |
 
@@ -15,7 +17,7 @@
 | --- | --- |
 | `grab_and_move/` | 推理入口、抓取、移动、倒液姿态、放瓶，以及运行时用到的路线读取和控制台客户端 |
 | `tools/` | 单条路线录制 `record_route`、多轮示教 `record_demo`、转向标定 `live_turn`、日志分析 `move_log`、轨迹分段 `preprocess`、批处理与绘图 `preprocess_demo`、标准路线合成 `build_routes` |
-| `test/` | 单元测试 `test_*.py`、倒液姿态验证 `live_prepare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
+| `test/` | 单元测试 `test_*.py`、移动前后姿态验证 `live_move_pose`、倒液姿态验证 `live_prepare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
 
 推理模块不导入 `tools` 或 `test`。地图放在 `maps/`，默认路线放在 `routes/`，示范和实验记录共用 `test/runs/`。旧的 `test.live_move --manual` 命令仍会转交给 `tools.record_demo`。
 
@@ -30,6 +32,46 @@ exp/.venv/bin/python -m grab_and_move.tools.build_routes
 - 两个方向分别合成。每个托盘取三次抵达与三次出发的平均位姿，航向按圆周平均。每个方向用三次拐角转向前后的平均位置作为固定转心。
 - 每段行驶按弧长比例对齐、等权平均，沿全段线性分摊首尾位置修正，使转向时位置不变。阶段间共用边界位姿。对比图按原始定位点到标准折线的最短距离统计偏离。
 - 版本 2 的 `start`、`goal` 和 `reference` 中的位姿依次为 x、y、航向，单位为米、米、弧度。`ROTATE` 在原地转向，`DRIVE` 的参考点间隔约 5 cm。全局坐标路线供后续闭环控制使用，当前 `move_base` 仅支持版本 1 的里程计回放。
+
+## 准备移动与移动结束
+
+去程和返程均可调用这两个独立入口。调用前确认底盘停稳、升降和双臂运动范围净空、有人值守急停，并释放网页或 SDK 会话的控制权。准备移动前还需确认已切换到关节位置模式。两个函数都自行申请并释放控制权，不能嵌套在 `move_base` 的控制会话中。
+
+```python
+from grab_and_move import prepare_move, finish_move
+
+prepare_move("HOST:8088", held)  # 出发前
+# 由调用方单独接管并执行 move_base，成功停稳且释放控制权后再继续
+finish_move("HOST:8088", held)   # 到达后
+```
+
+空爪时省略 `held`。持瓶时传入抓取返回的 `HeldBottle`，或在人工确认后传入 `"left"` 或 `"right"`，沿用倒液姿态的夹持监测。两个入口均不操作夹爪，也不验证碰撞或瓶身是否直立。
+
+升降通过 `/api/lift` 下发绝对高度，使用面板默认速度 5 cm/s。等待任务成功并核对最新高度误差不超过 5 mm，最多等待 20 秒。准备移动随后按控制台单臂回零按钮的格式调用两次 `/api/joints`，各臂六个目标均为 0 rad，使用面板默认速度 5°/s。每臂最多等待 50 秒，以任务状态 `succeeded` 为准，未单独验收实际关节角误差。任务失败、超时或反馈异常时中止后续步骤，接管后发生异常会请求停止，不重发运动指令。新入口仅做过离线测试。
+
+### 分项真机测试
+
+在仓库根目录运行 [live_move_pose.py](test/live_move_pose.py)。以下命令使用示例控制台地址，请按现场地址替换。先只读查看高度、控制权、运动状态、机械臂模式和双臂关节角。只读模式不会申请控制权。
+
+保持机器人上的 8088 后台服务运行即可，无需打开网页。首次查询会唤醒遥测，脚本每 0.2 秒查询一次，最多等待 5 秒，仍要求读数在 2 秒内更新。只读检查会标出暂不可用的机械臂信息。执行前若必要反馈持续缺失，程序会报告字段名并中止。准备移动需要机械臂模式，移动结束无需等待模式和关节角。持瓶时还要等指定侧的夹爪反馈。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_move_pose --server 192.168.31.125:8088
+```
+
+确认已释放其他会话的控制权、双爪空载、底盘停稳、全程净空且有人值守急停。确认机械臂处于关节位置模式后，执行准备移动。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_move_pose prepare --server 192.168.31.125:8088 --execute-empty
+```
+
+核对机身高度约 50 cm、双臂已回零。确认停稳和下降路径净空后，单独执行移动结束，核对机身高度约 40 cm。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_move_pose finish --server 192.168.31.125:8088 --execute-empty
+```
+
+两条命令都不会驾驶底盘。持瓶测试时确认指定侧夹稳、另一爪空载，将 `--execute-empty` 换成 `--execute-held left` 或 `--execute-held right`。省略执行参数时即使指定动作也只读。执行参数会直接启动所选动作，无二次提示。关节读数仅供核对。若提示任务完成后读取状态失败，请先用只读命令核实，避免重复执行。
 
 ## 旧版底盘连续示教
 
@@ -206,9 +248,9 @@ exp/.venv/bin/python -m grab_and_move.test.live_prepare --server HOST:8088 --exe
 
 ## 与总控的分工
 
-- 抓取阶段由 `grasp_factory` 创建的控制器依次调用 `pick_bottle`、`move_base` 和 `prepare_pour_pose`。随后控制器需单独采集新观测、验证直立持瓶和交接几何并生成 `HoldReport`。总控的 [GraspAdapter](../controller/adapters/grasp.py) 校验报告并生成 `PourReady`。
+- 抓取阶段由 `grasp_factory` 创建的控制器依次调用 `pick_bottle`、`prepare_move`、`move_base`、`finish_move` 和 `prepare_pour_pose`。随后控制器需单独采集新观测、验证直立持瓶和交接几何并生成 `HoldReport`。总控的 [GraspAdapter](../controller/adapters/grasp.py) 校验报告并生成 `PourReady`。
 - 出液对准、倾倒和回正由 `pouring/` 负责，详见[交接协议](../docs/interfaces.md)。
-- 归位阶段由 `reset_factory` 创建的控制器复核交接状态，调用返程移动和放瓶。
+- 归位阶段由 `reset_factory` 创建的控制器复核交接状态，依次调用 `prepare_move`、返程 `move_base`、`finish_move` 和 `place_bottle`。
 
 上述接入流程待实现。倒液姿态调整需单独安排控制权交接，不能与总控会话同时持有控制权。跨阶段只保存抓取记录等数据，不复用旧设备权限。动作失败时抛出异常，调用方停止后续动作并向总控报告失败。
 
