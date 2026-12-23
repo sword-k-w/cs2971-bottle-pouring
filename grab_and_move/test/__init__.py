@@ -1,1 +1,1 @@
-"""Offline tests and an opt-in X1 pose check."""
+"""离线测试及显式启用的真机验证脚本。"""

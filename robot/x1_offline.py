@@ -328,12 +328,18 @@ class X1OfflineAdapter:
         if active_errors:
             warnings.add(f"active_error_count: {active_errors}")
 
-        # The vendor motion flags are not trusted for gating: their scope is
-        # ambiguous (chassis versus arm state) and caused false blocks on the
-        # real robot, so the base stays unknown and a reported True is only
-        # kept as a warning. See docs/x1-device.md.
+        # General supervision keeps the ambiguous vendor flags unknown (see
+        # docs/x1-device.md). Route execution also checks the raw pair alongside
+        # map pose or odometry. A partial or malformed pair cannot authorize a route.
         motion = _nested(status, "motion")
         base_moving = base_navigating = None
+        energy = _nested(status, "energy")
+        velocity_ready = (
+            safety.get("emergency_stop_active") is False and fault_alerts == [] and active_errors == 0
+            and energy.get("has_power_fault") is False and energy.get("is_charging") is False
+            and not motion.get("is_path_blocked") and not motion.get("blocked_reason")
+            and all(execution.get(f"arm_state_{side}") == "idle" for side in ("left", "right"))
+        )
         for field in ("is_moving", "is_navigating"):
             motion_value = motion.get(field)
             if motion_value is True:
@@ -452,6 +458,9 @@ class X1OfflineAdapter:
                 base_navigating, odometry,
                 sampled_at_s=base_time if base_time is not None else joints_time,
                 is_moving=base_moving, health=health_by_device["base"],
+                velocity_ready=velocity_ready,
+                route_flags=(motion["is_moving"], motion["is_navigating"])
+                if all(type(motion.get(k)) is bool for k in ("is_moving", "is_navigating")) else None,
             ),
             head=HeadState(
                 head_yaw, head_pitch,

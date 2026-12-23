@@ -137,6 +137,7 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(result.usable)
         self.assertIsNone(result.feedback.base.is_moving)
         self.assertIsNone(result.feedback.base.is_navigating)
+        self.assertEqual(result.feedback.base.route_motion, (True, True))
         self.assertIn("base reports is_moving (ignored)", result.warnings)
         self.assertIn("base reports is_navigating (ignored)", result.warnings)
 

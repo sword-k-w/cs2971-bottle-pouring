@@ -39,6 +39,7 @@ from typing import Any, Literal
 from ._checks import finite, text
 from .errors import ConsoleJointConflict, RobotError, RobotTimeout
 from .feedback import SensorFrame
+from .types import Vector3
 from .results import Device
 
 ConsoleCall = Callable[[str, str, str | None, dict[str, Any] | None], dict[str, Any]]
@@ -385,6 +386,61 @@ class X1SdkConnection:
         result = self._stubs["head"].set_pose(
             sdk.HeadPose(pitch=pitch_rad, yaw=yaw_rad), timeout=timeout_s)
         self._check(result, "head_command_rejected")
+
+    def velocity_base(self, kind: Literal["sdk", "console"], *, check: Callable[[], None]):
+        """Bind one experimental transport to this lease, without changing modes.
+
+        The supervising action must check its session/deadline, planner state,
+        payload and safety feedback. No transport is selected automatically.
+        """
+        from .base_velocity import ConsoleVelocityBase, SdkVelocityBase
+
+        token = self._token
+
+        def authorized():
+            check()
+            with self._stop_lock:
+                if not token or token != self._token or self._stop_sent:
+                    raise RobotError("velocity_without_control")
+
+        def request(path, body, timeout):
+            if not token or token != self._token:
+                raise RobotError("velocity_lease_changed")
+            return self._console(path, "GET" if body is None else "POST", token,
+                                 body=body, timeout_s=timeout)
+
+        authorized()
+        if kind == "console":
+            return ConsoleVelocityBase(request, authorized, clock=self._clock)
+        if kind == "sdk":
+            sdk, _ = self._load_modules()
+            return SdkVelocityBase(request, authorized, chassis=self._stubs["chassis"],
+                                   sdk=sdk, clock=self._clock)
+        raise ValueError("Unknown velocity transport")
+
+    def start_route(self, points: tuple[Vector3, ...], timeout_s: float) -> None:
+        """Submit a whole demonstration as one robot-relative odometry chunk."""
+        sdk, _ = self._load_modules()
+        chassis = self._stubs["chassis"]
+        if not points or any(len(p) != 3 or not all(map(isfinite, p)) for p in points):
+            raise ValueError("invalid_route")
+        mode = sdk.CoordinateSystemModeParam(coordinate_system_mode=sdk.CoordinateSystemMode.ODOMETRY)
+        path = sdk.ChassisPositionList(chunk_id=0, positions=[
+            sdk.ChassisPosition(x=x, y=y, yaw=yaw) for x, y, yaw in points
+        ])
+        deadline = self._clock() + timeout_s
+        for call, args in (
+            (chassis.set_trajectory_coord_system_mode, (mode,)),
+            (chassis.reset_navigation_chunk_id, ()),
+            (chassis.send_relative_pose_based_robot_to_navigation, (path,)),
+        ):
+            # Never hold the independent stop lock while waiting on an SDK RPC.
+            with self._stop_lock:
+                if self._stop_sent or not self._token:
+                    raise RobotError("route_without_control")
+            remaining = deadline - self._clock()
+            if remaining <= 0 or call(*args, timeout=remaining).is_success is not True:
+                raise RobotError("route_rejected")
 
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None:
         finite(distance_m, "distance_m")
