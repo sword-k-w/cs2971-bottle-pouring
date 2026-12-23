@@ -4,9 +4,10 @@ Backends must enforce ownership, phase, timeouts and single-use requests at disp
 Protocol conformance alone does not authorize a motion.
 """
 
-from collections.abc import Collection
-from typing import Protocol
+from collections.abc import Callable, Collection
+from typing import Protocol, runtime_checkable
 
+from .base_velocity import VelocityBase, VelocityGuard
 from .feedback import (
     ArmState,
     BaseState,
@@ -18,7 +19,7 @@ from .feedback import (
 )
 from .results import ExecutionResult, StopResult, TrajectoryResult, ValidationResult
 from .trajectory import Trajectory
-from .types import ActionContext, Arm, Mode, MotionState, SessionPhase
+from .types import ActionContext, Arm, Mode, MotionState, SessionPhase, Vector3
 
 
 class ArmReader(Protocol):
@@ -63,7 +64,24 @@ class BaseReader(Protocol):
     def get_state(self) -> BaseState: ...
 
 
+@runtime_checkable
+class VelocityControl(Protocol):
+    """Optional X1 capability. The runtime owns authorization and the stop path."""
+
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]: ...
+
+
 class BaseControl(BaseReader, Protocol):
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        """Follow (x_m, y_m, yaw_rad) in the starting base frame. Check feedback until arrival."""
+        ...
+
     def move(self, distance_m: float, *, context: ActionContext) -> ExecutionResult[BaseState]:
         """Travel along the initial forward axis, positive forward."""
         ...

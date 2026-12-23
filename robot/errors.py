@@ -9,6 +9,10 @@ class StateReadError(RobotError):
     """Required state could not be verified."""
 
 
+class TransientReadError(StateReadError):
+    """Transport failure of a read-only operation, never a rejected command."""
+
+
 class ObservationError(RobotError):
     """The capture could not be published."""
 

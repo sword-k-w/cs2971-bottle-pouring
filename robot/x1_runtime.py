@@ -32,6 +32,7 @@ from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
 
 from ._checks import finite, text
+from .base_velocity import VelocityBase, VelocityGuard
 from .control import ControlManager, Grant, budget
 from .errors import ObservationError, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import (
@@ -61,7 +62,7 @@ from .supervision import (
     SupervisionPolicy,
 )
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
-from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase
+from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase, Vector3
 from .x1_backend import X1Backend, X1Connection
 from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose
 
@@ -550,6 +551,80 @@ class _Head(_Reader[HeadState]):
 
 
 class _Base(_Reader[BaseState]):
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]:
+        """Run one map route with SDK feedback and writes on the current supervised lease."""
+        runtime = self._view._runtime
+        session = runtime._session
+
+        def sample() -> RobotFeedback:
+            remaining = runtime._action_remaining(context)
+            state = session.sample(min(remaining, runtime._limits.io_timeout_s))
+            moving, navigating = state.base.route_motion
+            if not state.base.velocity_ready or navigating is not False or moving is None:
+                raise RobotError("unverified_velocity_feedback")
+            validate(state)
+            return state
+
+        def motion():
+            return sample().base.route_motion
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            factory = getattr(runtime._connection, "velocity_base", None)
+            if factory is None:
+                raise RobotError("sdk_velocity_unavailable")
+            if sample().base.route_motion[0]:
+                raise RobotError("base_not_stopped")
+            with VelocityGuard(stop=lambda: session.stop(reason="velocity_timeout"),
+                               read_motion=motion, clock=runtime._clock) as guard:
+                def check():
+                    runtime._action_remaining(context)
+                    guard.check()
+
+                base = factory("sdk", check=check)
+                follow(base, guard)
+            state = sample()
+            if state.base.route_motion[0]:
+                raise RobotError("route_stop_unconfirmed")
+            return state, state.base
+
+        return runtime._execute(self._view._grant, context, "base", run)
+
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        runtime = self._view._runtime
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            def budget_s() -> float:
+                return min(runtime._action_remaining(context), runtime._limits.io_timeout_s)
+
+            before = runtime._session.sample(budget_s())
+            if before.base.odometry is None or before.base.route_motion != (False, False):
+                raise RobotError("unverified_base")
+            # Recheck the caller's grip and route constraints on the dispatch sample.
+            if arrived(before):
+                raise RobotError("route_start_at_goal")
+            runtime._connection.start_route(points, budget_s())
+            consecutive = 0
+            while True:
+                state = runtime._session.sample(budget_s())
+                base = state.base
+                if None in base.route_motion or base.odometry is None:
+                    raise RobotError("missing_route_feedback")
+                if arrived(state) and base.route_motion == (False, False):
+                    consecutive += 1
+                    if consecutive == 2:
+                        return state, base
+                else:
+                    consecutive = 0
+                sleep(0.1)
+
+        return runtime._execute(self._view._grant, context, "base", run)
+
     def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
         finite(distance, "distance_m")
         finite(angle, "angle_rad")

@@ -36,6 +36,7 @@ from ._checks import text
 from .errors import RobotError
 from .feedback import RobotFeedback, SensorFrame
 from .results import Device, DeviceStop, Failure
+from .types import Vector3
 from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdapter
 
 # SDK calls each live wrapper must map, for the real-machine verification pass:
@@ -91,6 +92,9 @@ class X1Connection(Protocol):
     def set_lift(self, height_m: float, timeout_s: float) -> None: ...
     def set_head(self, yaw_rad: float, pitch_rad: float, timeout_s: float) -> None: ...
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None: ...
+    def start_route(self, points: tuple[Vector3, ...], timeout_s: float) -> None:
+        """Submit one robot-relative navigation path. The runtime monitors completion."""
+        ...
     def release(self, timeout_s: float) -> None: ...
     def close(self, timeout_s: float) -> None:
         """Also safe after partial connection. Report incomplete cleanup."""

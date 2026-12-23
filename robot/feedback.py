@@ -67,10 +67,27 @@ class LiftState(DeviceState):
 class BaseState(DeviceState):
     is_navigating: bool | None
     odometry: tuple[float, float, float] | None = None  # x_m, y_m, yaw_rad in odom
+    velocity_ready: bool = False  # SDK safety and execution flags checked for velocity control
+    # Vendor flags have ambiguous scope. Only route execution uses them as extra
+    # vetoes alongside measured map pose or odometry, never for general supervision.
+    route_flags: tuple[bool, bool] | None = None
+
+    @property
+    def route_motion(self) -> tuple[bool | None, bool | None]:
+        if self.route_flags is not None:
+            return self.route_flags
+        return self.is_moving, self.is_navigating
 
     def __post_init__(self) -> None:
         super().__post_init__()
         flag(self.is_navigating, "is_navigating")
+        if type(self.velocity_ready) is not bool:
+            raise ValueError("Invalid velocity readiness")
+        if self.route_flags is not None and (
+            not isinstance(self.route_flags, tuple) or len(self.route_flags) != 2
+            or any(type(v) is not bool for v in self.route_flags)
+        ):
+            raise ValueError("Invalid route motion flags")
         if self.odometry is not None:
             vector(self.odometry, 3, "odometry")
 
