@@ -18,9 +18,11 @@ _LIFT_TOLERANCE_M = .005
 def _wait_job(console, observe, before, job_id, kind, timeout_s, *, height_m=None):
     previous_id = (before.get("job") or {}).get("id")
     deadline = monotonic() + timeout_s
+    lift_page = height_m is not None
     while True:
         sleep(.2)
-        status = console.status()
+        status = console.status(lift=True) if lift_page else console.status()
+        lift_page = height_m is not None and not lift_page
         observe(status)
         if monotonic() >= deadline:
             raise RobotTimeout(f"控制台 {kind} 任务或到位确认超时")

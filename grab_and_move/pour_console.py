@@ -63,12 +63,12 @@ class PourConsole:
         finally:
             conn.close()
 
-    def status(self):
+    def status(self, *, lift=False):
         # Every motion wait polls this endpoint at 0.2 s intervals.
         if self._token and monotonic() >= self._next_pulse:
             self._call("control/heartbeat", {})
             self._next_pulse = monotonic() + 1.
-        status = self._call("status?page=arms")
+        status = self._call("status?page=lift-head" if lift else "status?page=arms")
         if self._token and status.get("mine") is not True:
             raise RobotError("控制台控制权已丢失")
         if (status.get("estopped") is not False or status.get("fault")
@@ -79,8 +79,12 @@ class PourConsole:
     def ready(self, *, required=(), optional=()):
         """唤醒遥测。各通道异步刷新，等到同一份状态中的指定读数都有效。"""
         deadline = monotonic() + (5. if required or optional else 3.)
+        # 仅访问 arms 页时，空闲后的升降读数可能一直停留在旧缓存。
+        need_lift = "lift" in required or "lift" in optional
+        lift = need_lift
         while True:
-            status = self.status()
+            status = self.status(lift=True) if lift else self.status()
+            lift = need_lift and not lift
             expired = monotonic() >= deadline
             if status.get("connected") is True and not status.get("telemetry_paused"):
                 pending = []

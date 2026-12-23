@@ -48,6 +48,22 @@ class LiveMovePoseTests(ConsoleCase):
         self.assertLess(self.t, 106.)
         self.assertEqual(self.posts, [])
 
+    def test_read_only_wakes_lift_and_arm_pages(self):
+        pages = []
+
+        def delayed(status):
+            page = self.http.return_value.request.call_args.args[1]
+            pages.append(page)
+            if "/api/status?page=lift-head" not in pages[:-1]:
+                status["reading_times"]["lift"] -= 581.
+            if "/api/status?page=arms" not in pages[:-1]:
+                status["reading_times"]["mode"] -= 30.
+
+        self.hook = delayed
+        self.assertEqual(self.run_cli(), 0, self.output.getvalue())
+        self.assertIn("关节位置", self.output.getvalue())
+        self.assertEqual(self.posts, [])
+
     def test_unavailable_optional_arms_do_not_hide_height(self):
         self.hook = lambda s: s.update(arm_poll_paused=True)
         self.assertEqual(self.run_cli(), 0)

@@ -73,6 +73,24 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_move_pose finish --server 192
 
 两条命令都不会驾驶底盘。持瓶测试时确认指定侧夹稳、另一爪空载，将 `--execute-empty` 换成 `--execute-held left` 或 `--execute-held right`。省略执行参数时即使指定动作也只读。执行参数会直接启动所选动作，无二次提示。关节读数仅供核对。若提示任务完成后读取状态失败，请先用只读命令核实，避免重复执行。
 
+### 七步空爪往返联测
+
+[live_round_trip.py](test/live_round_trip.py) 从托盘 1 开始，依次执行准备移动、去托盘 2、移动结束、准备倾倒、准备移动、返回托盘 1、移动结束。到达两个托盘后机身均降至 40 cm。第四步仅调整双臂姿态，不抓瓶、不开合夹爪、不执行倾倒。两段底盘运动使用 `live_compare` 的 SDK 空爪闭环和短暂只读故障恢复逻辑。各步骤独立申请和释放控制权。
+
+无参数只校验本地路线。`--check` 会读取整机状态、停稳反馈和 3 帧 SDK 定位，核对托盘 1 起点，不接管。控制台会交替查询升降和双臂页面来唤醒遥测。若定位尚未启动，先按下文的定位启动步骤操作。程序无法自动核实实际地图名称。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.125:50051 --check
+```
+
+确认 `tray_map_01` 定位和起点正确、内置位置规划已停用、关节位置模式、双爪空载、升降和双臂全程无障碍、往返路线净空且有人值守实体急停。运行以下命令后输入 `GO` 才连续执行一次。确认前后均复核起点。
+
+```bash
+exp/.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.125:50051 --execute-empty
+```
+
+联测要求每臂任务成功后再切换，回零和准备倾倒后读取完成时间之后的双臂反馈，最大关节偏差须在 3° 内。各步骤完成后核对高度、停稳和控制权释放。遇到失败或 Ctrl+C 时中止后续动作，不自动降机身或返程。现场须核实实际停稳和姿态，日志位于 `grab_and_move/test/runs/round_trip/`。
+
 ## 移动模块默认使用 SDK
 
 总控在已取得控制权的 X1 会话中调用 `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)`。空爪时省略 `held`。执行前确认已在 `tray_map_01` 开启定位、起点和朝向正确、内置位置规划已停用、路线净空且有人值守急停。程序不会自行启动定位或切换地图。

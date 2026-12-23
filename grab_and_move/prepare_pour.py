@@ -40,8 +40,8 @@ def _errors(status, side):
 
 
 def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None = None, *,
-                      empty_grippers_confirmed: bool = False) -> None:
-    """独占一次 8088 控制台会话。按任务进度切换手臂，关节误差仅用于诊断。"""
+                      empty_grippers_confirmed: bool = False, wait_for_success: bool = False) -> None:
+    """默认按进度切换手臂。连续动作可要求每臂成功后才切换或释放控制权。"""
     if isinstance(console, str):
         console = PourConsole(console)
     if (held is None) != empty_grippers_confirmed:
@@ -108,6 +108,7 @@ def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None 
                     else:
                         _TRACE.info("[反馈] %s 关节误差°=%s 最大=%.3f°", side,
                                     [round(e, 3) for e in errors], max(map(abs, errors)))
-                if phase != "pending" and finite_number(progress) and progress == 1.0:
+                if (phase != "pending" and finite_number(progress) and progress == 1.0
+                        and (not wait_for_success or phase == "succeeded")):
                     _TRACE.info("[进度完成] %s 100%%", side)
                     break
