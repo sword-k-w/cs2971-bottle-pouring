@@ -17,6 +17,14 @@ class JointJobConflict(RobotError):
     """The console explicitly rejected submission with HTTP 409."""
 
 
+class ConsoleHTTPError(RobotError):
+    """Expose the status code without including credentials or response bodies."""
+
+    def __init__(self, operation, status):
+        super().__init__(f"控制台 {operation} HTTP {status}")
+        self.status = status
+
+
 class PourConsole:
     def __init__(self, server: str, console_port: int | None = None):
         address = urlsplit(server if "://" in server else "//" + server)
@@ -49,7 +57,7 @@ class PourConsole:
             if not 200 <= response.status < 300:
                 if feedback and response.status in (502, 503, 504):
                     raise TransientReadError(f"控制台 {operation} HTTP {response.status}")
-                raise RobotError(f"控制台 {operation} HTTP {response.status}")
+                raise ConsoleHTTPError(operation, response.status)
             data = json.load(response)
             if not isinstance(data, dict) or data.get("error") or data.get("ok") is False:
                 raise RobotError(f"控制台拒绝 {path}")

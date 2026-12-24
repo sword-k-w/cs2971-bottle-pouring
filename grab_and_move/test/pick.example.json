@@ -1,0 +1,17 @@
+{
+  "id": null,
+  "lift_m": null,
+  "left_tray_grasp_reference": null,
+  "left_table_regrasp_reference": null,
+  "left_table_regrasp_closed_reference": null,
+  "left_table_lift_reference": null,
+  "neutral_origin_m": {"left": null, "right": null},
+  "tcp_offset_m": {"left": null, "right": null},
+  "grip_range_rad": {"left": null, "right": null},
+  "cameras": {
+    "head_rgb": null,
+    "head_depth": null,
+    "left_wrist_rgb": null,
+    "right_wrist_rgb": null
+  }
+}
