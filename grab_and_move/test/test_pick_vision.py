@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import zlib
 
 from grab_and_move.pick import PickConsole, pick_bottle
+from grab_and_move.pick_check import CheckResult
 from grab_and_move.pick_gpt import EndPose, Snapshot, VIEWS, build_request, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
 from robot.feedback import Observation
@@ -49,7 +50,7 @@ class VisionTest(TestCase):
                                    bottle_center_pixel=[1, 2], bottle_top_pixel=[1, 0],
                                    bottle_bottom_pixel=[1, 3])
         self.console.grip_verified.return_value = True
-        self.console.reached.side_effect = self.reached
+        self.checker = Mock(return_value=CheckResult("completed"))
         self.console.move_and_wait.side_effect = self.move
         self.client = Mock()
         self.api = self.client.chat.completions.create
@@ -63,10 +64,6 @@ class VisionTest(TestCase):
         self.assertEqual(arm+"_zero", pose.frame)
         self.poses[arm] = pose
 
-    def reached(self, task, start, current):
-        n = current.observation.capture_seq-start.observation.capture_seq
-        return n >= (3 if task.action == "lift" and task.arm == "right" else 1)
-
     def respond(self, **request):
         data = unpack(request)
         if request["response_format"]["json_schema"]["name"] == "identify_bottle":
@@ -79,7 +76,7 @@ class VisionTest(TestCase):
                            position_m=position, rpy_deg=ZERO))
 
     def run_pick(self):
-        return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan)
+        return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan, checker=self.checker)
 
     def test_images_and_task_on_every_request(self):
         held = self.run_pick()
@@ -131,6 +128,61 @@ class VisionTest(TestCase):
         self.assertEqual(data[-1]["subtask"]["action"], "receive")
         self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
         self.console.stop.assert_not_called()
+
+    def test_checker_receives_fresh_context_and_can_request_another_step(self):
+        self.checker.side_effect = [CheckResult("continue", "尚未对齐"),
+                                    CheckResult("completed"), CheckResult("completed"),
+                                    CheckResult("completed")]
+        held = self.run_pick()
+        contexts = [call.args[0] for call in self.checker.call_args_list]
+        self.assertEqual([ctx.task.action for ctx in contexts], ["grasp", "grasp", "transfer", "receive"])
+        self.assertIs(contexts[0].start, contexts[1].start)
+        self.assertIs(contexts[0].detection, held.initial_detection)
+        self.assertEqual(contexts[0].start.observation.capture_seq, 2)
+        self.assertEqual([ctx.current.observation.capture_seq for ctx in contexts[:2]], [3, 4])
+        for ctx in contexts:
+            self.assertEqual(ctx.previous_target, ctx.current.pose(ctx.task.arm))
+            self.assertTrue(VIEWS.keys() <= ctx.current.observation.frames.keys())
+        self.assertEqual(self.console.move_and_wait.call_count, 7)
+
+    def test_uncertain_or_invalid_check_never_closes_gripper(self):
+        for result in (CheckResult("uncertain", "目标被遮挡"), CheckResult("invalid"), True, None):
+            with self.subTest(result=result):
+                self.setUp()
+                self.checker.return_value = result
+                with self.assertRaises(PlanError):
+                    self.run_pick()
+                self.console.grip_and_wait.assert_called_once()
+                self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
+                self.console.move_and_wait.assert_called_once()
+                self.console.stop.assert_called_once()
+
+    def test_replaced_observation_invalidates_completion(self):
+        def check(context):
+            self.devices.confirms_observation.return_value = False
+            return CheckResult("completed")
+        self.checker.side_effect = check
+        with self.assertRaisesRegex(PlanError, "判断期间"):
+            self.run_pick()
+        self.console.grip_and_wait.assert_called_once()
+        self.console.stop.assert_called_once()
+
+    def test_lift_overshoot_blocked_before_execution(self):
+        def overshoot(**request):
+            data = unpack(request)
+            if data.get("subtask", {}).get("action") == "lift":
+                xyz = data["arms"]["left"]["endpoint"]["position_m"]
+                xyz[2] += .13
+                return answer(dict(capture_seq=data["capture_seq"], frame=data["frame"],
+                                   position_m=xyz, rpy_deg=ZERO))
+            return self.respond(**request)
+        self.identification["side"] = "left"
+        self.api.side_effect = overshoot
+        with self.assertRaisesRegex(PlanError, "累计目标"):
+            self.run_pick()
+        self.checker.assert_called_once()
+        self.console.move_and_wait.assert_called_once()
+        self.console.stop.assert_called_once()
 
     def test_left_flow(self):
         self.identification["side"] = "left"
