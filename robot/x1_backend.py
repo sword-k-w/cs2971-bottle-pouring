@@ -66,6 +66,15 @@ class ArmConsoleConnection(Protocol):
                       timeout_s: float) -> dict[str, Any]: ...
 
 
+@runtime_checkable
+class MovePoseConnection(ArmConsoleConnection, Protocol):
+    """Additional console operations for the poses before and after travel."""
+
+    def lift_status(self, timeout_s: float) -> dict[str, Any]: ...
+    def submit_lift(self, height_m: float, timeout_s: float) -> dict[str, Any]: ...
+    def submit_joint_home(self, side: str, timeout_s: float) -> dict[str, Any]: ...
+
+
 class X1Connection(Protocol):
     """Thin, session-scoped surface over the vendor SDK. Honors every timeout.
 

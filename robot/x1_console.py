@@ -1,20 +1,23 @@
-"""Stage-scoped arm jobs over the lease already owned by X1Runtime."""
+"""Stage-scoped arm and lift jobs over the lease already owned by X1Runtime."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from threading import get_ident
-from typing import Any
+from typing import Any, Literal
 
 from ._checks import finite, vector
 from .control import budget
 from .errors import ConsoleJointConflict, RobotError
 from .interfaces import Robot
+from .results import Device
 from .types import ActionContext, Arm, JointPositions
-from .x1_backend import ArmConsoleConnection
+from .x1_backend import ArmConsoleConnection, MovePoseConnection
 from .x1_runtime import _Robot
+
+_Job = Literal["joints", "home", "lift"]
 
 
 class X1ArmConsole:
@@ -40,7 +43,7 @@ class X1ArmConsole:
         self._owner: int | None = None
         self._ctx: ActionContext | None = None
         self._last_id: object = None
-        self._pending = False
+        self._pending: _Job | None = None
         self._expected_id: object = None
 
     def _check(self) -> None:
@@ -75,9 +78,17 @@ class X1ArmConsole:
                 self._owner, self._ctx = None, None
                 self._control.complete(ctx)
 
-    def status(self) -> dict[str, Any]:
+    def _move_connection(self) -> MovePoseConnection:
+        if not isinstance(self._connection, MovePoseConnection):
+            raise RobotError("move_pose_console_unavailable")
+        return self._connection
+
+    def status(self, *, lift: bool = False, timeout_s: float = 1.0) -> dict[str, Any]:
         self._check()
-        status = self._connection.arm_status(self._io)
+        budget(timeout_s)
+        timeout = min(timeout_s, self._io)
+        status = (self._move_connection().lift_status(timeout) if lift
+                  else self._connection.arm_status(timeout))
         self._check()
         if status.get("mine") is not True:
             raise RobotError("console_lease_lost")
@@ -88,46 +99,77 @@ class X1ArmConsole:
             # never let a replacement job's progress release this reservation.
             if not self._expected_id:
                 self._expected_id = job_id
+            kind = "lift" if self._pending == "lift" else "joints"
             if (not job_id or job_id == self._last_id or job_id != self._expected_id
-                    or job.get("kind") != "joints"):
+                    or job.get("kind") != kind):
                 raise RobotError("console_job_replaced")
-            progress = job.get("progress")
-            if (job.get("state") in ("running", "succeeded") and not job.get("error")
-                    and type(progress) in (float, int) and progress == 1.0):
-                self._pending = False
+            # Only the pour pose can switch arms on progress alone. move_pose
+            # also checks the measured height while still inside control().
+            if self._pending == "joints":
+                progress = job.get("progress")
+                done = (job.get("state") in ("running", "succeeded")
+                        and type(progress) in (float, int) and progress == 1.0)
+            else:
+                done = job.get("state") == "succeeded"
+            if done and not job.get("error"):
+                self._pending = None
         if not self._pending:
             self._last_id = job_id
         return status
 
+    def _arm_device(self, side: Arm, target: JointPositions) -> Device:
+        vector(target, 6, "target")
+        limits = self._runtime._adapter_limits
+        if side not in ("left", "right") or any(
+            not lo <= q <= hi for q, lo, hi in zip(target, limits.joint_lower, limits.joint_upper)
+        ):
+            raise RobotError("invalid_console_target")
+        return "left_arm" if side == "left" else "right_arm"
+
     def joints(self, side: Arm, target: JointPositions, speed: float) -> object:
+        finite(speed, "speed")
+        if speed <= 0:
+            raise RobotError("invalid_console_target")
+        return self._submit("joints", self._arm_device(side, target),
+                            lambda timeout: self._connection.submit_joints(side, target, speed, timeout))
+
+    def joint_home(self, side: Arm) -> object:
+        device = self._arm_device(side, (0.0,) * 6)
+        return self._submit("home", device,
+                            lambda timeout: self._move_connection().submit_joint_home(side, timeout))
+
+    def lift(self, height_m: float) -> object:
+        finite(height_m, "height_m")
+        if not 0.0 <= height_m <= 0.78:
+            raise RobotError("invalid_console_target")
+        return self._submit("lift", "lift",
+                            lambda timeout: self._move_connection().submit_lift(height_m, timeout))
+
+    def _submit(self, job: _Job, device: Device,
+                send: Callable[[float], dict[str, Any]]) -> object:
         self._check()
         ctx = self._ctx
         if ctx is None or self._pending:
             raise RobotError("console_not_ready")
-        vector(target, 6, "target")
-        finite(speed, "speed")
-        limits = self._runtime._adapter_limits
-        if side not in ("left", "right") or speed <= 0 or any(
-            not lo <= q <= hi for q, lo, hi in zip(target, limits.joint_lower, limits.joint_upper)
-        ):
-            raise RobotError("invalid_console_target")
 
         def submit() -> dict[str, Any] | ConsoleJointConflict:
             remaining = self._runtime._action_remaining(ctx)
             try:
-                return self._connection.submit_joints(side, target, speed, min(remaining, self._io))
+                return send(min(remaining, self._io))
             except ConsoleJointConflict as exc:
                 # A refused request is not an ambiguous command failure. Let
                 # the caller decide whether its specific handover can retry.
                 return exc
 
         def enqueue() -> Future[dict[str, Any] | ConsoleJointConflict]:
-            self._control.select_arm(ctx, side)
+            self._control.select_console_device(ctx, device)
             return self._runtime._pool.submit(submit)
 
         reply = self._runtime._session.run_step(ctx, enqueue)
         if isinstance(reply, ConsoleJointConflict):
             raise reply
-        self._pending = True
-        self._expected_id = reply.get("job_id") or (reply.get("job") or {}).get("id") or reply.get("id")
+        self._pending = job
+        task = reply.get("job")
+        job_id = task.get("id") if isinstance(task, dict) else task
+        self._expected_id = reply.get("job_id") or job_id or reply.get("id")
         return self._expected_id

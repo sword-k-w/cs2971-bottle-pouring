@@ -167,7 +167,7 @@ class ControlManager:
     ) -> Failure | None:
         """Preflight by default. Submission consumes the request.
 
-        A console sequence reserves with no arm selected until the first POST.
+        A console sequence reserves with no device selected until the first POST.
         """
         with self.lock:
             if grant is not self._grant or grant.phase not in ("grasp", "pour", "reset"):
@@ -195,14 +195,15 @@ class ControlManager:
             self._invalidate()
             self._state = "EXECUTING"
 
-    def select_arm(self, ctx: ActionContext, arm: Arm) -> None:
-        """Keep the same reservation between successive console arm jobs."""
+    def select_console_device(self, ctx: ActionContext, device: Device) -> None:
+        """Keep the same reservation across lift and single-arm console jobs."""
+        allowed = ("lift", "left_arm", "right_arm")
         with self.lock:
             if (self._active is not ctx or self._state != "EXECUTING"
-                    or self._device not in (None, "left_arm", "right_arm")
-                    or ctx.phase not in ("grasp", "reset") or arm not in ("left", "right")):
-                raise RobotError("inactive_arm_sequence")
-            self._device = "left_arm" if arm == "left" else "right_arm"
+                    or (self._device is not None and self._device not in allowed)
+                    or ctx.phase not in ("grasp", "reset") or device not in allowed):
+                raise RobotError("inactive_console_sequence")
+            self._device = device
 
     def complete(self, ctx: ActionContext) -> None:
         with self.lock:

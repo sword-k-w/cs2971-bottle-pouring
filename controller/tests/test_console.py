@@ -1,4 +1,4 @@
-"""The unmodified pour-pose routine over the actual runtime and fake console HTTP."""
+"""Unmodified pose routines over the actual runtime and fake console HTTP."""
 
 import json
 import unittest
@@ -12,7 +12,7 @@ from controller.adapters.grasp import GraspAdapter
 from controller.examples.module_fixtures import TASK
 from controller.tests.test_live import LiveGrasp, upright_round
 from controller.tests.test_live import build as build_controller
-from grab_and_move import HeldBottle, prepare_pour_pose
+from grab_and_move import HeldBottle, finish_move, prepare_move, prepare_pour_pose
 from grab_and_move.pour_console import JointJobConflict
 from grab_and_move.prepare_pour import POUR_POSE_DEG
 from robot.errors import RobotError, RobotTimeout
@@ -27,6 +27,7 @@ class ConsoleCase(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
         self.job = {}
+        self.height = 0.4
         self.posts = []
         self.requests = []
         self.polls = 0
@@ -45,6 +46,10 @@ class ConsoleCase(unittest.TestCase):
             ("grab_and_move.pour_console.HTTPConnection", Mock(side_effect=AssertionError)),
             ("grab_and_move.prepare_pour.sleep", self.advance),
             ("grab_and_move.prepare_pour.monotonic", lambda: self.now),
+            ("grab_and_move.move_pose.sleep", self.advance),
+            ("grab_and_move.move_pose.monotonic", lambda: self.now),
+            ("grab_and_move.pour_console.sleep", self.advance),
+            ("grab_and_move.pour_console.monotonic", lambda: self.now),
         ):
             patcher = patch(target, value)
             patcher.start()
@@ -66,23 +71,26 @@ class ConsoleCase(unittest.TestCase):
                 data = {"connected": True, "owned": False, "estopped": False}
             elif path == "/api/control/acquire":
                 data = {"token": "shared"}
-            elif path == "/api/status?page=arms":
+            elif path in ("/api/status?page=arms", "/api/status?page=lift-head"):
+                self.assertEqual(method, "GET")
                 data = self.status()
-            elif path == "/api/joints":
+            elif path in ("/api/joints", "/api/lift"):
                 self.assertEqual(method, "POST")
                 command = json.loads(body)
                 self.posts.append(command)
-                side = command["side"]
+                side = command.get("side") or command.get("sides", [None])[0]
+                self.assertEqual(path, "/api/lift" if side is None else "/api/joints")
                 if self.conflicts and side == "right":
                     self.conflicts -= 1
                     code = 409
                 else:
                     self.polls = 0
-                    self.job = {"id": side, "kind": "joints", "state": "running"}
+                    self.job = {"id": len(self.posts), "kind": path.split("/")[-1], "state": "running"}
                     if self.lost_reply:
                         raise TimeoutError("reply lost")
                     if not self.ack_only:
-                        data = {"job_id": side}
+                        data = {"job_id": self.job["id"]}
+                    code = 202
             else:
                 self.assertIn(path, ("/api/control/heartbeat", "/api/control/release", "/api/stop"))
             response = BytesIO(json.dumps(data).encode())
@@ -98,14 +106,19 @@ class ConsoleCase(unittest.TestCase):
             self.job["progress"] = min(self.polls / 2, 1.0)
             if self.polls > 2:
                 self.job["state"] = "succeeded"
+                self.job.setdefault("finished", self.now)
+                if self.job["kind"] == "lift":
+                    self.height = self.posts[-1]["target"]
         readings = {
             "health": {
                 "health": {"active_error_count": 0},
                 "safety": {"emergency_stop_active": False, "fault_alerts": []},
-                "motion": {"is_navigating": False},
+                "motion": {"is_navigating": False, "is_moving": False},
                 "execution": {"is_holding_object": True},
             },
             "left_grip": {"position": 0.5},
+            "mode": {"mode": 1},
+            "lift": {"position": self.height},
             "left_joints": {"position": [0.0] * 6},
             "right_joints": {"position": [0.0] * 6},
         }
@@ -146,6 +159,143 @@ class ConsoleTests(ConsoleCase):
         self.handoff()
         self.runtime.reset()
         self.runtime.finish()
+
+    def test_move_and_pour_poses_share_one_lease_through_reset(self):
+        self.ack_only = True
+        with self.runtime:
+            held = HeldBottle(self.runtime.session_id, "blue", "left", None, 0.5)
+            console = RuntimeConsoleAdapter(self.runtime.grasp())
+            prepare_move(console, held)
+            finish_move(console, held)
+            prepare_pour_pose(console, held, wait_for_success=True)
+            self.handoff()
+            with self.assertRaisesRegex(RobotError, "inactive_grant"):
+                console.status(lift=True)
+            reset = RuntimeConsoleAdapter(self.runtime.reset())
+            prepare_move(reset, held)
+            finish_move(reset, held)
+            self.assertNotIn("/api/control/release", self.requests)
+            self.runtime.finish()
+        move = [
+            {"target": 0.5, "speed": 0.05},
+            {"sides": ["right"], "targets": [[0.0] * 6], "speed": radians(5)},
+            {"sides": ["left"], "targets": [[0.0] * 6], "speed": radians(5)},
+            {"target": 0.4, "speed": 0.05},
+        ]
+        self.assertEqual(self.posts[:4], move)
+        self.assertEqual([cmd["side"] for cmd in self.posts[4:6]], ["left", "right"])
+        self.assertEqual(self.posts[6:], move)
+        self.assertEqual(self.requests.count("/api/control/acquire"), 1)
+        self.assertEqual(self.requests.count("/api/control/release"), 1)
+        self.assertNotIn("/api/stop", self.requests)
+
+    def test_move_reservation_covers_stale_lift_feedback_and_both_home_jobs(self):
+        active = []
+        with self.runtime:
+            devices = self.runtime.grasp()
+            obs = devices.get_observation(required=(), timeout_s=1)
+            ctx = devices.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+
+            def probe(data):
+                if not self.job:
+                    return
+                active.append(self.runtime.status.device)
+                if self.job["kind"] == "lift" and self.polls == 3:
+                    data["reading_times"]["lift"] -= 1.0
+                if self.job["state"] == "succeeded":
+                    del data["job"]["progress"]  # Success does not require a progress value.
+                result = devices.gripper.open("left", 0.5, context=ctx)
+                self.assertEqual(result.error.code, "busy")
+                with self.assertRaisesRegex(RobotError, "invalid_control_transfer"):
+                    self.runtime.handoff(arm="left", handoff_id="hold", observation_id=obs.observation_id)
+
+            self.hook = probe
+            prepare_move(RuntimeConsoleAdapter(devices), "left")
+            self.assertEqual(active, ["lift"] * 4 + ["right_arm"] * 3 + ["left_arm"] * 3)
+            pages = [p for p in self.requests if p.startswith("/api/status?page=")]
+            self.assertEqual(pages[2:6], ["/api/status?page=lift-head", "/api/status?page=arms"] * 2)
+            self.finish()
+
+    def test_wrong_lift_height_times_out_before_homing(self):
+        self.hook = lambda data: data["readings"]["lift"].update(position=0.4)
+        with self.assertRaises(RobotTimeout), self.runtime:
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(self.posts, [{"target": 0.5, "speed": 0.05}])
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+
+    def test_full_progress_alone_cannot_unlock_motion_after_lift_or_home(self):
+        with self.runtime:
+            console = RuntimeConsoleAdapter(self.runtime.grasp())
+            with console.control():
+                for submit in (lambda: console.lift(0.5), lambda: console.joint_home("right")):
+                    submit()
+                    console.status()
+                    job = console.status()["job"]
+                    self.assertEqual((job["state"], job["progress"]), ("running", 1.0))
+                    with self.assertRaisesRegex(RobotError, "console_not_ready"):
+                        console.joint_home("left")
+                    self.assertEqual(console.status()["job"]["state"], "succeeded")
+            self.finish()
+        self.assertEqual(len(self.posts), 2)
+
+    def test_lost_lease_on_lift_page_blocks_homing(self):
+        self.hook = lambda data: data.update(mine=False) if self.job else None
+        with self.assertRaisesRegex(RobotError, "console_lease_lost"), self.runtime:
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+
+    def test_lift_reply_loss_never_resubmits(self):
+        self.lost_reply = True
+        with self.assertRaisesRegex(TimeoutError, "reply lost"), self.runtime:
+            finish_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(self.posts, [{"target": 0.4, "speed": 0.05}])
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+        self.assertEqual(self.requests[-1], "/api/control/release")
+
+    def test_wrong_job_kind_cannot_complete_lift(self):
+        self.hook = lambda data: data["job"].update(kind="joints") if self.job else None
+        with self.assertRaisesRegex(RobotError, "console_job_replaced"), self.runtime:
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+
+    def test_home_conflict_is_not_a_pour_handover_retry(self):
+        self.conflicts = 1
+        with self.assertRaises(JointJobConflict), self.runtime:
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[-1]["sides"], ["right"])
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+
+    def test_stop_during_lift_prevents_both_home_commands(self):
+        def stop(data):
+            if data["job"].get("state") == "succeeded":
+                self.runtime.stop(reason="operator_stop")
+
+        self.hook = stop
+        with self.assertRaisesRegex(RobotError, "inactive_grant"), self.runtime:
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+        self.assertEqual(self.runtime.stop_result.reason, "operator_stop")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.requests.count("/api/stop"), 1)
+
+    def test_invalid_move_targets_or_lease_options_do_not_send(self):
+        with self.runtime:
+            console = RuntimeConsoleAdapter(self.runtime.grasp())
+            with (self.assertRaisesRegex(RobotError, "unsupported_console_lease_options"),
+                  console.control(lease_timeout_s=2)):
+                self.fail("independent lease")
+            with self.assertRaisesRegex(RobotError, "console_not_ready"):
+                console.lift(0.5)
+            with console.control():
+                for height in (-0.01, 0.79, float("nan"), True):
+                    with self.assertRaises((RobotError, ValueError)):
+                        console.lift(height)
+                with self.assertRaisesRegex(RobotError, "invalid_console_target"):
+                    console.joint_home("both")
+            self.finish()
+        self.assertEqual(self.posts, [])
 
     def test_task_switches_from_console_to_sdk_and_reset_with_one_lease(self):
         self.use_fake_devices()
