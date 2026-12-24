@@ -10,7 +10,7 @@ no SDK is imported or executed.
   Trajectories move point by point: each joint target is commanded, then the
   measured arrival is verified against the commanded joints before the next
   point. Cartesian paths use an injected inverse-kinematics callable.
-- Optional asynchronous arm jobs use ``X1ArmConsole`` in x1_console.py.
+- Optional asynchronous arm and lift jobs use ``X1ArmConsole`` in x1_console.py.
   The same manager reserves the sequence through the last progress report.
 - Results follow the measured-only policy: a command that returned successfully
   and whose arrival was verified succeeds even when standstill stays unknown.
@@ -62,7 +62,15 @@ from .supervision import (
     SupervisionPolicy,
 )
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
-from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase, Vector3
+from .types import (
+    ActionContext,
+    Arm,
+    JointPositions,
+    MotionState,
+    Pose,
+    SessionPhase,
+    Vector3,
+)
 from .x1_backend import X1Backend, X1Connection
 from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose
 

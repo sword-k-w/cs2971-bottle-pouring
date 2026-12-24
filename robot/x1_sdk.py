@@ -13,7 +13,7 @@ Mapping summary (see each method):
 - read_frame -> HeadCameraStub / arm camera stubs + JPEG/depth decode
 - acquire    -> onboard console lease (HTTP) + work mode + joint-position mode
 - heartbeat  -> console control/heartbeat with the lease token
-- arm jobs   -> console status?page=arms and joints under that same lease
+- pose jobs  -> console arms and lift-head pages, joints and lift under that same lease
 - stop       -> console stop-motion request (/api/stop), deduplicated across
                 devices; the vendor emergency stop latches at the firmware and
                 is a separate last resort (emergency())
@@ -31,7 +31,7 @@ import dataclasses
 import json
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection
-from math import isfinite
+from math import isfinite, radians
 from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any, Literal
@@ -39,8 +39,8 @@ from typing import Any, Literal
 from ._checks import finite, text
 from .errors import ConsoleJointConflict, RobotError, RobotTimeout
 from .feedback import SensorFrame
-from .types import Vector3
 from .results import Device
+from .types import Vector3
 
 ConsoleCall = Callable[[str, str, str | None, dict[str, Any] | None], dict[str, Any]]
 
@@ -340,20 +340,32 @@ class X1SdkConnection:
         self._stop_requested.set()
         self._console("estop", "POST", self._token, timeout_s=timeout_s)
 
-    def _arm_token(self) -> str:
+    def _console_token(self) -> str:
         token = self._token
         if not token or self._stop_requested.is_set():
             raise RobotError("inactive_console_lease")
         return token
 
     def arm_status(self, timeout_s: float) -> dict[str, Any]:
-        return self._console("status?page=arms", "GET", self._arm_token(), timeout_s=timeout_s)
+        return self._console("status?page=arms", "GET", self._console_token(), timeout_s=timeout_s)
+
+    def lift_status(self, timeout_s: float) -> dict[str, Any]:
+        return self._console("status?page=lift-head", "GET", self._console_token(), timeout_s=timeout_s)
 
     def submit_joints(self, side: str, positions: tuple[float, ...], speed: float,
                       timeout_s: float) -> dict[str, Any]:
         """Submit once. Only an explicit conflict is safe to handle as a refusal."""
         body = {"side": side, "targets": [list(positions)], "speed": speed}
-        return self._console("joints", "POST", self._arm_token(), body, timeout_s=timeout_s)
+        return self._console("joints", "POST", self._console_token(), body, timeout_s=timeout_s)
+
+    def submit_joint_home(self, side: str, timeout_s: float) -> dict[str, Any]:
+        # The console's single-arm home action uses the plural "sides" field.
+        body = {"sides": [side], "targets": [[0.0] * 6], "speed": radians(5)}
+        return self._console("joints", "POST", self._console_token(), body, timeout_s=timeout_s)
+
+    def submit_lift(self, height_m: float, timeout_s: float) -> dict[str, Any]:
+        body = {"target": height_m, "speed": 0.05}
+        return self._console("lift", "POST", self._console_token(), body, timeout_s=timeout_s)
 
     def move_joint(self, side: str, positions: tuple[float, ...], timeout_s: float) -> None:
         sdk, _ = self._load_modules()
@@ -486,8 +498,8 @@ class X1SdkConnection:
             response = connection.getresponse()
             if path == "joints" and response.status == 409:
                 raise ConsoleJointConflict("console_joints_conflict")
-            arm_request = path in ("joints", "status?page=arms")
-            if response.status != 200 and not (arm_request and 200 <= response.status < 300):
+            pose_request = path in ("joints", "lift", "status?page=arms", "status?page=lift-head")
+            if response.status != 200 and not (pose_request and 200 <= response.status < 300):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())
             if not isinstance(result, dict) or result.get("error") or result.get("ok") is False:
