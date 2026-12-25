@@ -9,6 +9,7 @@
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
+| [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(...)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 左臂绕虚拟支点调整瓶身绝对倾角，0–90°、5–20°/s，待真机验证 |
 | [放下瓶子](place.py) | `place_bottle(devices, held, bottom_odom_m=point)` | 瓶子稳定放到指定位置，夹爪松开，机械臂撤回 |
 
 ## Python 环境

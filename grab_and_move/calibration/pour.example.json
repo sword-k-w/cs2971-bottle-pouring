@@ -1,0 +1,22 @@
+{
+  "calibration_id": "ex001-400-site-common",
+  "left": {"frame": "left_zero", "position_m": null, "rpy_deg": null},
+  "right": {"frame": "right_zero", "position_m": null, "rpy_deg": null},
+  "left_joints_deg": null,
+  "head_rad": null,
+  "lift_m": null,
+  "frame_ids": {
+    "head_rgb": null,
+    "left_wrist_rgb": null,
+    "right_wrist_rgb": null,
+    "head_depth": null
+  },
+  "bottle": {
+    "upright_rpy_deg": null,
+    "grip_to_mouth_m": null,
+    "lip_radius_m": null,
+    "height_m": null,
+    "body_radius_m": null,
+    "cylinder_outer_radius_m": null
+  }
+}
