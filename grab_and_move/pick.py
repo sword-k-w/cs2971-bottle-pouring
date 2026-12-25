@@ -61,7 +61,7 @@ class PickConsole(Protocol):
         ...
 
     def grip_and_wait(self, arm: Arm, action: str, sample: Snapshot) -> None:
-        """核对观测有效和开闭爪条件，执行并确认完成。"""
+        """执行开闭爪并核对反馈。close_empty 只确认空爪闭合，不建立持瓶记录。"""
         ...
 
     def grip_verified(self, arm: Arm, sample: Snapshot) -> bool:
@@ -248,8 +248,12 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         while index < len(tasks):
             task = tasks[index]
             arm = task.arm
-            if task.action in ("open", "close"):
+            if task.action in ("open", "close", "close_empty"):
                 verify(current)
+                if task.action == "close_empty" and (
+                        arm != "right" or holding != {"left"} or index == 0
+                        or tasks[index-1].action != "retreat" or tasks[index-1].arm != "right"):
+                    raise PlanError("只有右臂完成撤离且左爪独立持瓶时才能闭合空载右爪")
                 if arm in holding and task.action == "open":
                     if arm == "right" and "left" not in holding:
                         raise PlanError("左爪尚未接稳")
@@ -262,7 +266,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         # 从 held 确认后的第一组读数开始监测，交接闭爪仍走双爪核验。
                         index += 1
                         continue
-                else:
+                elif task.action == "open":
                     holding.discard(arm)
                 current = capture(current)
                 verify(current)

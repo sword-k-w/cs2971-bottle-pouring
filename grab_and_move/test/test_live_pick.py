@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from grab_and_move.pick import pick_bottle
 from grab_and_move.pick_check import CheckResult, human_check, planner_check
+from grab_and_move.pick_confirmation import AutomaticConfirmation
 from grab_and_move.pick_gpt import EndPose, ImageSet, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
 from grab_and_move.test.live_pick import ReportPlanner, load_calibration, main
@@ -31,6 +32,7 @@ class Console(PickHTTP):
         self.positions = {arm: EndPose(arm+"_zero", (.1, 0., .1), (0., 0., 0.)) for arm in SIDES}
         self.grips = dict.fromkeys(SIDES, 1.526)
         self.closures = iter(())
+        self.empty_close_rad = 0.
         self.t = 100.
         self.job = {}
         self.pose_failures = {}
@@ -88,7 +90,10 @@ class Console(PickHTTP):
                 self.positions[arm] = EndPose(arm+"_zero", tuple(body["xyz"]), tuple(map(degrees, body["rpy"])))
             return dict(job_id=self.job["id"])
         if path == "gripper":
-            self.grips[body["side"]] = body["target"] or next(self.closures, .42)
+            if body["side"] == "right" and body["target"] == 0. and self.grips["left"] < 1.:
+                self.grips["right"] = self.empty_close_rad
+            else:
+                self.grips[body["side"]] = body["target"] or next(self.closures, .42)
         return {"ok": True}
 
 
@@ -339,7 +344,7 @@ class LivePickTest(TestCase):
                     self.assertNotIn("stop", dict(self.http.calls))
                     grips = [b for k,b in self.http.calls if k == "gripper"]
                     self.assertEqual([(b["side"], b["target"]) for b in grips],
-                        [("right",1.526), ("right",0.), ("left",1.526), ("left",0.), ("right",1.526)]
+                        [("right",1.526), ("right",0.), ("left",1.526), ("left",0.), ("right",1.526), ("right",0.)]
                         if side == "right" else [("left",1.526), ("left",0.)]*2)
                     self.assertAlmostEqual(grips[0]["speed"], 1.526*.3)
                     poses = [b for k,b in self.http.calls if k == "pose"]
@@ -510,13 +515,112 @@ class LivePickTest(TestCase):
         self.enterContext(patch.dict("sys.modules", openai=sdk))
         return directory
 
-    def position_cli(self, directory, *options, expected=0):
+    def position_cli(self, directory, *options, expected=0, confirmation=None):
         self.api.chat.completions.create.reset_mock()
         args = ["--server", "offline.invalid", "--model", "offline", "--color", self.color,
                 "--calibration-dir", str(directory), *options]
         with patch("grab_and_move.test.live_pick.PickHTTP", return_value=self.http), patch("sys.stderr", StringIO()) as errors:
-            self.assertEqual(main(args), expected, errors.getvalue())
+            self.assertEqual(main(args, confirmation=confirmation), expected, errors.getvalue())
         return [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+
+    def confirmation_directory(self):
+        directory = self.position_directory()
+        for slot in ("left_near", "right_near"):
+            (directory/(slot+".json")).write_text(json.dumps(dict(position=slot, calibration_id="test")))
+        self.enterContext(patch("sys.stdin.isatty", return_value=False))
+        self.inputs.side_effect = AssertionError("不应读取终端")
+        return directory
+
+    def test_free_both_routes_and_retry_without_input_or_extra_gpt_checks(self):
+        directory = self.confirmation_directory()
+        for side, slip in (("left", False), ("right", False), ("right", True)):
+            with self.subTest(side=side, slip=slip):
+                self.side, self.http = side, Console()
+                if slip:
+                    self.http.grip_changes[2] = .099
+                requests = self.position_cli(directory, "--execute", "--confirmation-mode", "free")
+                self.assertFalse(any("checkpoint" in r for r in requests))
+                self.assertEqual(sum("target_color" in r for r in requests), 2 if slip else 1)
+                self.assertEqual(self.http.grips, {"left": .42, "right": 0. if side == "right" else 1.526})
+                self.assertEqual(self.http.calls[-1][0], "control/release")
+        self.inputs.assert_not_called()
+
+    def test_free_resume_without_input(self):
+        self.run_resume_cli(self.release_record(), "--confirmation-mode", "free")
+        self.inputs.assert_not_called()
+        self.assertEqual(self.http.grips["left"], .42)
+
+    def test_free_passes_warning_but_never_bypasses_emergency_stop(self):
+        directory = self.confirmation_directory()
+        original = self.http.readings
+        def warning():
+            status = original()
+            status["readings"]["health"]["safety"]["component_health"]["body"] = "error"
+            return status
+        self.http.readings = warning
+        self.position_cli(directory, "--execute", "--confirmation-mode", "automatic", expected=1)
+        self.assertFalse(self.http.calls)
+        self.position_cli(directory, "--execute", "--confirmation-mode", "free")
+        self.assertGreater(self.http.pose_count, 0)
+        self.http.calls.clear()
+        self.http.readings = lambda: dict(warning(), estopped=True)
+        self.position_cli(directory, "--execute", "--confirmation-mode", "free", expected=1)
+        self.assertFalse(self.http.calls)
+        self.inputs.assert_not_called()
+
+    def test_automatic_uses_post_close_images_and_requires_positive_current_reply(self):
+        directory = self.confirmation_directory()
+        def review(**request):
+            data = unpack(request)
+            if "checkpoint" not in data:
+                return self.model(**request)
+            self.assertEqual(sum(c["type"] == "image_url" for c in request["messages"][1]["content"]), 4)
+            seq = data["capture_seq"]
+            word = data["checkpoint"]
+            if word == "held":
+                self.assertEqual(data["opening_rad"][data["arm"]], .42)
+            if word == "move":
+                self.assertEqual(data["target"]["frame"], data["arm"]+"_zero")
+            if word == "release" and verdict == "stale":
+                seq -= 1
+            return answer(dict(approved=True if word != "release" or verdict == "stale" else verdict,
+                               capture_seq=seq, checkpoint=word))
+        self.api.chat.completions.create.side_effect = review
+        for verdict in (True, False, "stale", "true"):
+            with self.subTest(verdict=verdict):
+                self.http = Console()
+                requests = self.position_cli(directory, "--execute", "--confirmation-mode", "automatic",
+                                             expected=0 if verdict is True else 1)
+                checks = [r for r in requests if "checkpoint" in r]
+                self.assertEqual([r["checkpoint"] for r in checks if r["checkpoint"] != "move"],
+                                 ["open", "close", "held", "open", "close", "held", "release"]
+                                 + (["close_empty"] if verdict is True else []))
+                for prev, current in zip(checks, checks[1:]):
+                    if current["checkpoint"] == "held":
+                        self.assertGreater(current["capture_seq"], prev["capture_seq"])
+                self.assertEqual(self.http.grips["right"], 0. if verdict is True else .42)
+        self.inputs.assert_not_called()
+
+    def test_injected_policy_receives_all_checkpoints_and_fails_closed(self):
+        directory = self.confirmation_directory()
+        points = []
+        def decide(point):
+            points.append(point)
+            return 1 if point.word == "release" else True
+        self.position_cli(directory, "--execute", confirmation=AutomaticConfirmation(decide), expected=1)
+        self.assertEqual([p.word for p in points if p.word != "move"],
+                         ["start", "right_near", "open", "close", "held", "open", "close", "held", "release"])
+        self.assertEqual(self.http.grips["right"], .42)
+        self.inputs.assert_not_called()
+
+    def test_noninteractive_modes_reject_conflicting_options_before_control(self):
+        directory = self.confirmation_directory()
+        for args in (("--execute",), ("--check", "--confirmation-mode", "free"),
+                     ("--execute", "--confirmation-mode", "free", "--completion-mode", "human")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.position_cli(directory, *args)
+        self.assertFalse(self.http.calls)
+        self.inputs.assert_not_called()
 
     def test_first_identification_selects_slot_and_keeps_it_after_moving(self):
         directory = self.position_directory()
@@ -573,6 +677,37 @@ class LivePickTest(TestCase):
                 else:
                     self.assertNotIn("right_tray_lift", data)
 
+    def test_right_near_shares_only_post_lift_references_when_configured(self):
+        directory = self.position_directory()
+        def pose(x, arm="right"):
+            return dict(frame=arm+"_zero", position_m=[x, .1, .2], rpy_deg=[0., 10., 20.])
+
+        near = dict(position="right_near", calibration_id="test", handoff_from="right_far",
+                    tray_pregrasp_reference=pose(.10), tray_grasp_reference=pose(.11), tray_lift_reference=pose(.12))
+        far = dict(position="right_far", calibration_id="test", tray_grasp_reference=pose(.30),
+                   tray_lift_reference=pose(.31), grip_range_rad={"right": [.5, .6]},
+                   transfer_reference=pose(.21), retreat_reference=pose(.02),
+                   receive_pregrasp_reference=dict(left=pose(.22, "left"), right=pose(.23)),
+                   receive_closed_reference=dict(left=pose(.24, "left"), right=pose(.25)))
+        (directory/"right_near.json").write_text(json.dumps(near))
+        (directory/"right_far.json").write_text(json.dumps(far))
+        requests = self.position_cli(directory, "--execute")
+        steps = {r["subtask_number"]: r for r in requests if "subtask_number" in r}
+        self.assertEqual(steps[2]["tray_pregrasp"]["reference_endpoint"], pose(.10))
+        self.assertEqual(steps[4]["right_tray_lift"]["closed_reference"], pose(.11))
+        self.assertEqual(steps[4]["right_tray_lift"]["lifted_reference"], pose(.12))
+        self.assertEqual(steps[5]["right_transfer"]["reference_endpoint"], pose(.21))
+        self.assertEqual(steps[7]["receive_pregrasp"]["left_open"], pose(.22, "left"))
+        self.assertEqual(steps[7]["receive_closed"]["right_hold"], pose(.25))
+        self.assertEqual(steps[10]["right_retreat"]["reference_endpoint"], pose(.02))
+        for change in (dict(calibration_id="other"), dict(position="right_near"),
+                       dict(retreat_reference=None), dict(transfer_reference=pose(.2, "left"))):
+            with self.subTest(change=change):
+                self.http = Console()
+                (directory/"right_far.json").write_text(json.dumps({**far, **change}))
+                self.position_cli(directory, "--execute", expected=1)
+                self.assertFalse(any(k in ("gripper", "pose") for k, _ in self.http.calls))
+
     def test_right_transfer_and_retreat_references_only_guide_their_slot_and_step(self):
         directory = self.position_directory()
         self.side, self.color = "right", "red"
@@ -610,11 +745,67 @@ class LivePickTest(TestCase):
                     if data.get("subtask_number") == 5:
                         self.assertIn("保持抬升后的高度和姿态", prompt)
 
+    def test_right_grip_and_pose_drift_while_receiving_do_not_stop_handoff(self):
+        def respond(text):
+            word = self.respond(text)
+            if word == "open" and "left" in text:
+                self.http.grips["right"] = .35
+            if word == "release":
+                self.http.grips["right"] = .22
+            return word
+
+        def model(**request):
+            data = unpack(request)
+            if data.get("subtask_number") == 7:
+                self.assertEqual(data["arms"]["right"]["opening_rad"], .35)
+                self.http.grips["right"] = .29
+                right = self.http.positions["right"]
+                x, y, z = right.position_m
+                self.http.positions["right"] = replace(right, position_m=(x+.008, y, z),
+                                                       rpy_deg=(2., *right.rpy_deg[1:]))
+            return self.model(**request)
+
+        self.inputs.side_effect = respond
+        self.api.chat.completions.create.side_effect = model
+        self.assertEqual(self.run_trial().arm, "left")
+        self.assertEqual(self.http.grips, {"left": .42, "right": 0.})
+        self.assertEqual([self.respond(c.args[0]) for c in self.inputs.call_args_list[-3:]],
+                         ["release", "move", "close_empty"])
+
+    def test_right_grip_drift_still_stops_transport_before_handoff(self):
+        self.http.grip_changes[5] = .32
+        with self.assertRaisesRegex(RobotError, "right 夹持开度异常"):
+            self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
+
+    def test_handoff_still_stops_on_left_drift_before_right_release(self):
+        def respond(text):
+            if "输入 release" in text:
+                self.http.grips["left"] = .32
+            return self.respond(text)
+        self.inputs.side_effect = respond
+        with self.assertRaisesRegex(RobotError, "发生变化"):
+            self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 4)
+
+    def test_handoff_still_stops_on_lost_object_feedback(self):
+        original = self.http.readings
+        def readings():
+            status = original()
+            if self.http.grips["left"] == .42:
+                status["readings"]["health"]["execution"]["is_holding_object"] = False
+            return status
+        self.http.readings = readings
+        with self.assertRaisesRegex(RobotError, "已丢失持物"):
+            self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 4)
+
     def test_right_pose_shift_after_left_close_still_requires_release_confirmation(self):
         original = self.http._call
         def request(path, body=None, **kwargs):
             reply = original(path, body, **kwargs)
             if path == "gripper" and body["side"] == "left" and body["target"] == 0.:
+                self.http.grips["right"] = .32
                 right = self.http.positions["right"]
                 x, y, z = right.position_m
                 self.http.positions["right"] = replace(right, position_m=(x+.008, y, z),
@@ -625,7 +816,7 @@ class LivePickTest(TestCase):
         with self.assertRaisesRegex(RobotError, "现场中止"):
             self.run_trial()
         self.assertIn("输入 release", self.inputs.call_args.args[0])
-        self.assertEqual(self.http.grips, {"left": .42, "right": .42})
+        self.assertEqual(self.http.grips, {"left": .42, "right": .32})
 
     def test_receive_demo_pairs_open_and_closed_only_in_step_seven(self):
         directory = self.position_directory()
@@ -885,7 +1076,7 @@ class LivePickTest(TestCase):
                 held = self.run_trial(cal=load_calibration(path, "green"))
                 self.assertEqual((held.arm, held.opening_rad), ("left", .53))
                 closes = [b["side"] for k, b in self.http.calls if k == "gripper" and b["target"] == 0.]
-                self.assertEqual(closes, [side, "left"])
+                self.assertEqual(closes, [side, "left"] + (["right"] if side == "right" else []))
                 self.assertEqual(json.loads(path.read_text()), raw)
 
     def test_empty_or_unchanged_grip_blocks_lift_and_optional_range_is_enforced(self):
@@ -991,10 +1182,38 @@ class LivePickTest(TestCase):
         self.assertEqual(second["previous_target"], second["arms"]["right"]["endpoint"])
         self.assertEqual(first["arms"]["left"], second["arms"]["left"])
         commands = [(path, body["side"]) for path, body in self.http.calls if path in ("pose", "gripper")]
-        self.assertEqual(commands[-4:], [("gripper", "left"), ("gripper", "right"),
-                                        ("pose", "right"), ("pose", "right")])
-        self.assertEqual([self.respond(c.args[0]) for c in self.inputs.call_args_list[-3:]],
-                         ["release", "move", "move"])
+        self.assertEqual(commands[-5:], [("gripper", "left"), ("gripper", "right"),
+                                         ("pose", "right"), ("pose", "right"), ("gripper", "right")])
+        self.assertEqual([self.respond(c.args[0]) for c in self.inputs.call_args_list[-4:]],
+                         ["release", "move", "move", "close_empty"])
+
+    def test_cancel_empty_close_leaves_right_open_after_retreat(self):
+        self.inputs.side_effect = lambda text: "cancel" if "输入 close_empty" in text else self.respond(text)
+        with self.assertRaisesRegex(RobotError, "close_empty"):
+            self.run_trial()
+        self.assertEqual(self.http.grips, {"left": .42, "right": 1.526})
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 5)
+
+    def test_empty_close_requires_closed_limit_and_does_not_retry_or_claim_a_grasp(self):
+        self.http.empty_close_rad = .32
+        with patch("grab_and_move.test.pick_console.monotonic", side_effect=lambda: self.http.t):
+            with self.assertRaisesRegex(RobotTimeout, "空载右爪未闭合到位"):
+                self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
+        self.assertEqual([self.respond(c.args[0]) for c in self.inputs.call_args_list].count("held"), 2)
+        self.assertEqual(self.http.grips["left"], .42)
+
+    def test_empty_close_still_monitors_left_grip(self):
+        original = self.http._call
+        def request(path, body=None, **kwargs):
+            reply = original(path, body, **kwargs)
+            if path == "gripper" and self.http.grips["right"] == 0.:
+                self.http.grips["left"] = .03
+            return reply
+        self.http._call = request
+        with self.assertRaisesRegex(RobotError, "left 夹持开度异常"):
+            self.run_trial()
+        self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
     def test_retreat_stops_on_left_grip_loss_or_right_reclosure(self):
         for arm, message in (("left", "夹持开度异常"), ("right", "右爪张开到位")):
@@ -1334,7 +1553,7 @@ class LivePickTest(TestCase):
         self.api.chat.completions.create.side_effect = replan
         self.assertEqual(self.run_trial().arm, "left")
         self.assertAlmostEqual(self.http.positions["right"].position_m[2], .25)
-        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 5)
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
 
     def test_rejected_target_not_resent_and_budget_is_bounded(self):
         for rounds, message in [(1, "规划轮数上限"), (12, "重复")]:

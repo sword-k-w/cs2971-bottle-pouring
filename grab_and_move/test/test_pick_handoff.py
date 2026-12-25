@@ -109,7 +109,8 @@ class HandoffTest(TestCase):
         self.assertEqual([(s["arm"], s["action"]) for s in result["receive"]["steps"][-3:]],
                          [("left", "close"), ("left", "verify_grip"), ("right", "open")])
         calls = iter(planner.call_args_list)
-        self.assertEqual(result["right_retreat"]["steps"][0]["action"], "retreat")
+        self.assertEqual([(s["arm"], s["action"]) for s in result["right_retreat"]["steps"]],
+                         [("right", "retreat"), ("right", "close_empty")])
         for stage, arm in (("right_transfer", "right"), ("receive", "left"), ("right_retreat", "right")):
             current = TcpPose(**result[stage]["start"])
             for step in result[stage]["steps"]:

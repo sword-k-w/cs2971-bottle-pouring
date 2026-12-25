@@ -329,4 +329,5 @@ def plan_right_retreat(transfer: Plan, scene: Scene, start: TcpPose) -> Plan:
     goal = _approach(start.tcp_m, transfer.option)
     if not _clear(scene, start.tcp_m, goal):
         raise PlanError("右爪撤离路径有邻瓶")
-    return Plan(scene, transfer.option, (Step("retreat", goal, "right"),), "right_retreat")
+    return Plan(scene, transfer.option, (Step("retreat", goal, "right"), Step("close_empty", arm="right")),
+                "right_retreat")
