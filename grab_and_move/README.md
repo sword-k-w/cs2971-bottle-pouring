@@ -4,7 +4,7 @@
 
 | 动作 | 调用 | 完成条件 |
 | --- | --- | --- |
-| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶和半区，Python 选择流程，最终由左爪持瓶并保留首帧关键点 |
+| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶的初始瓶位，Python 选择标定与流程，最终由左爪持瓶并保留首帧关键点 |
 | [准备移动](move_pose.py) | `prepare_move("HOST:8088", held)` | 机身升至 50 cm，右臂、左臂依次完成关节回零任务 |
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
@@ -16,10 +16,11 @@
 | 目录 | 职责 |
 | --- | --- |
 | `grab_and_move/` | 推理入口、抓取、移动、倒液姿态、放瓶，以及运行时用到的路线读取和控制台客户端 |
+| [`calibration/`](calibration/README.md) | 视觉抓瓶默认使用的公共标定、四个瓶位的参考位姿及适用条件 |
 | `tools/` | 单条路线录制 `record_route`、多轮示教 `record_demo`、转向标定 `live_turn`、日志分析 `move_log`、轨迹分段 `preprocess`、批处理与绘图 `preprocess_demo`、标准路线合成 `build_routes` |
 | `test/` | 单元测试 `test_*.py`、移动前后姿态验证 `live_move_pose`、倒液姿态验证 `live_prepare`、双通道底盘对比 `live_compare`、移动回放测试 `live_move` 和控制台回放验证 `console_replay` |
 
-推理模块不导入 `tools` 或 `test`。地图放在 `maps/`，默认路线放在 `routes/`，示范和实验记录共用 `test/runs/`。旧的 `test.live_move --manual` 命令仍会转交给 `tools.record_demo`。
+推理模块不导入 `tools` 或 `test`。地图放在 `maps/`，默认路线放在 `routes/`，底盘示教和实验记录共用 `test/runs/`。旧的 `test.live_move --manual` 命令仍会转交给 `tools.record_demo`。
 
 ## 标准去程与回程
 
@@ -90,6 +91,38 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.3
 ```
 
 联测要求每臂任务成功后再切换，回零和准备倾倒后读取完成时间之后的双臂反馈，最大关节偏差须在 3° 内。各步骤完成后核对高度、停稳和控制权释放。遇到失败或 Ctrl+C 时中止后续动作，不自动降机身或返程。现场须核实实际停稳和姿态，日志位于 `grab_and_move/test/runs/round_trip/`。
+
+## 去程和回程分开联测
+
+[live_trip.py](test/live_trip.py) 每次只跑一个方向。省略 `--execute` 和 `--check` 只预览流程和校验本地路线。两个方向均使用 `tray_map_01` 五阶段路线，默认通过 HTTP 控制台执行。安装了厂商 `x2robot` 和 `grpc` 时可加 `--backend sdk`，使用同机 50051 端口控制底盘。运行中不会切换通道。
+
+| 方向 | 动作 | 完成状态 |
+| --- | --- | --- |
+| `outbound` | 按颜色抓瓶 → 升至 50 cm、右臂和左臂依次回零 → 去托盘 2 → 降至 40 cm → 准备倾倒位姿 | 左爪持瓶，不执行倾倒或回程 |
+| `return` | 升至 50 cm、右臂和左臂依次回零 → 返回托盘 1 → 降至 40 cm | 不开闭夹爪，不放瓶 |
+
+先确认停止充电、控制台已释放、机械臂处于关节位置模式、定位地图和起点正确、内置导航已停用。若定位未启动，参见下方“直接通过控制台服务启动定位”。`--check` 只读核对当前负载、停稳状态和三帧地图定位，去程还会读取四图和公共标定，不调用模型。按机器人实际所在托盘选择一条命令。
+
+```bash
+.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:8088 --color red --check
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.125:8088 --check
+```
+
+**执行命令通过预检后直接连续运行，不再等待终端输入。** 请先核实负载、现场常驻误报、双臂和底盘全程净空，并安排人员值守急停。不要将去程和回程连在一起运行。
+
+去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。
+
+```bash
+.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:8088 --color red --execute
+```
+
+回程从托盘 2 开始，默认左爪已夹稳瓶子。若现场已取走瓶子且双爪空载，检查和执行都加 `--empty`。回程不使用相机或 GPT。
+
+```bash
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.125:8088 --execute
+```
+
+持瓶移动沿用姿态模块的开度范围（大于 0.15、小于 0.72 rad）。去程沿用抓瓶完成时的左爪开度，回程从本次起点读取。跨阶段偏差超过 0.04 rad、整机明确报告失去持物或已出现的持物信号消失时中止。持物信号一直未知时依赖开度，无法识别开度不变的滑脱。各阶段独立接管，核对停稳和释放后继续。中止不自动松爪、降机身或返程。执行日志在 `grab_and_move/test/runs/trip/`。
 
 ## 移动模块默认使用 SDK
 

@@ -15,7 +15,9 @@ from grab_and_move.pick_check import CheckResult, human_check, planner_check
 from grab_and_move.pick_confirmation import AutomaticConfirmation
 from grab_and_move.pick_gpt import EndPose, ImageSet, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
-from grab_and_move.test.live_pick import ReportPlanner, load_calibration, main
+from grab_and_move.test.live_pick import (
+    DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration, main, position_calibration,
+)
 from grab_and_move.test.pick_console import CAMERAS, LivePick, PickHTTP, SIDES, endpoint, stationary
 from grab_and_move.test.test_pick_vision import answer, observation, unpack
 from robot.errors import RobotError, RobotTimeout
@@ -621,6 +623,16 @@ class LivePickTest(TestCase):
                 self.position_cli(directory, *args)
         self.assertFalse(self.http.calls)
         self.inputs.assert_not_called()
+
+    def test_default_calibration_loads_all_four_positions(self):
+        directory = Path(__file__).resolve().parents[1] / "calibration"
+        self.assertEqual(DEFAULT_CALIBRATION_DIR, directory)
+        common = load_calibration(directory / "common.json")
+        for slot in ("left_near", "left_far", "right_near", "right_far"):
+            with self.subTest(position=slot):
+                cal = position_calibration(directory, common, slot)
+                self.assertEqual(cal["position"], slot)
+                self.assertEqual(cal["id"], common["id"])
 
     def test_first_identification_selects_slot_and_keeps_it_after_moving(self):
         directory = self.position_directory()

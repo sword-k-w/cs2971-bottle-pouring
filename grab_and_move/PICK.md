@@ -113,7 +113,7 @@ python3.11 -m venv .venv
 
 ### 实测标定
 
-新任务默认读取 `grab_and_move/test/runs/calibration/`，可用 `--calibration-dir` 指定其他目录。先按[公共模板](test/pick.example.json)填写 `common.json`，再按[瓶位模板](test/pick.position.example.json)分别填写下表中的文件。只读 `--identify` 无需标定。执行只加载识别到的那一个瓶位文件，其他位置可以稍后再标定。
+新任务默认读取 [`grab_and_move/calibration/`](calibration/README.md) 中的五个配置文件。使用前先核对设备和托盘布置。换用另一套标定时，可按[公共模板](test/pick.example.json)和[瓶位模板](test/pick.position.example.json)在独立目录中填写配置，用 `--calibration-dir` 指定该目录。只读 `--identify` 无需标定。
 
 | 首帧瓶位 | 标定文件 | 首抓坐标系 | 抓取流程 |
 | --- | --- | --- | --- |
@@ -122,13 +122,13 @@ python3.11 -m venv .venv
 | 右近 | `right_near.json` | `right_zero` | 右臂斜抓、机身前方交给左臂 |
 | 右远 | `right_far.json` | `right_zero` | 右臂斜抓、机身前方交给左臂 |
 
-瓶位文件的 `position` 要与文件名去掉 `.json` 后一致。核实标定后，将 `calibration_id` 填为 `common.json` 的 `id`。未标定时保留 `null`。文件缺失、编号或瓶位不匹配、参考坐标系错误时，程序在开爪前中止。默认只加载识别到的瓶位文件。
+瓶位文件的 `position` 要与文件名去掉 `.json` 后一致。核实标定后，将 `calibration_id` 填为 `common.json` 的 `id`。未标定时保留 `null`。所需文件缺失、编号或瓶位不匹配、参考坐标系错误时，程序在开爪前中止。
 
 在 `right_near.json` 中设置 `"handoff_from": "right_far"` 后，每次加载右近标定时会从同一目录的 `right_far.json` 读取交接点、左爪接瓶前后和右爪撤离四组示范（第 5、7、10 步）。右近仍使用自己的斜抓、抬升和开度参数。若远排缺少任一组交接示范、标定编号不匹配，或近排同时指定了独立交接示范，程序会在开爪前中止。
 
 瓶位文件可分别保存两种参考。两者都使用首抓臂的 `frame`、三维 `position_m` 和三维 `rpy_deg`，只在该瓶位托盘斜抓时发给 GPT。未提供时将整个字段设为 `null`。程序不做本地碰撞检测，须现场核实净空。
 
-- `tray_pregrasp_reference` 记录张爪抓取前的示范。左近瓶位在示范后继续下降时曾压到盘沿，程序对该瓶位保守地限制继续下降。可选的 `lift_m` 与公共标定最多相差 5 mm。示范关节角、开度和时间只保存在本地。
+- `tray_pregrasp_reference` 记录张爪抓取前的示范。左近瓶位在示范后继续下降时曾压到盘沿，程序对该瓶位保守地限制继续下降。可选的 `lift_m` 与公共标定最多相差 5 mm。该示范中的关节角、开度和时间保存在配置文件中，规划请求只取末端位姿。
 - `tray_pregrasp_alternatives` 可选，按与原始张爪参考相同的格式列出同一瓶位的其他示范。GPT 在托盘斜抓时收到各组完整位姿，分别参考。补充示范不参与计算高度下限。
 - `tray_grasp_reference` 用于左爪时须采用实测临界闭爪位姿。右爪参考用于引导接近方向和高度。
 
@@ -172,7 +172,7 @@ python3.11 -m venv .venv
 仅在需要额外限制开度时使用。先核实设备状态、停止充电并退出底盘驾驶。在现场监护下用网页控制台夹稳有支撑的目标瓶，停稳后指定原瓶位文件。以下以左近位置为例。采样期间网页可保留控制权，程序不发动作、不调用 GPT。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/test/runs/calibration/left_near.json --record-grip left
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/calibration/left_near.json --record-grip left
 ```
 
 现场核对夹持和支撑后输入 `held`。程序读取 5 次新反馈，拒绝极差超过 0.02 rad 或接近开闭限位的读数。核对中位数 ±0.04 rad 的建议区间后输入 `save` 写入指定瓶位文件。该区间仅用于开度检查，不能证明瓶子已夹稳。
