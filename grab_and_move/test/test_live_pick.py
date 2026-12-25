@@ -1793,6 +1793,9 @@ class LivePickTest(TestCase):
             ("planning", 0., "急停，未下发运动"),
             ("command_sent", 0., "触及关节限位，未下发运动"),
             ("planning", .1, "路径不可达，未下发运动"),
+            ("planning", 0., "逆解在奇异点附近不连续"),
+            ("command_sent", 0., "逆解在奇异点附近不连续，未下发运动"),
+            ("planning", .1, "逆解在奇异点附近不连续，未下发运动"),
         ]:
             with self.subTest(phase=phase, progress=progress, error=error):
                 self.http = Console()

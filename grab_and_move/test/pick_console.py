@@ -75,7 +75,7 @@ def rejected_before_motion(job):
     return (job.get("state") == "failed" and job.get("phase") == "planning"
             and finite_number(job.get("progress")) and job["progress"] == 0
             and isinstance(error, str) and "未下发运动" in error
-            and ("路径不可达" in error or "触及关节限位" in error))
+            and any(reason in error for reason in ("路径不可达", "触及关节限位", "逆解在奇异点附近不连续")))
 
 
 def check_pose_job(job, job_id, arm, *, allow_replan=False):

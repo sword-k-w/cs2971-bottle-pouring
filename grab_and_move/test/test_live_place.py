@@ -385,6 +385,28 @@ class PlaceTest(TestCase):
         self.assertEqual(self.grips()[-1], ("left", 0.))
         self.assertEqual(self.checks[-1]["checkpoint"], "joint_home")
 
+    def test_right_far_replans_above_tray_after_singularity(self):
+        error = "逆解在奇异点附近不连续，未下发运动"
+        def plan(**request):
+            data = unpack(request)
+            if data.get("subtask_number") == 10 and not self.http.pose_failures:
+                self.http.pose_failures[self.http.pose_count+1] = dict(
+                    state="failed", phase="planning", progress=0., error=error)
+                self.moves.append(data)
+                return answer(dict(capture_seq=data["capture_seq"], blocked=False, is_final_step=False,
+                                   frame="right_zero", position_m=[.27, .122, .295], rpy_deg=[5.5, 32., 16.5]))
+            return self.model(**request)
+        self.api.chat.completions.create.side_effect = plan
+        self.assertEqual(self.cli("right_far", "--execute", "--confirmation-mode", "free"), 0)
+        first, retry = [m for m in self.moves if m["subtask_number"] == 10][:2]
+        failure, = retry["rejected_plans"]
+        self.assertEqual(failure["error"], error)
+        self.assertFalse(failure["motion_sent"])
+        self.assertEqual(failure["target"]["position_m"], [.27, .122, .295])
+        self.assertGreater(retry["capture_seq"], first["capture_seq"])
+        self.assertEqual(retry["arms"]["right"], first["arms"]["right"])
+        self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"], [["left"], ["right"]])
+
     def test_human_checks_and_rejected_plan(self):
         self.http.pose_failures[1] = dict(state="failed", phase="planning", progress=0., error="路径不可达，未下发运动")
         planner = self.model
