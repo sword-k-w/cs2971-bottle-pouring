@@ -20,7 +20,7 @@ from robot.fixtures import sample_feedback, sample_frames
 COLORS = get_args(Color)
 SIDES = ("left", "right")
 LABEL = {"red": "红", "green": "绿", "blue": "蓝", "yellow": "黄", "left": "左", "right": "右"}
-ACTION = {"open": "张开", "close": "闭合", "grasp": "斜向接近", "lift": "抬升",
+ACTION = {"close_empty": "空载闭合", "open": "张开", "close": "闭合", "grasp": "斜向接近", "lift": "抬升",
           "stage": "移至盘左侧", "lower": "放至桌面", "retreat": "撤离",
           "regrasp": "水平重抓", "transfer": "移至机身前方", "receive": "水平接瓶"}
 RGB = {"red": b"\xff\x00\x00", "green": b"\x00\xff\x00",
@@ -61,6 +61,7 @@ def expected_steps(side, far):
         move(right, "lift", x, .12, .305), move(right, "transfer", .30, .20, .305),
         Step(left, "open"), move(left, "receive", .30, -.20, .235, 0.),
         Step(left, "close"), Step(right, "open"), move(right, "retreat", .21, .12, .36),
+        Step(right, "close_empty"),
     ]
 
 
@@ -168,6 +169,8 @@ class PickTrial:
         check(self.requests > 0 and self.steps[self.index] == Step(arm, action), "开闭爪顺序错误")
         if action == "close":
             self.held.add(arm)
+        elif action == "close_empty":
+            check(arm == "right" and self.held == self.verified == {"left"}, "空爪闭合前左爪未独立持瓶")
         else:
             if arm == "right" and arm in self.held:
                 check(self.verified == set(SIDES), "双爪尚未确认夹稳就松开右爪")

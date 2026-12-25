@@ -14,16 +14,20 @@ from controller.types import Color
 from grab_and_move.console_feedback import finite_number, fresh_stamp
 from grab_and_move.pick import pick_bottle
 from grab_and_move.pick_check import CompletionChecker, LIFT_M, human_check, planner_check
+from grab_and_move.pick_confirmation import (
+    AutomaticConfirmation, ConfirmationFree, ConfirmationPolicy, HumanConfirmation, confirm,
+)
 from grab_and_move.pick_gpt import EndPose, TASKS, gpt_pose_planner, tray_side
 from robot.errors import RobotError
 from grab_and_move.test.pick_console import (
-    LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, confirm, endpoint, grip_limits, healthy,
+    LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, endpoint, grip_limits, healthy,
     opening, require, stationary,
 )
 
 
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parent / "runs" / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
+HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
 
 def show_status(status, images):
@@ -64,7 +68,7 @@ def record_grip(http, path, color, arm):
                 "尚未停稳")
 
     check_sample(http.ready(required=(key, "health")))
-    confirm(f"确认 {arm} 爪已静止夹稳 {color} 瓶身，瓶底有支撑，现场无干涉", "held")
+    confirm(HumanConfirmation(), f"确认 {arm} 爪已静止夹稳 {color} 瓶身，瓶底有支撑，现场无干涉", "held")
     readings = []
     deadline = monotonic()+10.
     stamp = http.ready(required=(key,))["time"]
@@ -84,7 +88,7 @@ def record_grip(http, path, color, arm):
     center = median(readings)
     bounds = [round(center-.04, 5), round(center+.04, 5)]
     print(f"{arm} 夹稳开度 {center:.4f} rad，拟用区间 {bounds} rad")
-    confirm(f"确认把 {color} 瓶 {arm} 爪的实测结果写入 {path}", "save")
+    confirm(HumanConfirmation(), f"确认把 {color} 瓶 {arm} 爪的实测结果写入 {path}", "save")
     require(path.read_bytes() == original, "文件已被更新，取消写入")
     raw.setdefault("grip_range_rad", {})[arm] = bounds
     raw.setdefault("samples_rad", {})[arm] = readings
@@ -122,21 +126,36 @@ def load_left_references(cal, raw, keys):
                 cal[key]["opening_rad"] = value
 
 
-def position_calibration(directory, common, position):
-    """只允许已识别瓶位的抓取参数覆盖公共值，不能改变机器人坐标系。"""
-    arm = tray_side(position)
+def _position_data(directory, common, position):
     path = directory / f"{position}.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
     require(raw.get("position") == position and "color" not in raw, f"{path} 瓶位不符或仍绑定颜色")
     require(raw.get("calibration_id") == common["id"], f"{path} 尚未标定或公共标定编号不符")
     allowed = {"position", "calibration_id", "tray_grasp_reference", "tray_pregrasp_reference",
                "tray_pregrasp_alternatives", "grip_range_rad", "samples_rad", "notes"}
-    if arm == "left":
+    if tray_side(position) == "left":
         allowed.update(TABLE_REFS)
     else:
-        allowed.update(("tray_lift_reference", "transfer_reference", "retreat_reference", "receive_pregrasp_reference",
-                        "receive_closed_reference"))
+        allowed.update(("tray_lift_reference", *HANDOFF_REFS))
+    if position == "right_near":
+        allowed.add("handoff_from")
     require(not (raw.keys() - allowed), f"{path} 包含未支持的瓶位字段 {sorted(raw.keys() - allowed)}")
+    return raw
+
+
+def position_calibration(directory, common, position):
+    """首抓和抬升始终用当前瓶位，右近可显式共用右远的交接示范。"""
+    arm = tray_side(position)
+    path = directory / f"{position}.json"
+    raw = _position_data(directory, common, position)
+    if "handoff_from" in raw:
+        require(raw["handoff_from"] == "right_far", "右近瓶位只能共用 right_far 的交接示范")
+        require(all(raw.get(k) is None for k in HANDOFF_REFS), "共用交接示范时不能同时指定本地交接位姿")
+        source = _position_data(directory, common, "right_far")
+        for key in HANDOFF_REFS:
+            require(source.get(key) is not None, f"right_far 缺少共用交接示范 {key}")
+            raw[key] = source[key]
+        print("右近瓶位共用 right_far 的交接、接瓶及撤离示范", flush=True)
     cal = dict(common, position=position)
     if arm == "left":
         load_left_references(cal, raw, TABLE_REFS)
@@ -183,7 +202,8 @@ def resume_calibration(args, resume):
 
 
 class ReportPlanner:
-    def __init__(self, planner, *, select_position=None):
+    def __init__(self, planner, *, select_position=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
+        self.confirmation = confirmation
         self.planner = planner
         self.select_position = select_position
 
@@ -193,15 +213,15 @@ class ReportPlanner:
             result = replace(result, position=sample.calibration.get("position"))
         print("GPT 滑脱后重新识别" if sample.grip_failure else "GPT 首帧识别", asdict(result), flush=True)
         if carrying:
-            confirm(f"现场核对 GPT 识别的是左爪悬空夹持的 {color} 瓶，继续水平移瓶", "carry")
+            confirm(self.confirmation, f"现场核对 GPT 识别的是左爪悬空夹持的 {color} 瓶，继续水平移瓶", "carry")
         elif on_table:
-            confirm(f"现场核对 GPT 识别的是托盘左侧桌面的 {color} 瓶", "table")
+            confirm(self.confirmation, f"现场核对 GPT 识别的是托盘左侧桌面的 {color} 瓶", "table")
         else:
             if sample.grip_failure and result.position != sample.calibration.get("position", result.position):
                 raise RobotError("滑脱后目标已离开原托盘瓶位，停止重抓")
             if self.select_position is not None and not sample.grip_failure:
                 self.select_position(result.position)
-            confirm(f"现场核对目标 {color} 和托盘瓶位 {result.position} 正确", result.position)
+            confirm(self.confirmation, f"现场核对目标 {color} 和托盘瓶位 {result.position} 正确", result.position)
         return result
 
     def __call__(self, detection, index, sample, start, previous, *, rejections=()):
@@ -221,7 +241,7 @@ class ReportPlanner:
         return plan
 
 
-def main(argv=None, *, checker: CompletionChecker | None = None):
+def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: ConfirmationPolicy | None = None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--server", required=True, help="控制台 HOST:8088")
     parser.add_argument("--color", choices=get_args(Color), help="每次指定一种颜色")
@@ -231,6 +251,8 @@ def main(argv=None, *, checker: CompletionChecker | None = None):
     parser.add_argument("--calibration", type=Path, help="仅用于旧记录恢复或指定开度采样文件")
     parser.add_argument("--completion-mode", choices=("planner", "human"),
                         help="普通移动完成判断，默认用规划预测，human 保留 done/next")
+    parser.add_argument("--confirmation-mode", choices=("human", "automatic", "free"),
+                        help="抓瓶确认策略，默认 human 逐项询问，automatic 额外调用 GPT，free 跳过全部人工确认")
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument("--resume-carry", type=Path, help="左爪已抬升且上次平移未结束，继续水平移瓶")
     recovery.add_argument("--resume-regrasp", type=Path, help="使用指定失败记录恢复左爪桌面水平重抓")
@@ -239,8 +261,16 @@ def main(argv=None, *, checker: CompletionChecker | None = None):
     mode.add_argument("--check", action="store_true", help="只读控制台状态和四图，不调用模型")
     mode.add_argument("--identify", action="store_true", help="仅上传四图识别，不申请控制权")
     mode.add_argument("--record-grip", choices=SIDES, help="可选，记录夹稳开度以额外限制验收范围")
-    mode.add_argument("--execute", action="store_true", help="现场逐步确认并执行一次真实抓取")
+    mode.add_argument("--execute", action="store_true", help="执行一次真实抓取，默认现场逐步确认")
     args = parser.parse_args(argv)
+    if args.confirmation_mode and confirmation is not None:
+        parser.error("--confirmation-mode 不能与自定义确认策略同时指定")
+    if (args.confirmation_mode or confirmation is not None) and not args.execute:
+        parser.error("抓瓶确认策略仅用于 --execute")
+    if confirmation is not None and not callable(confirmation):
+        parser.error("确认策略不可调用")
+    if confirmation is None and args.confirmation_mode != "automatic":
+        confirmation = ConfirmationFree() if args.confirmation_mode == "free" else HumanConfirmation()
     if args.completion_mode and (not args.execute or checker is not None):
         parser.error("--completion-mode 仅用于 --execute，不能与自定义判断器同时指定")
     if checker is None:
@@ -258,8 +288,10 @@ def main(argv=None, *, checker: CompletionChecker | None = None):
         parser.error("--record-grip 需要 --color 和 --calibration")
     if args.execute and not resume_path and args.calibration:
         parser.error("新任务由 GPT 识别瓶位，请移除 --calibration，或用 --calibration-dir 指定目录")
-    if args.execute and not sys.stdin.isatty():
-        parser.error("真机执行需要交互终端和现场值守")
+    if args.execute and not isinstance(confirmation, HumanConfirmation) and checker is human_check:
+        parser.error("非人工确认模式不能同时指定人工 done/next")
+    if args.execute and isinstance(confirmation, HumanConfirmation) and not sys.stdin.isatty():
+        parser.error("人工确认需要交互终端和现场值守")
     if use_gpt and not os.getenv("OPENAI_API_KEY", "").strip():
         parser.error("请在本机环境设置 OPENAI_API_KEY")
     try:
@@ -305,16 +337,24 @@ def main(argv=None, *, checker: CompletionChecker | None = None):
                 return 0
             cal = (resume_calibration(args, resume) if resume is not None else
                    load_calibration(args.calibration_dir / "common.json"))
-            trial = LivePick(http, cal, resume=resume)
+            if confirmation is None:
+                confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, args.color))
+            trial = LivePick(http, cal, resume=resume, confirmation=confirmation)
 
             def select_position(position):
                 require(resume is None and "position" not in trial.cal, "不能在任务中重新选择瓶位")
                 trial.cal = position_calibration(args.calibration_dir, cal, position)
 
             print("普通移动完成判断", completion_label, flush=True)
+            print("确认策略", type(confirmation).__name__, flush=True)
+            if isinstance(confirmation, ConfirmationFree):
+                print("警告：全部人工确认直接通过，包括常驻误报、移动、夹稳、松爪和重抓。", flush=True)
+            elif args.confirmation_mode == "automatic":
+                print("自动确认会额外调用同一 GPT 模型进行视觉判断，产生额外费用。", flush=True)
             with trial.session():
                 held = pick_bottle(trial, args.color, console=trial,
-                                   planner=ReportPlanner(planner, select_position=select_position),
+                                   planner=ReportPlanner(planner, select_position=select_position,
+                                                         confirmation=confirmation),
                                    checker=checker, resume_regrasp=trial.resume_plan,
                                    resume_release=trial.resume_release, resume_carry=trial.resume_carry)
             print(f"完成  {held.color}  初始瓶位 {held.initial_detection.position or '旧记录未提供'}  左爪 {held.opening_rad:.3f} rad")

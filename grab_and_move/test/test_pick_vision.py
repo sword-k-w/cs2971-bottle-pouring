@@ -125,7 +125,7 @@ class VisionTest(TestCase):
             self.assertNotIn("goal", item)
             self.assertNotIn("choices", item)
             self.assertEqual(item["color"], "blue")
-            self.assertEqual(len(item["full_task"]), 10)
+            self.assertEqual(len(item["full_task"]), 11)
             self.assertEqual(item["frame"], item["arm"]+"_zero")
             self.assertEqual(item["arms"]["left"]["endpoint"]["frame"], "left_zero")
             self.assertEqual(item["arms"]["right"]["endpoint"]["frame"], "right_zero")
@@ -137,7 +137,7 @@ class VisionTest(TestCase):
         self.assertIsNone(data[-1]["previous_target"])
         self.assertEqual(data[-2]["subtask"]["action"], "receive")
         self.assertEqual(data[-1]["subtask"]["action"], "retreat")
-        self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
+        self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "close_empty"))
         self.console.stop.assert_not_called()
 
     def test_missing_or_non_boolean_final_step_stops_before_moving(self):
