@@ -36,6 +36,10 @@ class ReplayConsole(PourConsole):
         if reply.get("is_success") is not True:
             raise RobotError(f"{key} 未确认成功")
 
+    def check_load(self, execution):
+        if execution["is_holding_object"] is True:
+            raise RobotError("空爪模式检测到持物")
+
     def motion_flags(self):
         state = json.loads(self.rpc("RobotStatus/GetRobotStatus")["json"])
         safety, motion, execution = state["safety"], state["motion"], state["execution"]
@@ -46,13 +50,13 @@ class ReplayConsole(PourConsole):
                 or any(components.get(k) != "ok" for k in ("chassis", "head", "left_arm", "right_arm"))
                 or state["energy"]["has_power_fault"] is not False
                 or state["energy"]["is_charging"] is not False
-                or execution["is_holding_object"] is True
                 or any(execution["arm_state_" + side] != "idle" for side in ("left", "right"))
                 or motion.get("is_path_blocked") or motion.get("blocked_reason")):
             raise RobotError("底盘、负载、健康或避障检查未通过")
         flags = motion["is_moving"], motion["is_navigating"]
         if any(type(f) is not bool for f in flags):
             raise RobotError("运动状态未知")
+        self.check_load(execution)
         return flags
 
     def feedback(self):

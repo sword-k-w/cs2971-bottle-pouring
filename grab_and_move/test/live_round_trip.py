@@ -18,25 +18,31 @@ from grab_and_move.tools import RUNS
 from robot.errors import RobotError, RobotTimeout
 
 
-STEPS = (
+OUTBOUND = (
     ("prepare", "准备移动"),
     ("to_tray_2", "移动到托盘 2"),
     ("finish", "移动结束"),
     ("pour_pose", "准备倾倒"),
+)
+RETURN = (
     ("prepare", "准备移动"),
     ("return_home", "移动到托盘 1"),
     ("finish", "移动结束"),
 )
+STEPS = OUTBOUND + RETURN
 HOME_DEG = {side: (0.,) * 6 for side in POUR_POSE_DEG}
 JOINT_TOL_DEG = 3.
 
 
-def check_pose(console, *, height=None, targets=None):
+def check_pose(console, *, height=None, targets=None, held=None):
     """每次交接都在释放控制权后读取反馈，等待动作结束后的关节采样。"""
-    observe = pose_observer(None, logging.getLogger(__name__))
+    observe = pose_observer(held, logging.getLogger(__name__))
+    required = ("health", "lift", "mode", "left_joints", "right_joints")
+    if held:
+        required += (held + "_grip",)
     deadline = monotonic() + 5.
     while True:
-        status = console.ready(required=("health", "lift", "mode", "left_joints", "right_joints"))
+        status = console.ready(required=required)
         observe(status)
         job = status.get("job") or {}
         if status.get("owned") is not False or job.get("state") in ("running", "pending"):
@@ -70,34 +76,39 @@ def check_pose(console, *, height=None, targets=None):
 
 def preflight(console, server, expected):
     check_pose(console)
+    check_start(console, server, expected, "sdk")
+
+
+def check_start(console, server, expected, backend):
     log = dict(start=monotonic(), samples=[])
-    with live_compare.transport(console, "sdk", lambda: None, server=server) as base:
+    with live_compare.transport(console, backend, lambda: None, server=server) as base:
         live_compare.probe(console, base, log, count=3)
     for row in log["samples"]:
         verify_start(BaseGoal(*row["pose"]), expected)
-    print("连续 3 帧地图位姿符合托盘 1 起点要求。", flush=True)
+    print("连续 3 帧地图位姿符合本次路线起点要求。", flush=True)
 
 
-def run(console, server, log):
-    for number, (action, label) in enumerate(STEPS, 1):
-        print(f"[{number}/7] {label}", flush=True)
+def run(console, server, log, *, steps=STEPS, backend="sdk", held=None):
+    offset = len(log["steps"])
+    for number, (action, label) in enumerate(steps, offset+1):
+        print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
         step = dict(trial=action, start=monotonic(), ok=False)
         log["steps"].append(step)
         if action == "prepare":
-            prepare_move(console)
-            step["pose"] = check_pose(console, height=.50, targets=HOME_DEG)
+            prepare_move(console, held)
+            step["pose"] = check_pose(console, height=.50, targets=HOME_DEG, held=held)
         elif action == "finish":
-            finish_move(console)
-            step["pose"] = check_pose(console, height=.40)
+            finish_move(console, held)
+            step["pose"] = check_pose(console, height=.40, held=held)
         elif action == "pour_pose":
-            prepare_pour_pose(console, empty_grippers_confirmed=True, wait_for_success=True)
-            step["pose"] = check_pose(console, height=.40, targets=POUR_POSE_DEG)
+            prepare_pour_pose(console, held, empty_grippers_confirmed=held is None, wait_for_success=True)
+            step["pose"] = check_pose(console, height=.40, targets=POUR_POSE_DEG, held=held)
         else:
-            step.update(samples=[], stages=[], backend="sdk", server=server)
-            live_compare.execute(console, "sdk", server, step)
+            step.update(samples=[], stages=[], backend=backend, server=server)
+            live_compare.execute(console, backend, server, step)
             if not step.get("stopped") or not step.get("released"):
                 raise RobotError("未确认底盘停稳与控制权释放")
-            step["pose"] = check_pose(console, height=.50)
+            step["pose"] = check_pose(console, height=.50, held=held)
         step.update(ok=True, duration_s=monotonic() - step["start"])
 
 

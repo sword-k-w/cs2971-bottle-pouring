@@ -25,7 +25,7 @@ from grab_and_move.test.pick_console import (
 )
 
 
-DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parent / "runs" / "calibration"
+DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
@@ -241,13 +241,37 @@ class ReportPlanner:
         return plan
 
 
+def run_pick(http, color, cal, calibration_dir, planner, *, confirmation: ConfirmationPolicy | None,
+             checker=planner_check, resume=None):
+    """执行单次抓瓶，退出抓瓶控制会话后向下一阶段交付实际持瓶结果。"""
+    if confirmation is None:
+        confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
+    trial = LivePick(http, cal, resume=resume, confirmation=confirmation)
+
+    def select_position(position):
+        require(resume is None and "position" not in trial.cal, "不能在任务中重新选择瓶位")
+        trial.cal = position_calibration(calibration_dir, cal, position)
+
+    print("确认策略", type(confirmation).__name__, flush=True)
+    if isinstance(confirmation, ConfirmationFree):
+        print("警告：全部人工确认直接通过，包括常驻误报、移动、夹稳、松爪和重抓。", flush=True)
+    elif isinstance(confirmation, AutomaticConfirmation):
+        print("自动确认会额外调用同一 GPT 模型进行视觉判断，产生额外费用。", flush=True)
+    with trial.session():
+        return pick_bottle(trial, color, console=trial,
+                           planner=ReportPlanner(planner, select_position=select_position,
+                                                 confirmation=confirmation),
+                           checker=checker, resume_regrasp=trial.resume_plan,
+                           resume_release=trial.resume_release, resume_carry=trial.resume_carry)
+
+
 def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: ConfirmationPolicy | None = None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--server", required=True, help="控制台 HOST:8088")
     parser.add_argument("--color", choices=get_args(Color), help="每次指定一种颜色")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"), help="支持四图和结构化输出的 GPT 模型")
     parser.add_argument("--calibration-dir", type=Path, default=DEFAULT_CALIBRATION_DIR,
-                        help="公共和四个瓶位的标定目录，默认 test/runs/calibration")
+                        help="公共和四个瓶位的标定目录，默认 grab_and_move/calibration")
     parser.add_argument("--calibration", type=Path, help="仅用于旧记录恢复或指定开度采样文件")
     parser.add_argument("--completion-mode", choices=("planner", "human"),
                         help="普通移动完成判断，默认用规划预测，human 保留 done/next")
@@ -337,26 +361,9 @@ def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: C
                 return 0
             cal = (resume_calibration(args, resume) if resume is not None else
                    load_calibration(args.calibration_dir / "common.json"))
-            if confirmation is None:
-                confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, args.color))
-            trial = LivePick(http, cal, resume=resume, confirmation=confirmation)
-
-            def select_position(position):
-                require(resume is None and "position" not in trial.cal, "不能在任务中重新选择瓶位")
-                trial.cal = position_calibration(args.calibration_dir, cal, position)
-
             print("普通移动完成判断", completion_label, flush=True)
-            print("确认策略", type(confirmation).__name__, flush=True)
-            if isinstance(confirmation, ConfirmationFree):
-                print("警告：全部人工确认直接通过，包括常驻误报、移动、夹稳、松爪和重抓。", flush=True)
-            elif args.confirmation_mode == "automatic":
-                print("自动确认会额外调用同一 GPT 模型进行视觉判断，产生额外费用。", flush=True)
-            with trial.session():
-                held = pick_bottle(trial, args.color, console=trial,
-                                   planner=ReportPlanner(planner, select_position=select_position,
-                                                         confirmation=confirmation),
-                                   checker=checker, resume_regrasp=trial.resume_plan,
-                                   resume_release=trial.resume_release, resume_carry=trial.resume_carry)
+            held = run_pick(http, args.color, cal, args.calibration_dir, planner,
+                            confirmation=confirmation, checker=checker, resume=resume)
             print(f"完成  {held.color}  初始瓶位 {held.initial_detection.position or '旧记录未提供'}  左爪 {held.opening_rad:.3f} rad")
             print("仍在持瓶，未自动放瓶或回零。现场确认稳定并复位后再测试下一瓶。")
             return 0
