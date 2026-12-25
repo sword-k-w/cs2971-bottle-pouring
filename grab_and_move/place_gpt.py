@@ -1,6 +1,6 @@
 """原瓶位决定放回顺序和示范。每次仅规划一个操作臂的绝对末端位姿。"""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import get_args
 
 from controller.types import Color
@@ -17,15 +17,31 @@ class PlaceTarget:
     """跨会话只使用原瓶位和颜色，不复用旧帧像素或控制权。"""
     target_color: Color
     position: str
+    mouth_grasp: bool = False
 
     def __post_init__(self):
         if self.target_color not in get_args(Color):
             raise PlanError("无效的目标瓶颜色")
         tray_side(self.position)
+        if self.mouth_grasp and self.position != "right_far":
+            raise PlanError("瓶口放瓶参考只适用于右远瓶位")
 
     @property
     def side(self) -> Arm:
         return tray_side(self.position)
+
+    def for_tray(self, cal: dict, opening_rad: float):
+        """右爪独立持瓶后选一次，重规划和松爪撤离时保留本次选择。"""
+        if self.position != "right_far":
+            return self
+        ref = cal.get("place_mouth_reference")
+        mouth = False
+        if ref is not None:
+            center, tolerance = ref["opening_rad"], ref["opening_tolerance_rad"]
+            mouth = center-tolerance <= opening_rad <= center+tolerance
+        label = "瓶口" if mouth else "斜抓"
+        print(f"右远运瓶前右爪开度 {opening_rad:.6f} rad，采用{label}放瓶参考", flush=True)
+        return replace(self, mouth_grasp=mouth)
 
 
 MAX_HANDOFF_REPLANS = 2
@@ -40,11 +56,12 @@ class HandoffMiss:
 
 def tray_steps(arm: Arm):
     side = "左" if arm == "left" else "右"
+    retreat = "沿斜上方撤离" if arm == "left" else "有撤离终点示范时参考示范向上撤离，否则沿斜上方撤离"
     return (
         Subtask(arm, "above_tray", "保持瓶身直立，高位避开前排瓶和盘沿，对准指定原空位正上方，预留竖直下降行程"),
         Subtask(arm, "tray_down", f"保持姿态，竖直下降约 {LIFT_M[arm]*100:g} cm 至瓶底落盘，不下压"),
         Subtask(arm, "open", "确认目标瓶在指定原位直立且瓶底受托盘支撑后松爪"),
-        Subtask(arm, "tray_retreat", "保持张爪，沿斜上方撤离，退出托盘区域，避开瓶身、邻瓶和盘沿"),
+        Subtask(arm, "tray_retreat", f"保持张爪，{retreat}，退出托盘区域，避开瓶身、邻瓶和盘沿"),
         Subtask(arm, "close_empty", f"确认放瓶稳定且已撤离，两指间净空，原地闭合空载{side}爪"),
         Subtask(arm, "joint_home", f"调用控制台{side}臂关节回零，确认停稳到位"),
     )
@@ -119,8 +136,15 @@ def references(cal: dict, target: PlaceTarget) -> dict:
                     handoff_retreat=dict(origin=pose("receive_pregrasp_reference", "left", pair=True)),
                     above_tray=dict(goal=pose("right_tray_lift_reference"),
                                     origin=pose("right_transfer_reference")))
+    if target.mouth_grasp:
+        closed = opened = "place_mouth_reference"
+        # 新标定优先使用实测下放前位姿，旧标定仅有落盘示范。
+        refs["above_tray"] = dict(goal=pose("place_mouth_above_reference")
+                                  if "place_mouth_above_reference" in cal else above(pose(closed)))
     refs["tray_down"] = dict(goal=pose(closed))
     refs["tray_retreat"] = dict(origin=pose(opened))
+    if target.mouth_grasp and "place_mouth_retreat_reference" in cal:
+        refs["tray_retreat"]["goal"] = pose("place_mouth_retreat_reference")
     return refs
 
 
@@ -164,6 +188,14 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
     if rejections:
         data["rejected_plans"] = [dict(asdict(r), motion_sent=False) for r in rejections]
     instruction = INSTRUCTION
+    if target.mouth_grasp and action in ("above_tray", "tray_down", "tray_retreat"):
+        instruction += """
+本次按交接后右爪开度选用右远瓶口夹持示范。以实测夹持和四图为准，开度不能证明夹稳。
+运瓶时先确保瓶底越过前排，再对准落盘点上方。撤离的 origin 是松爪前示范，须从实际张爪位姿撤离。"""
+        if action == "tray_retreat" and "goal" in data["reference"]:
+            instruction += """
+撤离的 goal 是张爪后向上退出瓶口的实测终点示范。保持张爪，依据四图和实际瓶口位置修正路径，
+确保两指脱离瓶口、避开邻瓶且后续空爪闭合有净空，才能标记为最后一步。"""
     if action == "receive":
         instruction += """
 reference.goal 是右爪接瓶闭合前的参考，left_held 是同一时刻的左爪参考。结合当前左爪和瓶身的实测偏差修正右臂目标，

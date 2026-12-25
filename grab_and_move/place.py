@@ -165,8 +165,10 @@ def place_bottle(devices: RobotView, held: HeldBottle | PlaceTarget, *, console:
                 current = capture(current)
                 continue
 
-            if action == "above_tray" and holding != {target.side}:
-                raise PlanError("运瓶前未确认原侧单爪持瓶")
+            if action == "above_tray":
+                if holding != {target.side}:
+                    raise PlanError("运瓶前未确认原侧单爪持瓶")
+                target = target.for_tray(current.calibration, current.observation.state.grippers[arm].opening_rad)
             if action == "lift":
                 console.set_lift_arm(arm)
             try:

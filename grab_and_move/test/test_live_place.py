@@ -251,6 +251,7 @@ class PlaceTest(TestCase):
                                      list(cal["right_tray_lift_reference"]["position_m"]))
                     self.assertEqual(actions["above_tray"]["origin"]["position_m"],
                                      list(cal["right_transfer_reference"]["position_m"]))
+                    self.assertNotIn("goal", actions["tray_retreat"])
                 ref = cal.get(side+"_tray_grasp_reference") or cal[side+"_tray_pregrasp_reference"]
                 self.assertEqual(actions["tray_down"]["goal"]["position_m"], list(ref["position_m"]))
                 self.assertEqual(self.http.grips[side], 0.)
@@ -263,6 +264,59 @@ class PlaceTest(TestCase):
             self.place("right_far")
         self.assertFalse(any(path == "joints" for path, _ in self.http.calls))
         self.assertEqual(self.http.grips["right"], .39)
+
+    def test_right_far_mouth_reference_survives_release(self):
+        cal = calibration("right_far")
+        ref = cal["place_mouth_reference"]
+        self.assertAlmostEqual(ref["opening_rad"], .2996492385864258)
+        self.http.empty_close_rad = .2939271926879883  # 现场右爪交接闭合读数
+        self.place("right_far")
+        above = cal["place_mouth_above_reference"]
+        self.assertAlmostEqual(above["position_m"][2], .1240623356090017)
+        retreat = cal["place_mouth_retreat_reference"]
+        self.assertAlmostEqual(retreat["position_m"][2], .08004115032885961)
+        for move in self.moves:
+            action = move["subtask"]["action"]
+            if action not in ("above_tray", "tray_down", "tray_retreat"):
+                continue
+            key = "origin" if action == "tray_retreat" else "goal"
+            pose = move["reference"][key]
+            expected = above if action == "above_tray" else ref
+            self.assertEqual(pose["position_m"], list(expected["position_m"]))
+            self.assertEqual(pose["rpy_deg"], list(expected["rpy_deg"]))
+            if action == "tray_retreat":
+                self.assertEqual(move["arms"]["right"]["opening_rad"], 1.526)
+                goal = move["reference"]["goal"]
+                self.assertEqual(goal["position_m"], list(retreat["position_m"]))
+                self.assertEqual(goal["rpy_deg"], list(retreat["rpy_deg"]))
+                self.assertNotIn("opening_rad", goal)
+        self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_retreat")
+
+    def test_mouth_opening_threshold_and_slot_isolation(self):
+        cal = calibration("right_far")
+        target = PlaceTarget("blue", "right_far")
+        ref = cal["place_mouth_reference"]
+        center, tol = ref["opening_rad"], ref["opening_tolerance_rad"]
+        for opening in (center-tol, center, center+tol):
+            self.assertTrue(target.for_tray(cal, opening).mouth_grasp)
+        for opening in (center-tol-.001, center+tol+.001, .541886):
+            selected = target.for_tray(cal, opening)
+            self.assertEqual(references(cal, selected)["tray_down"]["goal"], cal["right_tray_grasp_reference"])
+        del cal["place_mouth_above_reference"]
+        del cal["place_mouth_retreat_reference"]
+        legacy = references(cal, target.for_tray(cal, center))
+        self.assertAlmostEqual(legacy["above_tray"]["goal"]["position_m"][2], ref["position_m"][2]+.15)
+        self.assertNotIn("goal", legacy["tray_retreat"])
+        del cal["place_mouth_reference"]
+        self.assertFalse(target.for_tray(cal, center).mouth_grasp)
+        near = calibration("right_near")
+        self.assertNotIn("place_mouth_reference", near)
+        self.assertNotIn("place_mouth_above_reference", near)
+        self.assertNotIn("place_mouth_retreat_reference", near)
+        self.http.empty_close_rad = center
+        self.place("right_near")
+        down = next(m for m in self.moves if m["subtask"]["action"] == "tray_down")
+        self.assertEqual(down["reference"]["goal"]["position_m"], list(near["right_tray_grasp_reference"]["position_m"]))
 
     def test_final_empty_close_incomplete_blocks_same_arm_home(self):
         for side in ("left", "right"):
