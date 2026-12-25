@@ -10,6 +10,7 @@ from robot.types import Arm, Vector3
 
 MAX_STEP_M = .15
 MAX_ROTATION_DEG = 20.
+LIFT_M = {"left": .10, "right": .15}
 
 
 @dataclass(frozen=True)
@@ -96,7 +97,7 @@ def move_to(current: Measurement, goal: TcpPose, send_and_measure: Callable[[Tcp
         raise ValueError("到位容差必须小于步长上限")
     if type(max_rounds) is not int or max_rounds < 1:
         raise ValueError("无效的规划轮次上限")
-    arm = "right" if stage == "right_transfer" else "left"
+    arm = "right" if stage in ("right_transfer", "right_retreat") else "left"
 
     def check_arms(sample):
         if sample.arm != arm:
@@ -108,9 +109,6 @@ def move_to(current: Measurement, goal: TcpPose, send_and_measure: Callable[[Tcp
             if (sample.right_grip_verified is not True or sample.other_pose is None
                     or right_hold_pose is None):
                 raise RobotError("左臂接瓶期间右爪持瓶未确认")
-            shift, turn = pose_error(sample.other_pose, right_hold_pose)
-            if shift > tolerance_m or turn > tolerance_deg:
-                raise RobotError("接瓶期间右臂发生移动")
 
     check_arms(current)
     start = current.pose

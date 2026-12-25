@@ -7,7 +7,7 @@ from math import dist
 
 from ..pick_motion import Measurement, PosePlanner, TcpPose, move_to
 from ..pick_plan import (Bottle, HandoffObservation, Plan, Scene, Selector, plan_receive,
-                         plan_regrasp, plan_transfer, right_release)
+                         plan_regrasp, plan_right_retreat, plan_transfer, right_release)
 
 
 def mock_pose_planner(data: dict) -> dict:
@@ -94,8 +94,11 @@ def preview(select: Selector, *, planner: PosePlanner,
         obs = HandoffObservation(fresh, start, after.pose, right_grip_verified=after.right_grip_verified,
                                  left_grip_verified=False, upright=True, stationary=True)
         second = plan_receive(first, obs, select)
-        receive, _ = _preview_steps(second, obs.left_pose, planner, obs.right_pose)
-        return {"synthetic": True, "right_transfer": transfer, "receive": receive, "held_arm": "left"}
+        receive, released = _preview_steps(second, obs.left_pose, planner, obs.right_pose)
+        retreat = plan_right_retreat(first, replace(fresh, capture_seq=released.capture_seq+1), obs.right_pose)
+        withdrawn, _ = _preview_steps(retreat, obs.right_pose, planner, released.pose)
+        return {"synthetic": True, "right_transfer": transfer, "receive": receive,
+                "right_retreat": withdrawn, "held_arm": "left"}
     transfer, after = _preview_steps(first, start, planner, right_start)
     # 仅用于演示，模拟暂放后瓶子在实际落点基础上沿 x 方向偏移 3 mm。
     x, y, _ = after.scene["target"]["bottom_m"]

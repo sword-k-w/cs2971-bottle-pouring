@@ -46,7 +46,7 @@ class VisionTest(TestCase):
         self.console = Mock(spec=PickConsole)
         self.console.snapshot.side_effect = self.snapshot
         # 两个流程用同一组像素，半区完全取决于首轮回复。
-        self.identification = dict(capture_seq=1, target_color="blue", side="right",
+        self.identification = dict(capture_seq=1, target_color="blue", position="right_near",
                                    bottle_center_pixel=[1, 2], bottle_top_pixel=[1, 0],
                                    bottle_bottom_pixel=[1, 3])
         self.console.grip_verified.return_value = True
@@ -71,9 +71,14 @@ class VisionTest(TestCase):
             self.console.move_and_wait.assert_not_called()
             return answer(self.identification)
         position = data["arms"][data["arm"]]["endpoint"]["position_m"]
-        position[2 if data["subtask"]["action"] == "lift" else 0] += .10
+        if data["subtask"]["action"] == "lift":
+            position[2] += .05 if data["arm"] == "right" else .10
+        elif data["subtask"]["action"] == "retreat" and data["arm"] == "right":
+            position[0] -= .10
+        else:
+            position[0] += .10
         return answer(dict(capture_seq=data["capture_seq"], frame=data["frame"],
-                           position_m=position, rpy_deg=ZERO))
+                           position_m=position, rpy_deg=ZERO, is_final_step=True))
 
     def run_pick(self):
         return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan, checker=self.checker)
@@ -84,7 +89,7 @@ class VisionTest(TestCase):
         self.assertIsNone(held.original_bottom_odom_m)
         self.assertEqual(held.initial_detection.side, "right")
         self.assertEqual(held.initial_detection.bottle_bottom_pixel, (1, 3))
-        self.assertEqual(self.api.call_count, 7)
+        self.assertEqual(self.api.call_count, 8)
         self.assertEqual(self.api.call_count, self.console.move_and_wait.call_count+1)
         data = []
         for index, call in enumerate(self.api.call_args_list):
@@ -105,45 +110,66 @@ class VisionTest(TestCase):
             schema = request["response_format"]["json_schema"]
             if index == 0:
                 self.assertEqual(schema["name"], "identify_bottle")
+                self.assertCountEqual(schema["schema"]["properties"]["position"]["enum"],
+                                      ["left_near", "left_far", "right_near", "right_far", "unknown"])
                 self.assertEqual(set(schema["schema"]["required"]), set(self.identification))
                 self.assertEqual(item, dict(capture_seq=1, target_color="blue", head_rgb_size_px=[4, 4]))
                 continue
             self.assertEqual(schema["name"], "next_end_pose")
-            self.assertEqual(item["initial_detection"], self.identification)
+            self.assertIn("is_final_step", schema["schema"]["required"])
+            self.assertEqual(schema["schema"]["properties"]["is_final_step"], {"type": "boolean"})
+            self.assertIn("is_final_step", request["messages"][0]["content"])
+            self.assertEqual(item["initial_detection"], {**self.identification, "side": "right"})
             self.assertEqual(item["bottle_side"], "right")
             data.append(item)
             self.assertNotIn("goal", item)
             self.assertNotIn("choices", item)
             self.assertEqual(item["color"], "blue")
-            self.assertEqual(len(item["full_task"]), 9)
+            self.assertEqual(len(item["full_task"]), 10)
             self.assertEqual(item["frame"], item["arm"]+"_zero")
             self.assertEqual(item["arms"]["left"]["endpoint"]["frame"], "left_zero")
             self.assertEqual(item["arms"]["right"]["endpoint"]["frame"], "right_zero")
-        self.assertEqual([d["arm"] for d in data], ["right"]*5+["left"])
+        self.assertEqual([d["arm"] for d in data], ["right"]*5+["left", "right"])
         self.assertEqual(len({d["capture_seq"] for d in data}), len(data))
         for turn in data[1:4]:
             self.assertEqual(turn["subtask_start"], data[1]["subtask_start"])
         self.assertEqual(data[2]["previous_target"], data[2]["arms"]["right"]["endpoint"])
         self.assertIsNone(data[-1]["previous_target"])
-        self.assertEqual(data[-1]["subtask"]["action"], "receive")
+        self.assertEqual(data[-2]["subtask"]["action"], "receive")
+        self.assertEqual(data[-1]["subtask"]["action"], "retreat")
         self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
         self.console.stop.assert_not_called()
+
+    def test_missing_or_non_boolean_final_step_stops_before_moving(self):
+        for extra in ({}, {"is_final_step": 1}, {"is_final_step": 0}, {"is_final_step": None},
+                      {"is_final_step": "false"}, {"is_final_step": "true"}):
+            with self.subTest(extra=extra):
+                self.setUp()
+                payload = dict(capture_seq=2, frame="right_zero", position_m=[.25, -.06, .04],
+                               rpy_deg=ZERO, **extra)
+                self.api.side_effect = [answer(self.identification), answer(payload)]
+                with self.assertRaises(PlanError):
+                    self.run_pick()
+                self.console.move_and_wait.assert_not_called()
+                self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "open"))
+                self.console.stop.assert_called_once()
 
     def test_checker_receives_fresh_context_and_can_request_another_step(self):
         self.checker.side_effect = [CheckResult("continue", "尚未对齐"),
                                     CheckResult("completed"), CheckResult("completed"),
-                                    CheckResult("completed")]
+                                    CheckResult("completed"), CheckResult("completed")]
         held = self.run_pick()
         contexts = [call.args[0] for call in self.checker.call_args_list]
-        self.assertEqual([ctx.task.action for ctx in contexts], ["grasp", "grasp", "transfer", "receive"])
+        self.assertEqual([ctx.task.action for ctx in contexts], ["grasp", "grasp", "transfer", "receive", "retreat"])
         self.assertIs(contexts[0].start, contexts[1].start)
         self.assertIs(contexts[0].detection, held.initial_detection)
         self.assertEqual(contexts[0].start.observation.capture_seq, 2)
         self.assertEqual([ctx.current.observation.capture_seq for ctx in contexts[:2]], [3, 4])
         for ctx in contexts:
+            self.assertIs(ctx.is_final_step, True)
             self.assertEqual(ctx.previous_target, ctx.current.pose(ctx.task.arm))
             self.assertTrue(VIEWS.keys() <= ctx.current.observation.frames.keys())
-        self.assertEqual(self.console.move_and_wait.call_count, 7)
+        self.assertEqual(self.console.move_and_wait.call_count, 8)
 
     def test_uncertain_or_invalid_check_never_closes_gripper(self):
         for result in (CheckResult("uncertain", "目标被遮挡"), CheckResult("invalid"), True, None):
@@ -174,9 +200,9 @@ class VisionTest(TestCase):
                 xyz = data["arms"]["left"]["endpoint"]["position_m"]
                 xyz[2] += .13
                 return answer(dict(capture_seq=data["capture_seq"], frame=data["frame"],
-                                   position_m=xyz, rpy_deg=ZERO))
+                                   position_m=xyz, rpy_deg=ZERO, is_final_step=True))
             return self.respond(**request)
-        self.identification["side"] = "left"
+        self.identification["position"] = "left_far"
         self.api.side_effect = overshoot
         with self.assertRaisesRegex(PlanError, "累计目标"):
             self.run_pick()
@@ -185,7 +211,7 @@ class VisionTest(TestCase):
         self.console.stop.assert_called_once()
 
     def test_left_flow(self):
-        self.identification["side"] = "left"
+        self.identification["position"] = "left_far"
         held = self.run_pick()
         self.assertEqual(held.initial_detection.side, "left")
         self.assertEqual(self.console.grip_and_wait.call_args_list[0].args[:2], ("left", "open"))
@@ -201,17 +227,49 @@ class VisionTest(TestCase):
         self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("left", "close"))
         self.console.stop.assert_called_once()
 
-    def test_wrong_arm_stale_reply_and_unbounded_commands_rejected(self):
-        for change in ({"frame": "left_zero"}, {"capture_seq": 99}, {"speed": .1},
-                       {"position_m": [.41, 0., 0.]}, {"rpy_deg": [0., 21., 0.]},
-                       {"position_m": [.24, .08, .04], "rpy_deg": [0., 0., 18.]}):
+    def test_wrong_arm_stale_reply_and_unknown_fields_stop_without_replanning(self):
+        for change in ({"frame": "left_zero"}, {"capture_seq": 99}, {"speed": .1}):
             self.setUp()
-            payload = dict(capture_seq=2, frame="right_zero", position_m=[.25, -.06, .04], rpy_deg=ZERO)
+            payload = dict(capture_seq=2, frame="right_zero", position_m=[.25, -.06, .04], rpy_deg=ZERO, is_final_step=True)
             self.api.side_effect = [answer(self.identification), answer({**payload, **change})]
             with self.subTest(change=change), self.assertRaises(PlanError):
                 self.run_pick()
             self.console.move_and_wait.assert_not_called()
             self.console.stop.assert_called_once()
+            self.assertEqual(self.api.call_count, 2)
+
+    def test_step_limits_replan_endpoint_rotation_and_pinch_without_sending(self):
+        # 第三步仅指垫超限，末端平移 14 cm、转角 18° 均在限内。
+        bad = [([.41, -.06, .04], ZERO), ([.25, -.06, .04], [0., 21., 0.]),
+               ([.24, .08, .04], [0., 0., 18.])]
+        def respond(**request):
+            data = unpack(request)
+            seq = data["capture_seq"]
+            if 2 <= seq <= 4:
+                self.console.move_and_wait.assert_not_called()
+                xyz, rpy = bad[seq-2]
+                return answer(dict(capture_seq=seq, frame="right_zero", position_m=xyz,
+                                   rpy_deg=rpy, is_final_step=True))
+            return self.respond(**request)
+
+        self.api.side_effect = respond
+        self.run_pick()
+        requests = [unpack(c.kwargs) for c in self.api.call_args_list]
+        self.assertEqual([r["capture_seq"] for r in requests[1:5]], [2, 3, 4, 5])
+        for retry in requests[2:5]:
+            self.assertEqual(retry["subtask"], requests[1]["subtask"])
+            self.assertEqual(retry["subtask_start"], requests[1]["subtask_start"])
+            self.assertIsNone(retry["previous_target"])
+        failures = requests[4]["rejected_plans"]
+        self.assertEqual([r["capture_seq"] for r in failures], [2, 3, 4])
+        self.assertTrue(all(r["motion_sent"] is False for r in failures))
+        self.assertIn("末端位移 17.000 cm", failures[0]["error"])
+        self.assertIn("整体转角 21.000°", failures[1]["error"])
+        self.assertIn("指垫中心位移 17.", failures[2]["error"])
+        self.assertNotIn("rejected_plans", requests[5])
+        self.assertEqual(self.console.move_and_wait.call_count, 7)
+        self.assertEqual(self.console.move_and_wait.call_args_list[0].args[2].observation.capture_seq, 5)
+        self.console.stop.assert_not_called()
 
     def test_missing_stale_and_invalid_frames(self):
         initial = observation(1)
@@ -231,8 +289,9 @@ class VisionTest(TestCase):
         self.console.move_and_wait.assert_not_called()
 
     def test_invalid_identification_stops_before_opening(self):
-        for change in ({"side": "unknown", "bottle_center_pixel": None, "bottle_top_pixel": None,
-                        "bottle_bottom_pixel": None}, {"side": "center"}, {"target_color": "red"},
+        for change in ({"position": "unknown", "bottle_center_pixel": None, "bottle_top_pixel": None,
+                        "bottle_bottom_pixel": None}, {"position": "left"}, {"position": "../left_near"},
+                        {"position": None}, {"side": "left"}, {"target_color": "red"},
                        {"capture_seq": 2}, {"capture_seq": True}, {"action": "open"},
                        {"bottle_center_pixel": [4, 0]}, {"bottle_bottom_pixel": [0, -1]},
                        {"bottle_top_pixel": [0, 4]}, {"bottle_center_pixel": None},

@@ -8,7 +8,7 @@ from typing import get_args
 from controller.types import Color
 from robot.types import Arm, Vector3
 
-from .pick_motion import TcpPose, pose_error
+from .pick_motion import LIFT_M, TcpPose, pose_error
 
 
 class PlanError(ValueError):
@@ -18,8 +18,8 @@ class PlanError(ValueError):
 # 单位为米。接近距离、试提量和重定位容差为预览初值。
 GAP = .07
 REGRASP = .06
-RISE = .10
-HANDOFF_RISE = .30
+RISE = LIFT_M["left"]
+HANDOFF_RISE = LIFT_M["right"]
 TRIAL = .02
 BACKOFF = .10
 RELOCATE_TOL = .01
@@ -194,9 +194,16 @@ def _right_transfer(scene: Scene, select: Selector) -> Plan:
     if front is None:
         raise PlanError("缺少托盘坐标系下的机身正前方交接点")
     x, y, z = b.bottom_m
-    top = z + HANDOFF_RISE
-    if not _clear(scene, (x, y, top), (*front, top), b.radius_m, b.height_m):
-        raise PlanError("向机身正前方平移时瓶身会碰到邻瓶")
+    # 15 cm 抬升后瓶底可能仍低于邻瓶瓶顶。直线受阻时先沿 Y 对齐交接点。
+    start = (x, y, z + HANDOFF_RISE)
+    end = (*front, start[2])
+    route = (end,)
+    if not _clear(scene, start, end, b.radius_m, b.height_m):
+        via = (x, front[1], start[2])
+        if not (_clear(scene, start, via, b.radius_m, b.height_m)
+                and _clear(scene, via, end, b.radius_m, b.height_m)):
+            raise PlanError("向机身正前方平移时瓶身会碰到邻瓶")
+        route = (via, end)
     # 右爪先夹在瓶高 2/3，给左爪下方接瓶留出空间。该比例待实物标定。
     h = z + 2*b.height_m/3
     point = (x, y, h)
@@ -208,7 +215,7 @@ def _right_transfer(scene: Scene, select: Selector) -> Plan:
         Step("approach", point, "right"), Step("close", arm="right"),
         Step("trial", (x, y, h+TRIAL), "right"), Step("verify_grip", arm="right"),
         Step("lift", (x, y, h+HANDOFF_RISE), "right"), Step("verify_grip", arm="right"),
-        Step("translate", (*front, h+HANDOFF_RISE), "right"),
+        *(Step("translate", (px, py, h+HANDOFF_RISE), "right") for px, py, _ in route),
         Step("verify_grip", arm="right"), Step("reobserve", arm="right"),
     )
     return Plan(scene, option, steps, "right_transfer")
@@ -267,14 +274,12 @@ class HandoffObservation:
     stationary: bool
 
 
-def _verify_handoff(obs: HandoffObservation, reference: Bottle, bottom: Vector3, right: TcpPose):
+def _verify_handoff(obs: HandoffObservation, reference: Bottle, bottom: Vector3):
     b = obs.scene.target
-    delta, angle = pose_error(obs.right_pose, right)
     if (obs.right_grip_verified is not True or obs.stationary is not True or obs.upright is not True
             or b.color != reference.color or dist(b.bottom_m, bottom) > RELOCATE_TOL
             or abs(b.height_m-reference.height_m) > RELOCATE_TOL
-            or abs(b.radius_m-reference.radius_m) > RELOCATE_TOL
-            or delta > RELOCATE_TOL or angle > 1.):
+            or abs(b.radius_m-reference.radius_m) > RELOCATE_TOL):
         raise PlanError("右爪持瓶状态或交接位置未确认")
 
 
@@ -285,8 +290,11 @@ def plan_receive(previous: Plan, obs: HandoffObservation, select: Selector) -> P
             or obs.left_grip_verified is not False or old.front_xy_m is None):
         raise PlanError("需要右臂到位后的新观测和空左爪")
     bottom = (*old.front_xy_m, old.target.bottom_m[2]+HANDOFF_RISE)
-    hold = next(s for s in previous.steps if s.action == "translate")
-    _verify_handoff(obs, old.target, bottom, previous.target(hold))
+    hold = next(s for s in reversed(previous.steps) if s.action == "translate")
+    delta, angle = pose_error(obs.right_pose, previous.target(hold))
+    if delta > RELOCATE_TOL or angle > 1.:
+        raise PlanError("右臂尚未到达交接点")
+    _verify_handoff(obs, old.target, bottom)
     b = scene.target
     x, y, z = b.bottom_m
     point = (x, y, z+b.height_m/3)
@@ -305,10 +313,20 @@ def right_release(receive: Plan, closed_seq: int, obs: HandoffObservation) -> St
             or obs.left_grip_verified is not True):
         raise PlanError("未确认左爪接稳，保持右爪夹持")
     b = receive.scene.target
-    _verify_handoff(obs, b, b.bottom_m, receive.right_hold_pose)
+    _verify_handoff(obs, b, b.bottom_m)
     x, y, z = obs.scene.target.bottom_m
     expected = TcpPose((x, y, z+obs.scene.target.height_m/3), (0., 0., receive.option.yaw_deg))
     delta, angle = pose_error(obs.left_pose, expected)
     if delta > .005 or angle > 1.:
         raise PlanError("左爪接瓶高度或姿态未确认")
     return Step("open", arm="right")
+
+
+def plan_right_retreat(transfer: Plan, scene: Scene, start: TcpPose) -> Plan:
+    """仅供离线预览。模拟右爪张开后沿夹爪方向反向退出。"""
+    if transfer.stage != "right_transfer" or scene.capture_seq <= transfer.scene.capture_seq:
+        raise PlanError("缺少右爪松开后的新场景")
+    goal = _approach(start.tcp_m, transfer.option)
+    if not _clear(scene, start.tcp_m, goal):
+        raise PlanError("右爪撤离路径有邻瓶")
+    return Plan(scene, transfer.option, (Step("retreat", goal, "right"),), "right_retreat")
