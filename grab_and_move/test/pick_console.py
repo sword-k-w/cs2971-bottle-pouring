@@ -39,6 +39,8 @@ REQUIRED = ("health", "lift", "head", "mode", "odom") + tuple(
 BEFORE_CONTROL = tuple(k for k in REQUIRED if k != "mode")
 SITE_WARNINGS = frozenset(("body", "left_gripper", "right_gripper"))
 POSE_TIMEOUT_S = 25.
+POSE_SETTLE_S = 3.
+JOINT_SPEED_LIMIT = .05
 OBSERVATION_TTL_S = 60.
 CAMERA_GROUP_S = 3.
 CAMERA_SKEW_S = .5
@@ -287,6 +289,20 @@ def healthy(status, *, warnings=frozenset(), before_control=False):
         require(r["mode"]["mode"] == 1, "请在控制台切换到关节模式")
 
 
+class JointSpeedHigh(RobotError):
+    """仅末端进度达到 100% 后的观测可以等待关节降速。"""
+
+
+def check_joint_speeds(status):
+    for arm in SIDES:
+        speeds = status["readings"][arm+"_joints"].get("velocity")
+        require(isinstance(speeds, (list, tuple)) and len(speeds) == 6 and all(map(finite_number, speeds)),
+                f"{arm} 臂关节速度反馈无效")
+        peak = max(map(abs, speeds))
+        if peak >= JOINT_SPEED_LIMIT:
+            raise JointSpeedHigh(f"{arm} 臂未停稳，最大关节速度 {peak:.4f} rad/s，须低于 {JOINT_SPEED_LIMIT:g} rad/s")
+
+
 def stationary(status, cal, *, warnings=frozenset(), before_control=False):
     healthy(status, warnings=warnings, before_control=before_control)
     for key in (BEFORE_CONTROL if before_control else REQUIRED):
@@ -297,12 +313,11 @@ def stationary(status, cal, *, warnings=frozenset(), before_control=False):
             (status.get("job") or {}).get("state") not in ("running", "pending"), "已有在途任务")
     require(abs(r["lift"]["position"]-cal["lift_m"]) <= .005, "升降高度与标定不符")
     for arm in SIDES:
-        speeds = r[arm+"_joints"]["velocity"]
-        require(health["execution"]["arm_state_"+arm] == "idle" and len(speeds) == 6
-                and all(finite_number(v) and abs(v) < .05 for v in speeds), f"{arm} 臂未停稳")
+        require(health["execution"]["arm_state_"+arm] == "idle", f"{arm} 臂未停稳")
     twist = r["odom"]["twist"]["twist"]
     require(hypot(twist["linear"]["x"], twist["linear"]["y"]) < .005
             and abs(twist["angular"]["z"]) < .01, "底盘未停稳")
+    check_joint_speeds(status)
 
 
 def unchanged(a, b, cal, *, warnings=frozenset(), held=(), receiving=False):
@@ -555,9 +570,6 @@ class LivePick:
 
     def get_observation(self, *, required, timeout_s):
         self._active()
-        if self.last_move:
-            arm, _, job_id = self.last_move
-            self._wait_for_pose_feedback(arm, job_id, min(timeout_s, 3.))
         self.seq += 1
 
         def guard(initial, status):
@@ -571,7 +583,11 @@ class LivePick:
             self._check_held(status)
             self._unchanged(initial, status)
 
-        _, images, status = self.http.capture(self.seq, timeout_s, guard=guard)
+        if self.last_move:
+            arm, _, job_id = self.last_move
+            _, images, status = self._capture_after_pose(arm, job_id, timeout_s, guard)
+        else:
+            _, images, status = self.http.capture(self.seq, timeout_s, guard=guard)
         r = status["readings"]
         if self.seq == 1:
             if self.resume is not None:
@@ -730,23 +746,42 @@ class LivePick:
                 print("遥测已恢复，继续核对原任务。", flush=True)
             return status
 
-    def _wait_for_pose_feedback(self, arm, job_id, timeout_s):
-        # 进度可能先于任务释放和遥测刷新。下一轮四图必须对应停稳后的实测状态。
-        deadline = monotonic()+timeout_s
-        while True:
+    def _capture_after_pose(self, arm, job_id, timeout_s, guard):
+        # 任务释放、首次停稳和取图时发现的速度超限共用同一截止时间。
+        budget = min(timeout_s, POSE_SETTLE_S)
+        deadline = monotonic()+budget
+        reason = "仍未确认任务释放及停稳反馈"
+        reported_speed = False
+        while monotonic() < deadline:
             status = self._action_status(deadline, job_id=job_id)
             job = status.get("job") or {}
             check_pose_job(job, job_id, arm)
             require(job["state"] != "pending", "末端任务进度异常回退")
-            if job["state"] == "succeeded":
-                stamp = (status.get("reading_times") or {}).get(arm+"_pose")
-                if (finite_number(stamp) and stamp > self.status["time"] and stamp >= job.get("finished", 0)
-                        and not status.get("arm_poll_paused")
-                        and status["readings"]["health"]["execution"]["arm_state_"+arm] == "idle"):
-                    return
-            if monotonic() >= deadline:
-                raise RobotTimeout(f"{arm} 臂进度已达 100%，采集前仍未确认任务释放及停稳反馈")
-            sleep(.1)
+            stamp = (status.get("reading_times") or {}).get(arm+"_pose")
+            if (job["state"] == "succeeded" and finite_number(stamp) and stamp > self.status["time"]
+                    and stamp >= job.get("finished", 0) and not status.get("arm_poll_paused")
+                    and status["readings"]["health"]["execution"]["arm_state_"+arm] == "idle"):
+                try:
+                    for side in SIDES:
+                        fresh_stamp(status, side+"_joints")
+                except TelemetryUnavailable as exc:
+                    reason = str(exc)
+                else:
+                    try:
+                        check_joint_speeds(status)
+                        if monotonic() > deadline:
+                            break
+                        return self.http.capture(self.seq, timeout_s, guard=guard)
+                    except JointSpeedHigh as exc:
+                        reason = str(exc)
+                        if not reported_speed:
+                            print(f"{reason}，每 0.1 秒复查一次，等待停稳后重新观测", flush=True)
+                            reported_speed = True
+            remaining = deadline-monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(.1, remaining))
+        raise RobotTimeout(f"{arm} 臂进度已达 100%，等待停稳超时（{budget:g} 秒），{reason}")
 
     def move_and_wait(self, arm, target, sample):
         if self.receiving:

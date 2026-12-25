@@ -33,6 +33,8 @@ LOG=grab_and_move/test/runs/trip/outbound_YYYYMMDD_HHMMSS_ffffff.json
 .venv/bin/python -B -m grab_and_move.test.live_place --outbound-log "$LOG" --server HOST:8088 --execute --confirmation-mode free
 ```
 
+和抓瓶共用末端任务停稳检查。进度达到 100% 后，任务释放、末端反馈刷新和关节停稳共用 3 秒等待时间。双臂任一关节速度绝对值达到或超过 0.05 rad/s 时，每隔 0.1 秒复查。采图时发现超限会丢弃该组四图，停稳后重新采集。等待期间不重发运动指令、不调用 GPT，超时则中止。
+
 规划被明确拒绝且未下发时，重新取图规划同一步。观测过期、模型报告阻挡、夹持丢失或执行状态不明时中止。中止后不会自动松爪或重发动作。若中途停止，请现场检查，不能把中间姿态直接当作放瓶起点。
 
 ## 抓放参考对应关系

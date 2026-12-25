@@ -1589,6 +1589,51 @@ class LivePickTest(TestCase):
         self.assertNotIn("stop", dict(self.http.calls))
         self.assertEqual(sum(k == "pose" for k, _ in self.http.calls), 1)
 
+    def test_after_progress_waits_for_speeds_and_discards_unstable_images(self):
+        trial = LivePick(self.http, CAL)
+        with trial.session():
+            obs = trial.get_observation(required=(), timeout_s=6.)
+            trial.move_and_wait("left", EndPose("left_zero", (.13, 0., .1), (0.,)*3), trial.snapshot(obs))
+            read = self.http.readings
+            # 先在采图前超限，再在首组图采集结束时超限。第二组才可用于规划。
+            speeds = iter([-.05, .049, 0., .06, 0., 0., 0.])
+            def feedback():
+                status = read()
+                status["readings"]["left_joints"]["velocity"][4] = next(speeds)
+                return status
+            with patch.object(self.http, "readings", side_effect=feedback), \
+                    patch.object(self.http, "capture", wraps=self.http.capture) as capture, \
+                    patch("grab_and_move.test.pick_console.sleep") as wait:
+                after = trial.get_observation(required=(), timeout_s=6.)
+            self.assertEqual([args[0][0] for args in wait.call_args_list], [.1, .1])
+            self.assertEqual([args[0][0] for args in capture.call_args_list], [2, 2])
+            self.assertEqual(after.capture_seq, 2)
+            self.assertEqual(self.http.pose_count, 1)
+
+    def test_after_progress_velocity_timeout_shares_three_second_deadline(self):
+        trial = LivePick(self.http, CAL)
+        clock = [0.]
+        def wait(delay):
+            self.assertLessEqual(delay, .1)
+            clock[0] += delay
+        read = self.http.readings
+        def feedback():
+            status = read()
+            if clock[0] < 1.:
+                status["job"]["state"] = "running"
+            status["readings"]["right_joints"]["velocity"][0] = -.07
+            return status
+        with self.assertRaisesRegex(RobotTimeout, "等待停稳超时.*right 臂未停稳.*0.0700"), trial.session():
+            obs = trial.get_observation(required=(), timeout_s=6.)
+            trial.move_and_wait("right", EndPose("right_zero", (.13, 0., .1), (0.,)*3), trial.snapshot(obs))
+            with patch.object(self.http, "readings", side_effect=feedback), \
+                    patch("grab_and_move.test.pick_console.monotonic", side_effect=lambda: clock[0]), \
+                    patch("grab_and_move.test.pick_console.sleep", side_effect=wait):
+                trial.get_observation(required=(), timeout_s=6.)
+        self.assertAlmostEqual(clock[0], 3.)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_progress_and_failure_checks(self):
         for state, progress, error, expected in (
             ("running", .999, None, RobotTimeout),

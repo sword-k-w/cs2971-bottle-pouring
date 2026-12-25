@@ -136,6 +136,42 @@ class PlaceTest(TestCase):
                 self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"][-1], [side])
                 self.assertEqual(self.http.calls[-1][0], "control/release")
 
+    def test_right_far_waits_for_left_arm_without_resending_or_replanning(self):
+        read = self.http.readings
+        polls = 0
+        def feedback():
+            nonlocal polls
+            status = read()
+            if self.http.pose_count == 3:
+                polls += 1
+                if polls in (2, 3):
+                    status["readings"]["left_joints"]["velocity"][2] = .08
+            return status
+        self.http.readings = feedback
+        self.assertEqual(self.cli("right_far", "--execute", "--confirmation-mode", "free"), 0)
+        self.assertEqual(self.http.pose_count, len(self.moves))
+        self.assertEqual([m["capture_seq"] for m in self.moves[:4]], [1, 2, 3, 4])
+        self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"], [["left"], ["right"]])
+
+    def test_grip_loss_while_waiting_for_left_arm_aborts_immediately(self):
+        read = self.http.readings
+        polls = 0
+        def feedback():
+            nonlocal polls
+            status = read()
+            if self.http.pose_count:
+                polls += 1
+                status["readings"]["left_joints"]["velocity"][1] = .08
+                if polls >= 3:
+                    status["readings"]["left_grip"]["position"] = .02
+            return status
+        self.http.readings = feedback
+        with self.assertRaisesRegex(RobotError, "夹持开度"):
+            self.place("right_far")
+        self.assertEqual(polls, 3)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertFalse(self.grips())
+
     def test_free_cli_keeps_grip_feedback_and_automatic_still_reviews(self):
         self.http.grip_changes[1] = .02
         self.assertEqual(self.cli("right_far", "--execute", "--confirmation-mode", "free"), 1)
