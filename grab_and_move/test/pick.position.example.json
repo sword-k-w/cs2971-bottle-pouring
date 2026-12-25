@@ -1,0 +1,15 @@
+{
+  "position": "left_near",
+  "calibration_id": null,
+  "tray_pregrasp_reference": null,
+  "tray_pregrasp_alternatives": [],
+  "tray_grasp_reference": {
+    "frame": "left_zero",
+    "position_m": null,
+    "rpy_deg": null
+  },
+  "grip_range_rad": {
+    "left": null,
+    "right": null
+  }
+}

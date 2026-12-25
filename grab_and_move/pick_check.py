@@ -7,11 +7,8 @@ from typing import Literal, Protocol
 from robot.types import Arm
 
 from .pick_gpt import BottleDetection, EndPose, Snapshot, Subtask
-from .pick_motion import pose_error
+from .pick_motion import LIFT_M, pose_error
 from .pick_plan import PlanError
-
-
-LIFT_M = {"left": .10, "right": .30}
 
 
 @dataclass(frozen=True)
@@ -21,6 +18,7 @@ class CheckContext:
     start: Snapshot
     current: Snapshot
     previous_target: EndPose
+    is_final_step: bool
 
 
 @dataclass(frozen=True)
@@ -33,6 +31,11 @@ class CompletionChecker(Protocol):
     """对一次已执行的移动判断子任务完成情况。抬升和夹持另由本地检查。"""
 
     def __call__(self, context: CheckContext) -> CheckResult: ...
+
+
+def planner_check(context: CheckContext) -> CheckResult:
+    """仅在成功执行并取得新观测后使用同一次规划的预测。"""
+    return CheckResult("completed" if context.is_final_step else "continue")
 
 
 def human_check(context: CheckContext) -> CheckResult:

@@ -1,7 +1,7 @@
 {
   "id": null,
   "lift_m": null,
-  "left_tray_grasp_reference": null,
+  "left_table_place_reference": null,
   "left_table_regrasp_reference": null,
   "left_table_regrasp_closed_reference": null,
   "left_table_lift_reference": null,

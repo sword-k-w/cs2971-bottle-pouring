@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass, replace
+from itertools import product
 import json
 from math import ceil, dist
 from types import SimpleNamespace
@@ -11,7 +12,6 @@ from unittest.mock import Mock
 
 from controller.types import Color
 from grab_and_move.pick import pick_bottle
-from grab_and_move.pick_check import CheckContext, CheckResult
 from grab_and_move.pick_gpt import EndPose, Snapshot, VIEWS, gpt_pose_planner
 from robot.feedback import Observation
 from robot.fixtures import sample_feedback, sample_frames
@@ -58,9 +58,9 @@ def expected_steps(side, far):
     # 盘底高 1.5 cm，右爪抓 2/3 瓶高，左爪在瓶底上方 7 cm 接瓶。
     return [
         Step(right, "open"), move(right, "grasp", x, .12, .155), Step(right, "close"),
-        move(right, "lift", x, .12, .455), move(right, "transfer", .30, .20, .455),
-        Step(left, "open"), move(left, "receive", .30, -.20, .385, 0.),
-        Step(left, "close"), Step(right, "open"),
+        move(right, "lift", x, .12, .305), move(right, "transfer", .30, .20, .305),
+        Step(left, "open"), move(left, "receive", .30, -.20, .235, 0.),
+        Step(left, "close"), Step(right, "open"), move(right, "retreat", .21, .12, .36),
     ]
 
 
@@ -70,12 +70,12 @@ def check(condition, message):
 
 
 class PickTrial:
-    """每轮独立创建。半区由模拟识别回复提供，测试场景不读取或推断真实瓶位。"""
+    """每轮独立创建。四个瓶位由模拟识别回复提供，测试场景不读取或推断真实瓶位。"""
 
-    def __init__(self, color, side):
+    def __init__(self, color, side, row):
         self.color, self.side = color, side
-        self.session_id = f"offline-{color}-{side}"
-        far = color in ("green", "yellow")
+        self.session_id = f"offline-{color}-{side}-{row}"
+        far = row == "far"
         self.steps = expected_steps(side, far)
         self.index = self.seq = self.moves = self.requests = self.step_moves = 0
         self.held = set()
@@ -84,11 +84,13 @@ class PickTrial:
         self.poses = {arm: EndPose(arm+"_zero", (.20, 0., .30), ZERO) for arm in SIDES}
         # 头图用四块色条表示两排瓶子。左右交换后仍然测试同一目标颜色。
         rows = [("green", "yellow"), ("red", "blue")]
+        if (color in rows[0]) != far:
+            rows.reverse()
         if (color in ("red", "green")) != (side == "left"):
             rows = [pair[::-1] for pair in rows]
         self.head = b"".join((RGB[a]*3 + RGB[b]*3)*5 for a, b in rows)
         u, v = (1 if side == "left" else 4), (2 if far else 7)
-        self.detection = dict(capture_seq=1, target_color=color, side=side,
+        self.detection = dict(capture_seq=1, target_color=color, position=side+"_"+row,
                               bottle_center_pixel=[u, v], bottle_top_pixel=[u, v-2],
                               bottle_bottom_pixel=[u, v+2])
 
@@ -124,7 +126,7 @@ class PickTrial:
             step = self.steps[self.index]
             arm, goal = step.arm, step.goal
             check(name == "next_end_pose" and goal is not None, "非移动阶段请求了位姿")
-            check(data["color"] == self.color and data["initial_detection"] == self.detection,
+            check(data["color"] == self.color and data["initial_detection"] == dict(self.detection, side=self.side),
                   "规划中目标瓶发生变化")
             check(data["arm"] == arm and data["subtask"]["action"] == step.action
                   and data["subtask_number"] == self.index+1, "请求的子任务顺序有误")
@@ -138,17 +140,10 @@ class PickTrial:
             def advance(start, end):
                 return [a+(b-a)/n for a, b in zip(start, end, strict=True)]
 
-            reply = dict(capture_seq=self.seq, frame=goal.frame,
+            reply = dict(capture_seq=self.seq, frame=goal.frame, is_final_step=n == 1,
                          position_m=advance(xyz, goal.position_m), rpy_deg=advance(rpy, goal.rpy_deg))
         message = SimpleNamespace(content=json.dumps(reply), refusal=None)
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
-
-    def check_completion(self, context: CheckContext) -> CheckResult:
-        step = self.steps[self.index]
-        task = context.task
-        check((task.arm, task.action) == (step.arm, step.action), f"应执行 {step.arm} {step.action}")
-        reached = self._record_if_reached(context.current.pose(step.arm))
-        return CheckResult("completed" if reached else "continue")
 
     def _record_if_reached(self, pose):
         step = self.steps[self.index]
@@ -166,9 +161,8 @@ class PickTrial:
         self.poses[arm] = target
         self.moves += 1
         self.step_moves += 1
-        # 抬升由主流程独立判定，模拟控制台仅记录实测到位的时刻。
-        if self.steps[self.index].action == "lift":
-            self._record_if_reached(target)
+        # 模拟控制台按几何目标独立推进期望序列，以便核对主流程对预测的处理。
+        self._record_if_reached(target)
 
     def grip_and_wait(self, arm, action, sample):
         check(self.requests > 0 and self.steps[self.index] == Step(arm, action), "开闭爪顺序错误")
@@ -188,15 +182,19 @@ class PickTrial:
         self.verified.add(arm)
         return True
 
+    def set_lift_arm(self, arm):
+        if arm is not None:
+            check(self.held == {arm}, "抬升须由单爪持瓶")
+
     def stop(self):
         self.trace.append("停止")
 
     def run(self):
         client = Mock()
         client.chat.completions.create.side_effect = self.respond
-        held = pick_bottle(self, self.color, console=self, planner=gpt_pose_planner(client, "offline"),
-                           checker=self.check_completion)
+        held = pick_bottle(self, self.color, console=self, planner=gpt_pose_planner(client, "offline"))
         check(self.index == len(self.steps) and self.requests == self.moves+1, "流程或规划轮次不完整")
+        check(held.initial_detection.position == self.detection["position"], "原瓶位有误")
         check(held.color == self.color and held.initial_detection.side == self.side, "持瓶记录有误")
         check(held.arm == "left" and self.held == self.verified == {"left"} and held.opening_rad == .2,
               "结束时应由左爪单独夹稳")
@@ -205,9 +203,9 @@ class PickTrial:
 
 class BottleTest(unittest.TestCase):
     def check_color(self, color):
-        for side in SIDES:
-            with self.subTest(color=color, side=side):
-                PickTrial(color, side).run()
+        for side, row in product(SIDES, ("near", "far")):
+            with self.subTest(color=color, side=side, row=row):
+                PickTrial(color, side, row).run()
 
     def test_red(self):
         self.check_color("red")
@@ -226,16 +224,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--color", choices=COLORS, help="只测指定颜色，默认四种")
     parser.add_argument("--side", choices=SIDES, help="只测指定半区，默认左右都测")
+    parser.add_argument("--row", choices=("near", "far"), help="只测指定排，默认近远都测")
     args = parser.parse_args(argv)
+    rows = [args.row] if args.row else ("near", "far")
     colors = [args.color] if args.color else COLORS
     sides = [args.side] if args.side else SIDES
     print("离线抓瓶测试，使用合成观测和模拟回复，不连接机器人或 GPT 服务。")
-    total = len(colors)*len(sides)
+    total = len(colors)*len(sides)*len(rows)
     passed = 0
     for color in colors:
-        for side in sides:
-            trial = PickTrial(color, side)
-            print(f"\n{LABEL[color]}瓶 · {LABEL[side]}侧")
+        for side, row in product(sides, rows):
+            trial = PickTrial(color, side, row)
+            print(f"\n{LABEL[color]}瓶 · {LABEL[side]}{'近' if row == 'near' else '远'}")
             try:
                 trial.run()
             except Exception as exc:
