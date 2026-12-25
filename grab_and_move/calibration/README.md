@@ -12,7 +12,7 @@
 | [left_near.json](left_near.json) | 左近的张爪接近示范及补充示范。主示范参与计算托盘高度下限。 |
 | [left_far.json](left_far.json) | 左远的临界闭爪位姿，来自原绿瓶实测，适用于放在该位置的目标瓶。 |
 | [right_near.json](right_near.json) | 右近独立的接近、斜抓和抬升示范。通过 `handoff_from` 复用右远交接示范。 |
-| [right_far.json](right_far.json) | 右远的接近、斜抓与抬升示范，以及交接点、左爪接瓶前后和右爪撤离四组示范。 |
+| [right_far.json](right_far.json) | 右远的接近、斜抓与抬升示范，以及交接点、左爪接瓶前后和右爪撤离四组示范。放回时右爪闭合前的双臂示范 `place_receive_pregrasp_reference` 用于[放瓶](../PLACE.md)第 4 步。闭合后的 `place_receive_closed_reference` 留作实测对照，不用于判定夹稳或授权松爪。 |
 
 公共标定用于解释相机和机械臂的空间关系。规划时，程序按子任务选取示范，GPT 结合最新四图和实测位姿生成下一步目标。右侧交接后若夹持位置或平行度未通过检查，左爪会沿用公共桌面示范重抓，保留最初的右侧瓶位。左侧斜抓还会检查末端和指垫中心的高度下限。具体规则见[抓瓶操作说明](../PICK.md#实测标定)。
 

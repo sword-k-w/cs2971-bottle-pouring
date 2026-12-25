@@ -12,7 +12,7 @@ from robot.interfaces import RobotView
 from robot.types import Arm, Vector3
 
 from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
-                         completed, lift_complete, planner_check)
+                         completed, descent_complete, lift_complete, planner_check)
 from .pick_gpt import (TABLE_REGRASP_TASK, TASKS, VIEWS, BottleDetection, EndPose, GripFailure,
                        GripQuality, PlannedMove, RejectedPlan, Snapshot)
 from .pick_motion import MAX_ROTATION_DEG, MAX_STEP_M, pose_error
@@ -134,15 +134,19 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
                     failure=None, rejected=None, vertical_lower=False) -> Snapshot:
-    """执行抓瓶及交接后重抓的单个移动子任务。只有明确未下发的目标可以重规划。"""
+    """抓放共用单个移动子任务。只有明确未下发的目标可以重规划。"""
     arm = task.arm
-    check_tray = task.action == "grasp"
+    descending = task.action in ("table_down", "tray_down")
+    check_tray = task.action in ("grasp", "tray_down", "above_tray", "tray_retreat")
     start, previous = current, None
     rejections = [rejected] if rejected is not None else []
     for turn in range(max_rounds+1):
         verify(current)
         if task.action == "lift":
             if lift_complete(arm, start, current):
+                break
+        elif descending:
+            if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
                 break
         elif previous is not None and not rejections:
             result = checker(CheckContext(detection, task, start, current,
@@ -165,7 +169,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
             _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
             if task.action == "lift":
                 check_lift_target(arm, start, current, target)
-            if vertical_lower:
+            if descending or vertical_lower:
                 check_descent_target(arm, start, current, target)
             if check_tray:
                 reason = current.tray_height_error(arm, target)

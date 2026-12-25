@@ -27,6 +27,7 @@ from grab_and_move.test.pick_console import (
 
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
+PLACE_RECEIVE_REFS = ("place_receive_pregrasp_reference", "place_receive_closed_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
 
@@ -137,7 +138,7 @@ def _position_data(directory, common, position):
     if tray_side(position) == "left":
         allowed.update(TABLE_REFS)
     else:
-        allowed.update(("tray_lift_reference", *HANDOFF_REFS))
+        allowed.update(("tray_lift_reference", *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
         allowed.add("handoff_from")
     require(not (raw.keys() - allowed), f"{path} 包含未支持的瓶位字段 {sorted(raw.keys() - allowed)}")
@@ -156,6 +157,9 @@ def position_calibration(directory, common, position):
         for key in HANDOFF_REFS:
             require(source.get(key) is not None, f"right_far 缺少共用交接示范 {key}")
             raw[key] = source[key]
+        for key in PLACE_RECEIVE_REFS:
+            if raw.get(key) is None:
+                raw[key] = source.get(key)
         print("右近瓶位共用 right_far 的交接、接瓶及撤离示范", flush=True)
     cal = dict(common, position=position)
     if arm == "left":
@@ -177,7 +181,7 @@ def position_calibration(directory, common, position):
                 "transfer_reference", "retreat_reference"):
         if raw.get(key) is not None:
             cal[arm+"_"+key] = reference_pose(raw[key])
-    for key in ("receive_pregrasp_reference", "receive_closed_reference"):
+    for key in ("receive_pregrasp_reference", "receive_closed_reference", *PLACE_RECEIVE_REFS):
         receive = raw.get(key)
         if receive is not None:
             require(isinstance(receive, dict) and set(receive) == set(SIDES), f"{key} 需要同一时刻的左右臂位姿")

@@ -1,19 +1,22 @@
-"""抓瓶移动子任务的完成判断。视觉判断器只接收观测，不接收运动接口。"""
+"""抓放瓶移动子任务的完成判断。视觉判断器只接收观测，不接收运动接口。"""
 
 from dataclasses import dataclass
 from math import dist
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from robot.types import Arm
 
-from .pick_gpt import BottleDetection, EndPose, Snapshot, Subtask
+from .pick_gpt import BottleDetection, EndPose, PlannedMove, Snapshot, Subtask
 from .pick_motion import LIFT_M, pose_error
 from .pick_plan import PlanError
+
+if TYPE_CHECKING:
+    from .place_gpt import PlaceTarget
 
 
 @dataclass(frozen=True)
 class CheckContext:
-    detection: BottleDetection
+    detection: "BottleDetection | PlaceTarget"
     task: Subtask
     start: Snapshot
     current: Snapshot
@@ -88,3 +91,33 @@ def check_descent_target(arm: Arm, start: Snapshot, current: Snapshot, target: E
     if not (a.tcp_m[2]-LIFT_M[arm]-1e-9 <= b.tcp_m[2] < z
             and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .005 and pose_error(a, b)[1] <= 1.):
         raise PlanError("规划偏离竖直下降或超过累计目标")
+
+
+def descent_complete(arm: Arm, start: Snapshot, current: Snapshot, previous: PlannedMove | None, *,
+                     on_tray: bool) -> bool:
+    final = previous is not None and previous.is_final_step
+    # 瓶底接触托盘可能改变实际位姿。末步停稳后直接核实支撑，不按位姿误差拒绝或补降。
+    if on_tray and final:
+        return True
+    a, b = [s.pose(arm).pinch(s.offset(arm)) for s in (start, current)]
+    dz = a.tcp_m[2]-b.tcp_m[2]
+    goal = LIFT_M[arm]
+    if on_tray:
+        # 中间步若已用完下降行程，也转入支撑确认，避免继续下压。
+        return dz >= goal-.002
+    drift = dist(a.tcp_m[:2], b.tcp_m[:2])
+    angle = pose_error(a, b)[1]
+    issues = []
+    if not -.005 <= dz <= goal+.005:
+        issues.append(f"下降量超出 -5 至 {(goal+.005)*1000:.0f} mm 范围")
+    if drift > .01:
+        issues.append("横移超过 10 mm")
+    if angle > 3.:
+        issues.append("转角超过 3°")
+    # 桌面示范高度差约 9.37 cm。预计已触底时禁止为凑足行程继续下压。
+    if final and dz < goal-.01:
+        issues.append(f"末步要求至少下降 {(goal-.01)*1000:.0f} mm")
+    if issues:
+        raise PlanError(f"{arm} 指垫中心从本步起点累计下降 {dz*1000:.2f} mm，横移 {drift*1000:.2f} mm，"
+                        f"转角 {angle:.3f}°。{'，'.join(issues)}，停止并核实支撑")
+    return final or dz >= goal-.002

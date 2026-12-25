@@ -1,4 +1,4 @@
-"""现场抓瓶所用的控制台读数和四图采集。所有通信共用 8088，无 SDK 控制会话。"""
+"""现场抓放瓶所用的控制台读数和四图采集。所有通信共用 8088，无 SDK 控制会话。"""
 
 import base64
 from contextlib import contextmanager
@@ -15,6 +15,7 @@ from grab_and_move.pick import LiftGripLost, PosePlanRejected, _check_target
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
+from grab_and_move.place import RightHandoffEmpty
 from grab_and_move.prepare_pour import joint_degrees
 from grab_and_move.pour_console import ConsoleHTTPError, PourConsole
 from robot.errors import RobotError, RobotTimeout, TransientReadError
@@ -383,13 +384,15 @@ def check_resume(status, saved, cal):
 class LivePick:
     """一次有人值守的单瓶试验。控制权由外层 control 管理，异常统一停止后释放。"""
 
+    placing = False
+
     def __init__(self, http, calibration, *, resume=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
         check_calibration(calibration)
         self.http = http
         self.confirmation = confirmation
         self.cal = calibration
         self.resume = resume
-        self.awaiting_tray_grasp = resume is None
+        self.awaiting_tray_grasp = resume is None and not self.placing
         self.resume_carry = resume is not None and resume["action"] == "carry"
         self.resume_release = resume is not None and resume["action"] == "release"
         self.resume_plan = None
@@ -419,7 +422,9 @@ class LivePick:
         if point.word in POSITION_SIDES or point.word in ("carry", "table"):
             # 识别器已对颜色、瓶位、帧号和关键点进行验证。
             return True
-        if point.arm not in SIDES or point.word not in ("open", "move", "close", "close_empty", "held", "release", "retry"):
+        if point.arm not in SIDES or point.word not in (
+                "open", "move", "close", "close_empty", "held", "release", "retry",
+                "place_start", "handoff", "handoff_retry", "joint_home", "placed"):
             return False
         self._active()
         def guard(before, after):
@@ -462,6 +467,14 @@ class LivePick:
         # move 和开闭爪会在下发前统一执行 _fresh。
         return True
 
+    def _check_initial(self, status):
+        require(status["readings"]["health"]["execution"].get("is_holding_object") is not True,
+                "起始状态已有持物")
+
+    def _begin(self, status):
+        self._check_initial(status)
+        confirm(self.confirmation, "确认双爪空载，现场有人值守急停，标定正确，允许本次单瓶试验", "start")
+
     @contextmanager
     def session(self):
         status = self.http.ready(required=BEFORE_CONTROL)
@@ -485,9 +498,7 @@ class LivePick:
         elif self.resume is not None:
             confirm(self.confirmation, "确认目标瓶直立在托盘左侧桌面、左爪张开、双爪空载且有人值守急停，继续水平重抓", "resume")
         else:
-            require(status["readings"]["health"]["execution"].get("is_holding_object") is not True,
-                    "起始状态已有持物")
-            confirm(self.confirmation, "确认双爪空载，现场有人值守急停，标定正确，允许本次单瓶试验", "start")
+            self._begin(status)
         done = Event()
 
         def pulse():
@@ -566,7 +577,7 @@ class LivePick:
             if self.resume is not None:
                 check_resume(status, self.resume, self.cal)
             else:
-                require(r["health"]["execution"].get("is_holding_object") is not True, "起始状态已有持物")
+                self._check_initial(status)
         arms, grips, poses = {}, {}, {}
         now = monotonic()
 
@@ -786,18 +797,24 @@ class LivePick:
                 return
         raise RobotTimeout(f"{arm} 臂控制台任务进度超时（{POSE_TIMEOUT_S:g} 秒），最后进度 {progress!r}")
 
-    def grip_and_wait(self, arm, action, sample):
+    def _confirm_empty_close(self, arm):
+        require(arm == "right" and self.right_after_handoff == "open" and set(self.held) == {"left"},
+                "未确认交接松爪，禁止闭合空载右爪")
+        confirm(self.confirmation, "确认右臂已撤离，左爪独立持瓶，右爪两指间及闭合路径净空，允许原地闭合空爪",
+                "close_empty", arm=arm)
+
+    def grip_and_wait(self, arm, action, sample, *, release_requirement=None, release_site=None):
         # 第 6 步左爪张开开始接瓶。第 5 步右臂运瓶期间仍监测右爪。
-        if arm == "left" and action == "open" and "right" in self.held:
+        if not self.placing and arm == "left" and action == "open" and "right" in self.held:
             self.receiving = True
         empty_close = action == "close_empty"
         closing = action in ("close", "close_empty")
         releasing = action == "open" and arm in self.held
         if empty_close:
-            require(arm == "right" and self.right_after_handoff == "open" and set(self.held) == {"left"},
-                    "未确认交接松爪，禁止闭合空载右爪")
-            confirm(self.confirmation, "确认右臂已撤离，左爪独立持瓶，右爪两指间及闭合路径净空，允许原地闭合空爪",
-                    "close_empty", arm=arm)
+            self._confirm_empty_close(arm)
+        elif releasing and self.placing:
+            require(release_requirement, "放瓶缺少松爪条件")
+            confirm(self.confirmation, release_requirement, "release", arm=arm)
         elif releasing and arm == "right":
             require("left" in self.held, "左爪未接瓶")
             confirm(self.confirmation, "确认左爪已独立接稳，允许松开右爪", "release", arm=arm)
@@ -808,6 +825,10 @@ class LivePick:
         else:
             confirm(self.confirmation, f"确认 {arm} 爪周围净空，允许执行 {action}", action, arm=arm)
         before = self._fresh(sample)
+        if releasing and release_site == "tray":
+            reason = sample.tray_height_error(arm, endpoint(before, arm))
+            if reason:
+                raise RobotError(f"松爪前实测{reason}，禁止松爪")
         if closing and self.awaiting_tray_grasp:
             reason = sample.tray_height_error(arm, endpoint(before, arm))
             if reason:
@@ -829,7 +850,7 @@ class LivePick:
             require(abs(opening(before, arm)-grip_command(before, arm, "open")["target"]) <= .04,
                     "闭合前未确认夹爪张开")
         self.http._submit_job("gripper", body)
-        if empty_close:
+        if empty_close and not self.placing:
             # 撤离已结束，允许右爪从张开向闭限位运动，左爪仍持续监测。
             self.right_after_handoff = "closing"
         deadline = monotonic()+9.
@@ -842,26 +863,36 @@ class LivePick:
                 continue
             pos = opening(status, arm)
             valid = in_grip_range(status, self.cal, arm, pos) if action == "close" else abs(pos-body["target"]) <= .04
+            # 仅放回交接允许判定抓空。夹持区间之外的其他读数仍走超时中止。
+            missed = (self.placing and action == "close" and arm == "right" and set(self.held) == {"left"}
+                      and abs(pos-body["target"]) <= .04)
             stamp = t
-            if not valid:
+            if not (valid or missed):
                 last, count = None, 0
                 continue
             count = count+1 if last is not None and abs(last-pos) <= .01 else 1
             last = pos
             if count >= 3:
+                if missed:
+                    job = status.get("job") or {}
+                    require(job.get("state") not in ("failed", "cancelled") and not job.get("error"),
+                            "交接闭爪任务异常，禁止重试")
+                    self.retry_empty_arm = arm
+                    raise RightHandoffEmpty(f"右爪接瓶抓空，开度 {pos:.3f} rad")
                 if empty_close:
-                    self.right_after_handoff = "closed"
+                    if not self.placing:
+                        self.right_after_handoff = "closed"
                 elif closing:
                     confirm(self.confirmation, f"{arm} 开度 {pos:.3f} rad，现场核实已夹稳指定瓶且直立", "held", arm=arm)
                     self.held[arm] = pos
                     if arm == "left" and self.right_after_handoff == "table":
                         self.right_after_handoff = "closed"
                     self.awaiting_tray_grasp = False
-                elif releasing and arm == "right":
+                elif releasing and not self.placing and arm == "right":
                     self.receiving = False
                     self.right_after_handoff = "open"
                 return
         if empty_close:
-            raise RobotTimeout("撤离后空载右爪未闭合到位")
+            raise RobotTimeout("撤离后空载左爪未闭合到位" if arm == "left" else "撤离后空载右爪未闭合到位")
         raise RobotTimeout(f"{arm} 爪未确认稳定夹持，请核查是否空夹、未闭合或开度超出可选区间"
                            if closing else f"{arm} 爪未确认张开到位")
