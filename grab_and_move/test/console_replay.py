@@ -8,6 +8,7 @@ from time import monotonic, sleep
 
 from grab_and_move.console_feedback import TelemetryUnavailable
 from grab_and_move.pour_console import PourConsole
+from grab_and_move.route_execution import wait_stationary
 from grab_and_move.routes import BaseGoal, angle, waypoints
 from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import MoveLog
@@ -86,13 +87,21 @@ class ReplayConsole(PourConsole):
         return ts, BaseGoal(x, y, yaw), flags
 
     def stationary(self):
-        t, start, flags = self.feedback()
-        sleep(.25)
-        u, end, last = self.feedback()
-        if (any(flags + last) or not 0 < u-t < 1 or start.distance(end) > .005
-                or abs(angle(end.yaw_rad-start.yaw_rad)) > radians(.5)):
-            raise RobotError("未确认底盘停稳")
-        return u, end
+        """定位启动前和断流时也能用里程计独立确认停稳。"""
+        stamp = None
+
+        def read():
+            nonlocal stamp
+            ts, pose, (moving, navigating) = self.feedback()
+            if navigating:
+                raise RobotError("底盘已有导航任务")
+            if stamp is not None and not 0 < ts-stamp < 1:
+                raise RobotError("停稳检查期间里程计时间戳未递增或断帧")
+            stamp = ts
+            return pose, moving
+
+        end = wait_stationary(read)
+        return stamp, end
 
 
 def monitor(console, points, start, stamp, log):

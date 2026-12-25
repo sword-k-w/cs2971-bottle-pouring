@@ -10,13 +10,13 @@ from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from grab_and_move import load_standard_route
+from grab_and_move import BaseGoal, load_standard_route
 from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_trip as live
 from grab_and_move.test.test_live_pick import CAL, Console
 from grab_and_move.test.test_live_round_trip import RoundTripRig
 from grab_and_move.test.test_pick_vision import answer, unpack
-from robot.errors import TransientReadError
+from robot.errors import RobotError, StopUnconfirmed, TransientReadError
 
 
 class TripRig(RoundTripRig, live.TripConsole):
@@ -305,8 +305,45 @@ class TripTests(TestCase):
 
         with patch.object(r, "_request_once", interrupted):
             r.stationary()
-        self.assertEqual(len(samples), 5)
-        self.assertAlmostEqual(samples[-1] - samples[-2], .25)
+        # 第四帧才是重新取得的第一帧有效数据，不计入故障前的时间。
+        self.assertGreaterEqual(samples[-1] - samples[3], .35)
+        self.assertLess(samples[-2] - samples[3], .35)
+        self.assertFalse(r.commands)
+
+    def test_stationary_requires_one_continuous_stable_window(self):
+        r = self.rig
+        start = r.now
+        count = 0
+
+        def feedback():
+            nonlocal count
+            count += 1
+            # 开始减速、静止、位置偏移 6 mm、航向偏移约 0.57°，各次都要重新计时。
+            pose = BaseGoal(.006 if count >= 5 else 0., 0., .01 if count >= 8 else 0.)
+            return r.now, pose, (count == 1, False)
+
+        with patch.object(r, "feedback", feedback):
+            stamp, pose = r.stationary()
+        self.assertAlmostEqual(stamp - start, 1.1)
+        self.assertEqual((pose.x_m, pose.yaw_rad), (.006, .01))
+        self.assertFalse(r.commands)
+
+    def test_stationary_timeout_does_not_start_another_window(self):
+        r = self.rig
+        start = r.now
+        with patch.object(r, "feedback", side_effect=lambda **kw: (r.now, r.p, (True, False))):
+            with self.assertRaisesRegex(StopUnconfirmed, "未确认底盘停稳"):
+                r.stationary()
+        self.assertGreaterEqual(r.now-start, 3.)
+        self.assertLess(r.now-start, 3.11)
+        self.assertFalse(r.commands)
+
+    def test_stationary_rejects_navigation_or_stale_stamp(self):
+        r = self.rig
+        for flags, reason in [((False, True), "导航"), ((False, False), "时间戳")]:
+            with self.subTest(flags=flags), patch.object(r, "feedback", return_value=(r.now, r.p, flags)):
+                with self.assertRaisesRegex(RobotError, reason):
+                    r.stationary()
         self.assertFalse(r.commands)
 
     def test_map_lost_after_pick_before_drive_never_repeats_pick(self):
@@ -336,7 +373,20 @@ class TripTests(TestCase):
         r.p = load_standard_route("return_home").start
         r.drop_map = lambda: len(r.commands) >= 9
         self.pick.grips["left"] = .43
-        self.assertEqual(self.cli("return", "--execute", "--backend", "sdk"), 0, self.output.getvalue())
+        feedback = r.feedback
+        coasting = []
+
+        def delayed_stop():
+            ts, pose, flags = feedback()
+            if r.drop_map and r.drop_map() and len(coasting) < 2:
+                self.assertEqual(r.commands[-1], (0., 0.))
+                coasting.append(ts)
+                return ts, pose, (True, False)
+            return ts, pose, flags
+
+        with patch.object(r, "feedback", delayed_stop):
+            self.assertEqual(self.cli("return", "--execute", "--backend", "sdk"), 0, self.output.getvalue())
+        self.assertEqual(len(coasting), 2)
         self.assertEqual(len(r.restarts), 1)
         self.assertEqual(len(r.jobs), 4)
         self.assertEqual(r.mode, 1)
