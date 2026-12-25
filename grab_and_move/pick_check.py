@@ -78,3 +78,13 @@ def check_lift_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndP
     if not (z < b.tcp_m[2] <= a.tcp_m[2]+goal+.002 and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .005
             and pose_error(a, b)[1] <= 1.):
         raise PlanError("规划偏离竖直抬升或超过累计目标")
+
+
+def check_descent_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndPose) -> None:
+    """从上方停稳点累计，下降过程中不横移或转动，不能越过名义行程。"""
+    a = start.pose(arm).pinch(start.offset(arm))
+    b = target.pinch(current.offset(arm))
+    z = current.pose(arm).pinch(current.offset(arm)).tcp_m[2]
+    if not (a.tcp_m[2]-LIFT_M[arm]-1e-9 <= b.tcp_m[2] < z
+            and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .005 and pose_error(a, b)[1] <= 1.):
+        raise PlanError("规划偏离竖直下降或超过累计目标")

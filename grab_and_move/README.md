@@ -146,7 +146,7 @@ finish_move("HOST:8088", held)   # 到达后
 
 **执行命令通过预检后直接连续运行，不再等待终端输入。** 请先核实负载、现场常驻误报、双臂和底盘全程净空，并安排人员值守急停。不要将去程和回程连在一起运行。
 
-去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。
+去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。右侧交接后会进行[夹持质量检查](PICK.md#右侧交接后的夹持质量检查)。必要时先在左侧桌面重抓并复核，再进入移动准备。
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:50051 --color red --execute

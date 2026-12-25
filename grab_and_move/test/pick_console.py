@@ -657,6 +657,8 @@ class LivePick:
         self.retry_empty_arm = arm
         self.awaiting_tray_grasp = not on_table
         self.held.pop(arm)
+        if on_table and self.right_after_handoff == "closed":
+            self.right_after_handoff = "table"
         self.set_lift_arm(None)
 
     def _check_held(self, status):
@@ -664,10 +666,11 @@ class LivePick:
             require(set(self.held) == {"left"} and
                     abs(opening(status, "right")-grip_limits(status, "right")[1]) <= .04,
                     "撤离时未确认左爪单独持瓶或右爪张开到位")
-        elif self.right_after_handoff == "closed":
-            require(set(self.held) == {"left"} and
+        elif self.right_after_handoff in ("closed", "table"):
+            expected = set() if self.right_after_handoff == "table" else {"left"}
+            require(set(self.held) == expected and
                     abs(opening(status, "right")-grip_limits(status, "right")[0]) <= .04,
-                    "收尾时未确认左爪单独持瓶或空载右爪闭合到位")
+                    "交接后持瓶状态或空载右爪闭合状态异常")
         if self.lift_arm:
             pos = opening(status, self.lift_arm)
             if pos < HOLD_MIN_RAD:
@@ -817,6 +820,8 @@ class LivePick:
         body = grip_command(before, arm, "close" if empty_close else action)
         if releasing:
             self.held.pop(arm)
+            if arm == "left" and self.right_after_handoff == "closed":
+                self.right_after_handoff = "table"
         if self.retry_empty_arm:
             require(arm == self.retry_empty_arm and action == "open", "滑脱后须先确认空爪并张开")
             self.retry_empty_arm = None
@@ -849,6 +854,8 @@ class LivePick:
                 elif closing:
                     confirm(self.confirmation, f"{arm} 开度 {pos:.3f} rad，现场核实已夹稳指定瓶且直立", "held", arm=arm)
                     self.held[arm] = pos
+                    if arm == "left" and self.right_after_handoff == "table":
+                        self.right_after_handoff = "closed"
                     self.awaiting_tray_grasp = False
                 elif releasing and arm == "right":
                     self.receiving = False

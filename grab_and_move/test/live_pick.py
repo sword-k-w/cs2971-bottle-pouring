@@ -17,7 +17,7 @@ from grab_and_move.pick_check import CompletionChecker, LIFT_M, human_check, pla
 from grab_and_move.pick_confirmation import (
     AutomaticConfirmation, ConfirmationFree, ConfirmationPolicy, HumanConfirmation, confirm,
 )
-from grab_and_move.pick_gpt import EndPose, TASKS, gpt_pose_planner, tray_side
+from grab_and_move.pick_gpt import EndPose, TABLE_REGRASP_TASK, TASKS, gpt_pose_planner, tray_side
 from robot.errors import RobotError
 from grab_and_move.test.pick_console import (
     LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, endpoint, grip_limits, healthy,
@@ -110,7 +110,8 @@ def load_calibration(path, color=None):
                 and not raw.get("right_tray_grasp_reference"), "公共标定不能绑定颜色、瓶位或托盘斜抓参考")
     cal = {k: raw[k] for k in ("id", "lift_m", "tcp_offset_m", "neutral_origin_m", "cameras")}
     cal["grip_range_rad"] = raw.get("grip_range_rad", {})
-    load_left_references(cal, raw, ("left_tray_grasp_reference", "left_table_place_reference", *TABLE_REFS))
+    load_left_references(cal, raw, ("left_tray_grasp_reference", "left_table_above_reference",
+                                    "left_table_place_reference", *TABLE_REFS))
     return cal
 
 
@@ -202,6 +203,8 @@ def resume_calibration(args, resume):
 
 
 class ReportPlanner:
+    tasks = TASKS
+
     def __init__(self, planner, *, select_position=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
         self.confirmation = confirmation
         self.planner = planner
@@ -209,7 +212,7 @@ class ReportPlanner:
 
     def identify(self, color, sample, *, on_table=False, carrying=False):
         result = self.planner.identify(color, sample, on_table=on_table, carrying=carrying)
-        if on_table or carrying:
+        if (on_table or carrying) and sample.calibration.get("position") not in ("right_near", "right_far"):
             result = replace(result, position=sample.calibration.get("position"))
         print("GPT 滑脱后重新识别" if sample.grip_failure else "GPT 首帧识别", asdict(result), flush=True)
         if carrying:
@@ -224,8 +227,22 @@ class ReportPlanner:
             confirm(self.confirmation, f"现场核对目标 {color} 和托盘瓶位 {result.position} 正确", result.position)
         return result
 
-    def __call__(self, detection, index, sample, start, previous, *, rejections=()):
-        task = TASKS[detection.side][index]
+    def inspect_left_grip(self, detection, sample, *, after_regrasp):
+        phase = "桌面重抓后" if after_regrasp else "右爪撤离后"
+        print(f"{phase}检查左爪夹持，帧 {sample.observation.capture_seq}", flush=True)
+        quality = self.planner.inspect_left_grip(detection, sample, after_regrasp=after_regrasp)
+        print(f"左爪夹持中段={quality.middle}，瓶口平行={quality.parallel}", flush=True)
+        if not quality.acceptable and not after_regrasp:
+            print("进入左侧桌面暂放和水平重抓，保留原托盘瓶位。", flush=True)
+        return quality
+
+    def table_supported(self, color, sample):
+        print("核对交接后暂放的瓶底支撑与盘沿间距。", flush=True)
+        return self.planner.table_supported(color, sample)
+
+    def __call__(self, detection, index, sample, start, previous, *, rejections=(), **context):
+        tasks = TABLE_REGRASP_TASK if context.get("handoff") is not None else self.tasks[detection.side]
+        task = tasks[index]
         if rejections:
             print(f"目标被拒绝，{rejections[-1].error}。已更新四图，重新规划当前步骤。", flush=True)
         print(f"[{task.arm}] {task.requirement}", flush=True)
@@ -235,7 +252,7 @@ class ReportPlanner:
             dz = sample.pose(arm).pinch(offset).tcp_m[2] - start.pinch(offset).tcp_m[2]
             print(f"累计抬升 {dz*100:.1f} / {LIFT_M[arm]*100:.0f} cm")
         print(f"请求 GPT 规划  帧 {sample.observation.capture_seq}  子任务 {index+1}", flush=True)
-        plan = self.planner(detection, index, sample, start, previous, rejections=rejections)
+        plan = self.planner(detection, index, sample, start, previous, rejections=rejections, **context)
         print(f"GPT 预测 is_final_step={json.dumps(plan.is_final_step)}"
               + ("，抬升以实测高度为准" if task.action == "lift" else ""), flush=True)
         return plan

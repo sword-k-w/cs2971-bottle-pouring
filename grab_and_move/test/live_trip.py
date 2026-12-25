@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime
 from http.client import IncompleteRead
 import json
@@ -167,6 +168,9 @@ def pick(console, http, args, cal, step):
     if bottle.arm != "left" or bottle.color != args.color or bottle.initial_detection is None:
         raise RobotError("抓取结果与目标颜色或持瓶臂不符")
     step.update(color=bottle.color, position=bottle.initial_detection.position, opening_rad=bottle.opening_rad)
+    if bottle.handoff_quality is not None:
+        step.update(handoff_quality=asdict(bottle.handoff_quality),
+                    table_regrasp=not bottle.handoff_quality.acceptable)
     console.start_carry(bottle)
     step["pose"] = trip.check_pose(console, held="left", height=cal["lift_m"])
     step.update(ok=True, duration_s=monotonic()-step["start"])

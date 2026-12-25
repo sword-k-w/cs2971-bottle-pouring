@@ -116,6 +116,8 @@ class TripTests(TestCase):
     def model(self, **request):
         data = unpack(request)
         self.assertNotIn("checkpoint", data)
+        if "after_regrasp" in data:
+            return answer(dict(capture_seq=data["capture_seq"], secure=True, middle=True, parallel=True))
         if "target_color" in data:
             color = data["target_color"]
             slot = "right_near" if color == "red" else "left_near"
@@ -191,6 +193,7 @@ class TripTests(TestCase):
         self.assertTrue(log["ok"])
         self.assertEqual([s["trial"] for s in log["steps"]], ["pick", "prepare", "to_tray_2", "finish", "pour_pose"])
         self.assertEqual(log["steps"][0]["position"], "right_near")
+        self.assertFalse(log["steps"][0]["table_regrasp"])
         self.assertEqual(log["left_opening_rad"], .42)
         self.assertEqual(len(log["steps"][2]["stages"]), 5)
         self.assertEqual(self.pick.grips, {"left": .42, "right": 0.})
@@ -198,6 +201,45 @@ class TripTests(TestCase):
                          [.5, "right", "left", .4, "left", "right"])
         self.assertEqual(self.rig.height, .4)
         self.assertIsNone(self.rig._token)
+
+    def test_right_regrasp_before_single_move_preparation(self):
+        shared = json.loads((live.live_pick.DEFAULT_CALIBRATION_DIR/"common.json").read_text())
+        refs = {k: v for k, v in shared.items() if k.startswith("left_table_")}
+        (self.directory/"common.json").write_text(json.dumps({**CAL, **refs}))
+        actions = []
+        self.pick.closures = iter([.38, .46, .53])
+
+        def model(**request):
+            data = unpack(request)
+            seq = data["capture_seq"]
+            self.assertFalse(self.rig.jobs or self.rig.commands)
+            if "after_regrasp" in data:
+                actions.append("check")
+                return answer(dict(capture_seq=seq, secure=True, middle=True, parallel=data["after_regrasp"]))
+            if "checkpoint" in data:
+                self.assertEqual(data["checkpoint"], "handoff_table_support")
+                actions.append("support")
+                return answer(dict(capture_seq=seq, approved=True, checkpoint=data["checkpoint"]))
+            if "handoff_quality" not in data:
+                return self.model(**request)
+            action = data["subtask"]["action"]
+            actions.append(action)
+            pose = data["arms"]["left"]["endpoint"]
+            if action in ("lower", "lift"):
+                pose["position_m"][2] += -.095 if action == "lower" else .10
+            else:
+                pose["position_m"][0] += -.04 if action == "retreat" else .03
+            return answer(dict(capture_seq=seq, blocked=False, is_final_step=True, **pose))
+
+        self.client.chat.completions.create.side_effect = model
+        self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        step = self.log()["steps"][0]
+        self.assertEqual(actions, ["check", "stage", "lower", "support", "retreat", "regrasp", "lift", "check"])
+        self.assertEqual((step["position"], step["opening_rad"]), ("right_near", .53))
+        self.assertTrue(step["table_regrasp"])
+        self.assertFalse(step["handoff_quality"]["parallel"])
+        self.assertEqual([j.get("target") or j.get("side") or j["sides"][0] for j in self.rig.jobs],
+                         [.5, "right", "left", .4, "left", "right"])
 
     def test_missing_map_check_stays_read_only_execute_starts_before_pick(self):
         r = self.rig
