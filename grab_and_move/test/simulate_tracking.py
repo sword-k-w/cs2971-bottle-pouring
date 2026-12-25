@@ -7,8 +7,9 @@ from math import cos, degrees, radians, sin
 from pathlib import Path
 from random import Random
 
+from grab_and_move.route_execution import END_POSITION_TOL_M
 from grab_and_move.routes import BaseGoal, ROUTES, angle, load_standard_route
-from grab_and_move.tracking import (ControlOutput, DRIVE_TOL_RAD, POSITION_TOL_M,
+from grab_and_move.tracking import (ControlOutput, DRIVE_TOL_RAD,
                                     ROTATION_TOL_RAD, pose_error, track_drive, track_rotation)
 
 
@@ -121,14 +122,14 @@ def plot(results, path):
         inset.locator_params(axis="both", nbins=3)
         ax.legend(ncol=2, loc="center", bbox_to_anchor=(.62, .27), frameon=False, fontsize=9)
         for chart, metric, ylabel, limits in (
-            (bars, 0, "位置误差 (cm)", [3, 2, 3, 2, 2]),
+            (bars, 0, "位置误差 (cm)", [m*100 for m in END_POSITION_TOL_M]),
             (angles, 1, "航向绝对误差 (°)", [1, 3, 1, 3, 1]),
         ):
             for j, (trace, ink) in enumerate(zip(traces, colors)):
                 chart.bar([i+.19*(j-1.5) for i in range(1, 6)],
                           [abs(e[metric]) for e in errors(route, trace)], width=.17, color=ink)
             chart.set(xticks=range(1, 6), xticklabels=["1 转向", "2 行驶", "3 转向", "4 行驶", "5 转向"],
-                      ylabel=ylabel, ylim=(0, 3.25))
+                      ylabel=ylabel, ylim=(0, max(limits)+.25))
             chart.step([.5, 1.5, 2.5, 3.5, 4.5, 5.5], limits+[limits[-1]], where="post",
                        color=INK, lw=1, ls="--")
     fig.text(.06, .035, "虚线为容差。组合扰动含初始偏移、速度偏差、定位噪声和延迟。紫色单独模拟第 2 轮示范的转向净位移。", color=MUTED)
@@ -149,7 +150,7 @@ def trials(output):
                     trace = simulate(route, CASES[-1], start=start, seed=seed*6+2*(number-1)+j)
                     start = trace[-1][1]
                     for i, (cm, deg) in enumerate(errors(route, trace), 1):
-                        pos = 3. if i in (1, 3) else POSITION_TOL_M*100
+                        pos = END_POSITION_TOL_M[i-1]*100
                         yaw = DRIVE_TOL_RAD if i in (2, 4) else ROTATION_TOL_RAD
                         passed = cm <= pos and abs(deg) <= degrees(yaw)
                         rows.writerow([seed, number, route.name, i, cm, deg, passed])

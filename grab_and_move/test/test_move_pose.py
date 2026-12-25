@@ -96,7 +96,7 @@ class MovePoseTests(ConsoleCase):
         for update in (
             lambda s: s["job"].update(state="failed"),
             lambda s: s["job"].update(id="other"),
-            lambda s: s["readings"]["left_grip"].update(position=.65),
+            lambda s: s["readings"]["left_grip"].update(position=.099),
             lambda s: s.update(mine=False),
         ):
             with self.subTest(update=update):

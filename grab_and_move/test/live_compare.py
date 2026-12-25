@@ -1,7 +1,7 @@
-"""底盘 A/B 验证。默认离线，启动定位、只读检查与空爪运动为独立操作。"""
+"""SDK 底盘测试及双通道只读定位对比。默认离线，启动定位、只读检查与空爪运动为独立操作。"""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import partial
 import json
@@ -13,48 +13,47 @@ from time import monotonic
 
 from grab_and_move.routes import BaseGoal, ROUTES, Stage, angle, load_standard_route
 from grab_and_move.test.console_replay import ReplayConsole
-from grab_and_move.test.route_recovery import read_checkpoint, recover_feedback
+from grab_and_move.test.route_recovery import MAX_RECOVERY_ATTEMPTS, RouteRecovery, read_checkpoint, recover_feedback
 from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import read_ground_error
-from grab_and_move.route_execution import follow_stages, point, verify_start, wait_period
-from robot.base_velocity import ConsoleVelocityBase, SdkVelocityBase, VelocityGuard, _parse_pose
-from robot.errors import RobotError
+from grab_and_move.route_execution import Checkpoint, follow_stages, point, verify_start, wait_period
+from robot.base_velocity import SdkVelocityBase, VelocityGuard, _parse_pose
+from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 
 BACKENDS = ("sdk", "console")
 TRIALS = ("zero", "turn", "drive", *ROUTES)
 
 
+def require_sdk():
+    try:
+        import grpc
+        import x2robot.sdk as sdk
+    except ImportError as exc:
+        raise RobotError(f"无法加载底盘 SDK，请检查当前 Python 环境的 x2robot 和 grpcio。{exc}") from exc
+    return grpc, sdk
+
+
 @contextmanager
-def transport(console, kind, check, *, server, log=None):
+def sdk_transport(console, check, *, server, log=None):
     """只共享 HTTP 租约与安全检查。SDK 测试仅建立底盘通道，不初始化双臂。"""
     def request(path, body, timeout):
         start = monotonic()
         try:
-            result = console._call(path, body, timeout_s=timeout)
+            return console._call(path, body, timeout_s=timeout)
         except Exception as exc:
             if log is not None:
                 log.setdefault("request_errors", []).append(dict(
                     path=path, elapsed_ms=1000*(monotonic()-start), error=str(exc)))
             raise
-        if log is not None and path in ("drive/enable", "drive/disable"):
-            log.setdefault("mode_ms", {})[path] = 1000*(monotonic()-start)
-        return result
 
-    if kind == "console":
-        yield ConsoleVelocityBase(request, check)
-    elif kind == "sdk":
-        import grpc
-        import x2robot.sdk as sdk
-
-        with grpc.insecure_channel(server.removeprefix("x2://"),
-                                   options=(("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0))) as ch:
-            yield SdkVelocityBase(request, check, chassis=sdk.ChassisControllerStub(ch), sdk=sdk)
-    else:
-        raise ValueError(kind)
+    grpc, sdk = require_sdk()
+    with grpc.insecure_channel(server.removeprefix("x2://"),
+                               options=(("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0))) as ch:
+        yield SdkVelocityBase(request, check, chassis=sdk.ChassisControllerStub(ch), sdk=sdk)
 
 
-def start_localization(console):
-    """仅经控制台服务启动标准路线的定位，释放控制权后验证位姿流。"""
+def start_localization(console, *, read_pose=None):
+    """经控制台启动定位。联测通过 SDK 验证恢复，单独启动时仅使用控制台。"""
     name = load_standard_route("to_tray_2").map_name
     state = console.ready()
     if state.get("owned") is not False or (state.get("drive") or {}).get("enabled") is not False:
@@ -98,25 +97,37 @@ def start_localization(console):
     while monotonic() < deadline:
         t = monotonic()
         try:
-            raw = console.rpc("ChassisController/GetPoseStream")
-            p = _parse_pose(raw, console.status()["time"], last)
-        except (OSError, RobotError, KeyError) as exc:
+            raw = read_pose() if read_pose else console.rpc("ChassisController/GetPoseStream")
+        except Exception as exc:
+            if not isinstance(exc, (OSError, RobotError)) and "DEADLINE_EXCEEDED" not in str(exc):
+                raise
             valid = 0
             reason = str(exc)
         else:
+            # 夹持、控制台状态等异常不属于定位启动延迟。
+            now = console.status()["time"]
+            try:
+                p = _parse_pose(raw, now, last)
+            except MapStreamUnavailable as exc:
+                valid = 0
+                reason = str(exc)
+                wait_period(t)
+                continue
             last = p.stamp_ns
             valid += 1
             if valid == 3:
                 print(f"连续收到 3 帧有效 map 位姿，当前 ({p.x_m:.3f} m, {p.y_m:.3f} m, "
-                      f"{degrees(p.yaw_rad):.1f}°)。可用 --check 对比两个通道。")
+                      f"{degrees(p.yaw_rad):.1f}°)。")
                 if result is None:
                     raise RobotError(f"定位流已可用，但启动应答缺失，无法确认当前地图为 {name}。请勿重复启动")
+                if read_pose is None:
+                    print("请用 --check 核对定位。")
                 return
         wait_period(t)
     raise RobotError(f"未确认位姿流持续更新，{reason}。请稍后运行 --check")
 
 
-def probe(console, base, log, count=30):
+def probe(console, read_pose, log, count=30):
     """仅采样，无租约、无模式切换。坏帧单独计数，不将其复用于运动。"""
     console.ready()
     last = 0
@@ -125,7 +136,7 @@ def probe(console, base, log, count=30):
         row = {"t": t-log["start"]}
         phase = "GetPoseStream"
         try:
-            raw = base._read()
+            raw = read_pose()
             row["pose_ms"] = 1000*(monotonic()-t)
             phase = "控制台状态"
             now = console._call("status", timeout_s=.2)["time"]
@@ -138,6 +149,9 @@ def probe(console, base, log, count=30):
         except Exception as exc:
             row["failed_at"] = phase
             row["timeout"] = isinstance(exc, TimeoutError) or "DEADLINE_EXCEEDED" in str(exc)
+            row["map_unavailable"] = (isinstance(exc, MapStreamUnavailable)
+                                      or (phase == "GetPoseStream" and row["timeout"]))
+            row["transient_read"] = isinstance(exc, TransientReadError)
             row["error"] = f"{type(exc).__name__} {exc}"
         row["read_ms"] = 1000*(monotonic()-t)
         log["samples"].append(row)
@@ -145,12 +159,47 @@ def probe(console, base, log, count=30):
     bad = [s for s in log["samples"] if "error" in s]
     if bad:
         if len(bad) == count and all(s["failed_at"] == "GetPoseStream" and s["timeout"] for s in bad):
-            raise RobotError(f"GetPoseStream 全部 {count} 次超时，未收到地图位姿。"
-                             "请确认 tray_map_01 定位已开启，未启动时可单独运行 --start-localization，"
-                             "待定位稳定后重试 --check。")
+            raise MapStreamUnavailable(
+                f"GetPoseStream 全部 {count} 次超时，未收到地图位姿。"
+                "请确认 tray_map_01 定位已开启，未启动时可单独运行 --start-localization，"
+                "待定位稳定后重试 --check。")
         first = bad[0]
         reason = "超时" if first["timeout"] else first["error"]
-        raise RobotError(f"{len(bad)}/{count} 帧无效，首个错误发生在{first['failed_at']}，{reason}")
+        failure = RobotError
+        if all(s["map_unavailable"] for s in bad):
+            failure = MapStreamUnavailable
+        elif all(s["map_unavailable"] or s["transient_read"] for s in bad):
+            failure = TransientReadError
+        raise failure(f"{len(bad)}/{count} 帧无效，首个错误发生在{first['failed_at']}，{reason}")
+
+
+def route_probe(console, base, log, *, auto_localize=False, recovering=False):
+    """只在联测执行模式、速度模式外恢复定位。失败帧不用于起点或断点校验。"""
+    # 初次检查本身不算重试。行驶已中断时，第一组读数就是第 1 次恢复复核。
+    attempt = int(recovering)
+    missing_map = 0
+    while True:
+        try:
+            probe(console, base._read, log, count=3)
+            return
+        except (MapStreamUnavailable, TransientReadError) as exc:
+            if not auto_localize:
+                raise
+            if attempt >= MAX_RECOVERY_ATTEMPTS:
+                label = "定位" if isinstance(exc, MapStreamUnavailable) else "控制台反馈"
+                raise RobotError(f"{label}连续 {attempt} 次复核失败，停止联测。{exc}") from exc
+            attempt += 1
+            no_pose = isinstance(exc, MapStreamUnavailable) and not any("pose" in row for row in log["samples"])
+            missing_map = missing_map + 1 if no_pose else 0
+            log.setdefault("failed_probes", []).append(log["samples"])
+            log["samples"] = []
+            if missing_map == 2 and not log.get("localization_restart"):
+                print("持续未收到新位姿，自动启动 tray_map_01 定位。", flush=True)
+                log["localization_restart"] = True
+                start_localization(console, read_pose=base._read)
+            else:
+                print(f"恢复 {attempt}/{MAX_RECOVERY_ATTEMPTS}，停稳后重新读取 3 帧。{exc}", flush=True)
+            console.stationary()
 
 
 class Guard(VelocityGuard):
@@ -219,30 +268,79 @@ def trial_control(console, log):
     log["released"] = True
 
 
-def execute(console, kind, server, log, *, resume=None):
+def execute(console, server, log, *, resume=None, auto_localize=False):
+    if auto_localize and log["trial"] not in ROUTES:
+        raise ValueError("仅标准路线可自动恢复定位")
+    recovery = RouteRecovery(log)
+    while True:
+        interruption = _drive_once(console, server, log, resume, auto_localize, recovery)
+        if interruption is None:
+            return
+        # follow_stages 已成功退出速度模式。只有停稳、释放均确认才会返回中断。
+        index = len(log["stages"]) + 1
+        last = log["samples"][-1] if log["samples"] else None
+        if last and last["stage"] == index:
+            if "write_ms" not in last:
+                raise RobotError("未确认最后的底盘指令，禁止续跑")
+            resume = Checkpoint(index, BaseGoal(*last["pose"]), last["progress_m"])
+        elif log["stages"]:
+            resume = Checkpoint(index, BaseGoal(*log["stages"][-1]["actual"]), 0.)
+        lost_map = isinstance(interruption, MapStreamUnavailable)
+        label = "定位" if lost_map else "控制台反馈"
+        events = log.setdefault("map_interruptions" if lost_map else "read_interruptions", [])
+        event = dict(
+            stage=index, error=str(interruption), precheck=log["precheck"], t=monotonic()-log["start"],
+            reference=point(resume.pose) if resume else None,
+            progress_m=resume.progress_m if resume else 0.)
+        events.append(event)
+        event["attempt"] = recovery.retry(interruption)
+        print(f"阶段 {index} {label}中断，{interruption}。已停稳并释放控制权，"
+              f"恢复 {event['attempt']}/{MAX_RECOVERY_ATTEMPTS}，复核通过后继续。", flush=True)
+
+
+def _drive_once(console, server, log, resume, auto_localize, recovery):
     console.ready()
     console.stationary()
     guard = Guard(console)
+    interruption = None
     recover = None
-    if kind == "sdk" and log["trial"] in ROUTES:
-        recover = partial(recover_feedback, console, log)
+    if log["trial"] in ROUTES:
+        recover = partial(recover_feedback, console, log, recovery=recovery, auto_localize=auto_localize)
         log["map_name"] = load_standard_route(log["trial"]).map_name
-    with transport(console, kind, guard.check, server=server, log=log) as base:
-        # Do not claim control or send a stop when localization is already offline.
+    with sdk_transport(console, guard.check, server=server, log=log) as base:
         # Keep these samples separate from motion metrics and never use them to drive.
         precheck = log["precheck"] = {"start": log["start"], "samples": []}
         try:
-            probe(console, base, precheck, count=3)
-            if resume:
+            route_probe(console, base, precheck, auto_localize=auto_localize, recovering=bool(recovery.attempts))
+            if resume or auto_localize:
+                expected = resume.pose if resume else load_standard_route(log["trial"]).start
                 for sample in precheck["samples"]:
-                    verify_start(BaseGoal(*sample["pose"]), resume.pose)
+                    verify_start(BaseGoal(*sample["pose"]), expected, stage_index=None if resume else 1)
+                if resume and log["stages"] and log["samples"][-1]["stage"] < resume.stage:
+                    # 在两阶段交界处断流，下一段的起点容差可能比断点容差更严。
+                    stage = load_standard_route(log["trial"]).stages[resume.stage-1]
+                    for sample in precheck["samples"]:
+                        verify_start(BaseGoal(*sample["pose"]), stage.start, stage_index=resume.stage)
         except (OSError, RobotError) as exc:
-            raise RobotError(f"接管前定位检查失败，未申请控制权，未发送运动指令。{exc}") from exc
+            prefix = "行驶前定位检查失败。" if auto_localize else "接管前定位检查失败，未申请控制权，未发送运动指令。"
+            raise RobotError(prefix + str(exc)) from exc
+        if auto_localize:
+            # 持瓶联测还需要为夹持反馈及停车留出时间。
+            base.pose_timeout_s = .10
+        log.update(stopped=False, released=False)
         with trial_control(console, log):
             try:
                 with guard:
-                    follow_stages(base, guard, lambda origin: stages_for(log["trial"], origin),
-                                  log=log, recover=recover, resume=resume)
+                    try:
+                        with console.drive_feedback(guard) if auto_localize else nullcontext():
+                            follow_stages(base, guard, lambda origin: stages_for(log["trial"], origin),
+                                          log=log, recover=recover, resume=resume)
+                    except (MapStreamUnavailable, TransientReadError) as exc:
+                        if not auto_localize:
+                            raise
+                        # velocity_mode 已完成零速、退出模式。看门狗或清理故障仍须中止。
+                        guard.check()
+                        interruption = exc
                     console.stationary()
                     log["stopped"] = True
             except BaseException:
@@ -254,6 +352,7 @@ def execute(console, kind, server, log, *, resume=None):
                     log["stop_error"] = str(exc)
                     print("停车未确认，立即在现场核实并准备急停。", file=sys.stderr, flush=True)
                 raise
+    return interruption
 
 
 def metrics(log):
@@ -312,13 +411,15 @@ def run(args, kind):
     with path.open("x", encoding="utf-8") as f:
         try:
             console = ReplayConsole(args.server, args.console_port)
-            if args.check:
-                with transport(console, kind, lambda: None, server=args.server) as base:
-                    probe(console, base, log)
+            if args.check and kind == "console":
+                probe(console, lambda: console.rpc("ChassisController/GetPoseStream", timeout_s=.2), log)
+            elif args.check:
+                with sdk_transport(console, lambda: None, server=args.server) as base:
+                    probe(console, base._read, log)
             else:
                 if args.resume_from:
                     log["resume_from"] = str(args.resume_from)
-                execute(console, kind, args.server, log, resume=args.checkpoint)
+                execute(console, args.server, log, resume=args.checkpoint)
                 if args.measure:
                     log["ground_error"] = read_ground_error()
             log["ok"] = True
@@ -339,7 +440,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--server", help="HOST:50051，控制台与 SDK 使用相同主机")
     parser.add_argument("--console-port", type=int, default=8088)
-    parser.add_argument("--backend", choices=BACKENDS, help="只读时默认依次测两种，执行时必须单选")
+    parser.add_argument("--backend", choices=BACKENDS, help="定位只读时默认依次测两种，执行仅支持 sdk")
     parser.add_argument("--trial", choices=TRIALS, help="零速、左转 12°、前进 15 cm 或指定五阶段路线")
     parser.add_argument("--log-dir", type=Path, default=RUNS/"compare")
     parser.add_argument("--measure", action="store_true", help="执行完成并释放控制权后录入地面偏差")
@@ -398,8 +499,8 @@ def main(argv=None):
     if args.check and args.trial:
         parser.error("--check 只读，不指定 --trial")
     if args.execute_empty:
-        if not args.backend or not args.trial:
-            parser.error("执行时必须指定 --backend 和 --trial")
+        if args.backend != "sdk" or not args.trial:
+            parser.error("移动测试只支持 --backend sdk，须指定 --trial")
         detail = {"zero": "进入速度模式，持续发送零速 1 s", "turn": "原地左转 12°",
                   "drive": "沿当前朝向前进 15 cm", "to_tray_2": "执行完整去程 1→2",
                   "return_home": "执行完整回程 2→1"}
@@ -407,7 +508,7 @@ def main(argv=None):
             load_standard_route(args.trial)
         action = f"从阶段 {args.checkpoint.stage} 续跑 {args.trial}" if args.checkpoint else detail[args.trial]
         print(args.server, args.backend, action)
-        if args.backend == "sdk" and args.trial in ROUTES:
+        if args.trial in ROUTES:
             print("短暂读数故障时会发零速，复核通过后会自动续跑。需要终止时请按 Ctrl+C。")
         if args.checkpoint:
             print("请确认仍在原中断位置、地图与示教路线未变，将跳过已完成的阶段。")

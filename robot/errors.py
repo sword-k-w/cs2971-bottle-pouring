@@ -13,6 +13,14 @@ class TransientReadError(StateReadError):
     """Transport failure of a read-only operation, never a rejected command."""
 
 
+class MapStreamUnavailable(StateReadError):
+    """No fresh map samples. Does not include status, command or frame errors."""
+
+
+class MapStreamTimeout(MapStreamUnavailable, TransientReadError):
+    """A timed-out pose read also supports existing read-only transport retries."""
+
+
 class ObservationError(RobotError):
     """The capture could not be published."""
 

@@ -1,31 +1,67 @@
-"""空爪 SDK 标准路线的短暂断流恢复和已退出试验的断点校验。"""
+"""标准路线的断流恢复、短时频率保护和已退出试验的断点校验。"""
 
 import json
 from math import isfinite, radians
 from time import monotonic, sleep
 
+from grab_and_move.console_feedback import RETRY_DELAYS
 from grab_and_move.route_execution import Checkpoint, point, stationary, verify_end, verify_start
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.tracking import pose_error, track_drive
-from robot.errors import RobotError, TransientReadError
+from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 
 
-def recover_feedback(console, log, base, guard, checkpoint, error):
+MAX_RECOVERY_ATTEMPTS = len(RETRY_DELAYS)
+INTERRUPTION_WINDOW_S = 30.
+MAX_INTERRUPTION_EVENTS = 3
+
+
+class RouteRecovery:
+    """同一次中断的续跑次数由重新接管和 SDK 原地恢复共享。"""
+
+    def __init__(self, route_log):
+        self.route_log = route_log
+        self.last_progress = None
+        self.attempts = 0
+        self.recent = []
+
+    def retry(self, error):
+        # 只认路线执行的已应答采样和已完成阶段。停稳、预检、重新接管都不算恢复成功。
+        log = self.route_log
+        progress = (len(log["samples"]), len(log["stages"]))
+        if progress != self.last_progress:
+            now = monotonic()
+            self.recent = [t for t in self.recent if now-t < INTERRUPTION_WINDOW_S]
+            if len(self.recent) >= MAX_INTERRUPTION_EVENTS:
+                raise RobotError(f"{INTERRUPTION_WINDOW_S:g} 秒内第 {len(self.recent)+1} 次断流，"
+                                 "中断过于频繁，保持停车") from error
+            self.recent.append(now)
+            self.last_progress = progress
+            self.attempts = 0
+        if self.attempts >= MAX_RECOVERY_ATTEMPTS:
+            label = "定位" if isinstance(error, MapStreamUnavailable) else "控制台反馈"
+            raise RobotError(f"{label}连续 {self.attempts} 次恢复失败，保持停车。{error}") from error
+        self.attempts += 1
+        return self.attempts
+
+
+def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, auto_localize=False):
     """调用前已确认零速指令应答。只在原租约和原速度模式下重新读取反馈。"""
+    if auto_localize and isinstance(error, MapStreamUnavailable):
+        raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
     events = log.setdefault("recoveries", [])
-    if len(events) >= 2:
-        raise RobotError("本次试验已恢复两次，终止执行") from error
     start = monotonic()
     event = dict(stage=checkpoint.stage, progress_m=checkpoint.progress_m,
                  pose=point(checkpoint.pose), error=str(error), t=start-log["start"],
                  attempts=[], verified=False)
     events.append(event)
     print(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。", flush=True)
-    for delay in (.1, .2, .4, .6, .8):
+    for delay in RETRY_DELAYS:
+        number = recovery.retry(error)
         sleep(delay)
         if monotonic()-start >= 6.:
             break
-        attempt = {"elapsed_s": monotonic()-start}
+        attempt = {"attempt": number, "elapsed_s": monotonic()-start}
         event["attempts"].append(attempt)
         try:
             base.verify_velocity_mode()
@@ -34,6 +70,9 @@ def recover_feedback(console, log, base, guard, checkpoint, error):
             console.stationary()  # Independent odometry and motion flags, not just zero ACK.
             base.verify_velocity_mode()
         except TransientReadError as exc:
+            if auto_localize and isinstance(exc, MapStreamUnavailable):
+                raise
+            error = exc
             attempt["error"] = str(exc)
             continue
         if monotonic()-start >= 6.:
@@ -70,7 +109,7 @@ def read_checkpoint(path, server, trial):
             or len(data["stages"]) != index-1 or "write_ms" not in last
             or not (last["v"] or last["w"])):
         raise ValueError("中断阶段或最后一条指令的应答不明确")
-    verify_start(_pose(data["origin"]), route.start)
+    verify_start(_pose(data["origin"]), route.start, stage_index=1)
     for i, completed in enumerate(data["stages"], 1):
         stage = route.stages[i-1]
         if completed["stage"] != i or _pose(completed["goal"]) != stage.goal:

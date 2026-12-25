@@ -14,7 +14,8 @@ from math import atan2, hypot, isfinite
 from threading import Event, Thread
 from time import monotonic
 
-from .errors import RobotError, StateReadError, StopUnconfirmed, TransientReadError
+from .errors import (MapStreamTimeout, MapStreamUnavailable, RobotError, StateReadError,
+                     StopUnconfirmed, TransientReadError)
 
 
 @dataclass(frozen=True)
@@ -40,8 +41,10 @@ def _parse_pose(data, now_s, last_stamp):
             or not .98 <= hypot(a, b, c, d) <= 1.02):
         raise StateReadError("invalid_map_pose")
     stamp_ns = sec*10**9 + ns
-    if stamp_ns <= last_stamp or not -.05 <= now_s-stamp_ns/1e9 <= .20:
+    if now_s-stamp_ns/1e9 < -.05:
         raise StateReadError("stale_map_pose")
+    if stamp_ns <= last_stamp or now_s-stamp_ns/1e9 > .20:
+        raise MapStreamUnavailable("stale_map_pose")
     return MapPose(x, y, atan2(2*(d*c+a*b), d*d+a*a-b*b-c*c), stamp_ns)
 
 
@@ -167,7 +170,7 @@ class VelocityBase(ABC):
             raw = self._read()
         except Exception as exc:
             if isinstance(exc, TimeoutError) or "DEADLINE_EXCEEDED" in str(exc):
-                raise TransientReadError("GetPoseStream 超时，地图位姿流中断，请检查定位") from exc
+                raise MapStreamTimeout("GetPoseStream 超时，地图位姿流中断，请检查定位") from exc
             if isinstance(exc, ConnectionError) or "StatusCode.UNAVAILABLE" in str(exc):
                 raise TransientReadError("GetPoseStream 连接不可用") from exc
             raise
@@ -236,6 +239,7 @@ class SdkVelocityBase(VelocityBase):
     """gRPC chassis commands with the same console lease as X1SdkConnection."""
 
     console_drive = False
+    pose_timeout_s = .20
 
     def __init__(self, request, check, *, chassis, sdk, clock=monotonic):
         super().__init__(request, check, clock=clock)
@@ -244,11 +248,11 @@ class SdkVelocityBase(VelocityBase):
         self._previous = None
 
     def _read(self):
-        with closing(self._chassis.get_pose_stream(timeout=.20)) as stream:
+        with closing(self._chassis.get_pose_stream(timeout=self.pose_timeout_s)) as stream:
             try:
                 msg = next(stream)
             except StopIteration as exc:
-                raise StateReadError("empty_pose_stream") from exc
+                raise MapStreamUnavailable("empty_pose_stream") from exc
         p, q, stamp = msg.pose.position, msg.pose.orientation, msg.header.stamp
         return {"header": {"frame_id": msg.header.frame_id,
                            "stamp": {"sec": stamp.sec, "nanosec": stamp.nanosec}},

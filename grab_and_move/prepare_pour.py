@@ -49,7 +49,7 @@ def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None 
     observe = pose_observer(held, _TRACE)
     observe(console.ready())
     with console.control():
-        status = console.status()
+        status = console.ready(required=("left_joints", "right_joints", "health"))
         observe(status)
         if (status.get("job") or {}).get("state") in ("pending", "running"):
             raise RobotError("控制台已有运行中的任务")

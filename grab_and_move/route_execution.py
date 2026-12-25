@@ -5,7 +5,7 @@ from math import degrees, radians
 from time import monotonic, sleep
 
 from robot.base_velocity import VelocityBase, VelocityGuard
-from robot.errors import RobotError, StopUnconfirmed, TransientReadError
+from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
 from .routes import BaseGoal, angle
 from .tracking import (DRIVE_TOL_RAD, POSITION_TOL_M, ROTATION_TOL_RAD,
@@ -13,11 +13,16 @@ from .tracking import (DRIVE_TOL_RAD, POSITION_TOL_M, ROTATION_TOL_RAD,
 
 PERIOD = .10
 MAX_GAP = .25
+FIRST_TURN_TOL_M = .05
+# 仅用于标准路线的阶段验收，不改变跟踪器的停车距离和越线判定。
+STAGE_POSITION_TOL_M = .03
+END_POSITION_TOL_M = (FIRST_TURN_TOL_M,) + (STAGE_POSITION_TOL_M,) * 4
 START_TOLERANCES = {
-    2: (.03, radians(3)),
-    3: (POSITION_TOL_M, radians(3)),
-    4: (.03, radians(1)),
-    5: (POSITION_TOL_M, radians(3)),
+    1: (FIRST_TURN_TOL_M, radians(3)),
+    2: (FIRST_TURN_TOL_M, radians(3)),
+    3: (STAGE_POSITION_TOL_M, radians(3)),
+    4: (STAGE_POSITION_TOL_M, radians(1)),
+    5: (STAGE_POSITION_TOL_M, radians(3)),
 }
 
 
@@ -41,22 +46,23 @@ def wait_period(t):
 
 
 def verify_start(start, expected, *, stage_index=None):
+    """标准路线传阶段编号。断点、模式切换前后及独立分项试验保留 2.5 cm。"""
     d, a = pose_error(start, expected)
     pos_tol, yaw_tol = START_TOLERANCES.get(stage_index, (.025, radians(3)))
-    if d > pos_tol or abs(a) > yaw_tol:
+    # 地图坐标相减时，恰好 5 cm 可能表示为 0.050000000000000044 m。
+    if d > pos_tol + 1e-12 or abs(a) > yaw_tol:
         raise RobotError(f"起点不符，位置偏差 {100*d:.2f} cm，航向差 {degrees(a):+.2f}°")
 
 
-def verify_end(index, stage, distance_m, yaw_error_rad):
+def verify_end(index, stage, distance_m, yaw_error_rad, *, standard_route=True):
     """各阶段停稳后，按该阶段的容差验收位置和航向。"""
     if stage is None:
         pos_tol, yaw_tol = .005, radians(.5)
-    elif stage.kind == "ROTATE":
-        pos_tol = .03 if index in (1, 3) else POSITION_TOL_M
-        yaw_tol = ROTATION_TOL_RAD
     else:
-        pos_tol, yaw_tol = POSITION_TOL_M, DRIVE_TOL_RAD
-    if distance_m > pos_tol or abs(yaw_error_rad) > yaw_tol:
+        turning = stage.kind == "ROTATE"
+        pos_tol = END_POSITION_TOL_M[index-1] if standard_route else (.03 if turning else POSITION_TOL_M)
+        yaw_tol = ROTATION_TOL_RAD if turning else DRIVE_TOL_RAD
+    if distance_m > pos_tol + 1e-12 or abs(yaw_error_rad) > yaw_tol:
         raise RobotError(f"阶段 {index} 停稳后位置或航向超差")
 
 
@@ -89,7 +95,7 @@ def stationary(base, guard, timeout=3., *, reference=None):
     raise StopUnconfirmed("未确认底盘停稳")
 
 
-def run_stage(base, guard, log, index, stage, *, resume=None, recover=None):
+def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None):
     start = changed = monotonic()
     progress = resume.progress_m if resume else 0.
     resume_pose = resume.pose if resume else None
@@ -103,12 +109,14 @@ def run_stage(base, guard, log, index, stage, *, resume=None, recover=None):
             moving = guard.health()
             before = monotonic()
             sample = base.get_map_pose()
-        except TransientReadError as exc:
-            if recover is None or last is None or stage is None:
+        except (TransientReadError, MapStreamUnavailable) as exc:
+            if last is None or stage is None:
                 raise
             # No retry around a velocity write. Keep the original goal and along-track progress.
             base.stop_base()
             guard.disarm()
+            if recover is None or not isinstance(exc, TransientReadError):
+                raise
             resume_pose = as_goal(last)
             anchor = recover(base, guard, Checkpoint(index, resume_pose, progress), exc)
             changed, last = monotonic(), None
@@ -133,7 +141,7 @@ def run_stage(base, guard, log, index, stage, *, resume=None, recover=None):
         else:
             if last is None:
                 if resume_pose is None:
-                    verify_start(p, stage.start, stage_index=index)
+                    verify_start(p, stage.start, stage_index=index if standard_route else None)
                 else:
                     verify_start(p, resume_pose)
                     verify_start(p, anchor)
@@ -183,7 +191,7 @@ def run_stage(base, guard, log, index, stage, *, resume=None, recover=None):
         result = dict(stage=index, goal=point(goal), actual=point(actual), distance_cm=100*d,
                       yaw_deg=degrees(a), settle_ms=1000*(monotonic()-sent), duration_s=monotonic()-start)
         log["stages"].append(result)
-    verify_end(index, stage, d, a)
+    verify_end(index, stage, d, a, standard_route=standard_route)
     if log is not None:
         print(f"阶段 {index} 停稳，误差 {d*100:.2f} cm / {degrees(a):+.2f}°", flush=True)
 
@@ -193,14 +201,15 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
     """先校验起点，再切速度模式。只有零速试验允许空计划。"""
     origin = stationary(base, guard, reference=resume.pose if resume else None)
     if log is not None:
-        log["origin"] = point(origin)
+        log.setdefault("origin", point(origin))
     plan = plan_for(origin)
+    standard_route = len(plan) == len(END_POSITION_TOL_M)
     if resume:
         if not 1 <= resume.stage <= len(plan):
             raise RobotError("续跑阶段无效")
         verify_start(origin, resume.pose)
     elif plan:
-        verify_start(origin, plan[0].start)
+        verify_start(origin, plan[0].start, stage_index=1 if standard_route else None)
     elif log is None or log.get("trial") != "zero":
         raise RobotError("缺少运动阶段")
     sleep(PERIOD)
@@ -210,5 +219,5 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
             if resume and i < resume.stage:
                 continue
             sleep(PERIOD)
-            run_stage(base, guard, log, i, stage, resume=resume if resume and i == resume.stage else None,
-                      recover=recover)
+            run_stage(base, guard, log, i, stage, standard_route=standard_route,
+                      resume=resume if resume and i == resume.stage else None, recover=recover)

@@ -6,6 +6,7 @@ from math import atan2, degrees, hypot, isfinite, radians
 from pathlib import Path
 from time import monotonic, sleep
 
+from grab_and_move.console_feedback import TelemetryUnavailable
 from grab_and_move.pour_console import PourConsole
 from grab_and_move.routes import BaseGoal, angle, waypoints
 from grab_and_move.tools import RUNS
@@ -67,14 +68,20 @@ class ReplayConsole(PourConsole):
             raise RobotError("控制台不就绪")
         flags = self.motion_flags()
         odom = self.rpc("ChassisController/GetOdometry")
-        stamp = odom["header"]["stamp"]
-        ts = stamp["sec"] + stamp["nanosec"] * 1e-9
-        pose = odom["pose"]["pose"]
-        x, y = pose["position"]["x"], pose["position"]["y"]
-        a, b, c, d = (pose["orientation"][k] for k in "xyzw")
-        if (odom["header"]["frame_id"] != "odom" or not all(map(isfinite, (x, y)))
-                or not .98 <= hypot(a, b, c, d) <= 1.02 or abs(ts - status["time"]) > .5):
-            raise RobotError("里程计无效或过期")
+        try:
+            stamp = odom["header"]["stamp"]
+            ts = stamp["sec"] + stamp["nanosec"] * 1e-9
+            pose = odom["pose"]["pose"]
+            x, y = pose["position"]["x"], pose["position"]["y"]
+            a, b, c, d = (pose["orientation"][k] for k in "xyzw")
+            age = status["time"] - ts
+        except (KeyError, TypeError) as exc:
+            raise TelemetryUnavailable("里程计反馈缺失") from exc
+        if (odom["header"].get("frame_id") != "odom" or not all(map(isfinite, (x, y, age)))
+                or not .98 <= hypot(a, b, c, d) <= 1.02):
+            raise RobotError("里程计坐标系或位姿无效")
+        if abs(age) > .5:
+            raise TelemetryUnavailable(f"里程计反馈过期（帧龄 {age:.3f} 秒）")
         yaw = atan2(2*(d*c+a*b), 1-2*(b*b+c*c))
         return ts, BaseGoal(x, y, yaw), flags
 

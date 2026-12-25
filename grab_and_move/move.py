@@ -9,6 +9,7 @@ from robot.errors import RobotError
 from robot.feedback import RobotFeedback
 from robot.interfaces import Robot, VelocityControl
 
+from .console_feedback import holding_opening
 from .pick import HeldBottle
 from .route_execution import follow_stages
 from .routes import BaseGoal, Route, angle, load_route, load_standard_route
@@ -33,7 +34,7 @@ def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
             raise RobotError("unverified_base")
         if held is not None:
             grip = state.grippers[held.arm]
-            if grip.contact != "CANDIDATE" or abs(grip.opening_rad - held.opening_rad) > 0.04:
+            if grip.contact != "CANDIDATE" or not holding_opening(grip.opening_rad, held.arm):
                 raise RobotError("grip_changed")
         elif any(grip.contact == "CANDIDATE" for grip in state.grippers.values()):
             raise RobotError("unexpected_gripper_contact")

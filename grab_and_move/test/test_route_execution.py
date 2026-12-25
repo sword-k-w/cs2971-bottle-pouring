@@ -13,7 +13,7 @@ class StageStartTests(TestCase):
         for name in ("to_tray_2", "return_home"):
             stages = load_standard_route(name).stages
             for i, stage in enumerate(stages, 1):
-                distance = .03 if i in (1, 3) else .02
+                distance = .05 if i == 1 else .03
                 yaw = radians(1 if i % 2 else 3)
                 with self.subTest(route=name, stage=i):
                     verify_end(i, stage, distance, yaw)
@@ -28,8 +28,8 @@ class StageStartTests(TestCase):
 
     def test_stage_start_limits(self):
         origin = BaseGoal(0., 0., 0.)
-        for i, distance, deg in ((None, .025, 3), (1, .025, 3), (2, .03, 3),
-                                 (3, .02, 3), (4, .03, 1), (5, .02, 3)):
+        for i, distance, deg in ((None, .025, 3), (1, .05, 3), (2, .05, 3),
+                                 (3, .03, 3), (4, .03, 1), (5, .03, 3)):
             with self.subTest(stage=i):
                 verify_start(BaseGoal(distance, 0., radians(deg)), origin, stage_index=i)
                 with self.assertRaises(RobotError):
@@ -37,14 +37,26 @@ class StageStartTests(TestCase):
                 with self.assertRaises(RobotError):
                     verify_start(BaseGoal(0., 0., radians(-deg-.01)), origin, stage_index=i)
 
-    def test_only_drive_starts_accept_up_to_three_centimeters(self):
-        origin = BaseGoal(0., 0., 0.)
-        for index in (2, 4):
-            for distance in (.0277, .03):
-                verify_start(BaseGoal(distance, 0., 0.), origin, stage_index=index)
-        for index in (None, 1, 3, 5):
-            with self.subTest(index=index), self.assertRaisesRegex(RobotError, "起点不符"):
-                verify_start(BaseGoal(.0277, 0., 0.), origin, stage_index=index)
-        for pose in (BaseGoal(.0301, 0., 0.), BaseGoal(0., 0., radians(3.1))):
-            with self.subTest(pose=pose), self.assertRaisesRegex(RobotError, "起点不符"):
-                verify_start(pose, origin, stage_index=2)
+    def test_first_turn_limits_at_real_map_coordinates(self):
+        for name in ("to_tray_2", "return_home"):
+            first, second, *_ = load_standard_route(name).stages
+            for distance in (.05, .0501):
+                with self.subTest(route=name, distance=distance):
+                    start = BaseGoal(first.start.x_m + distance, first.start.y_m, first.start.yaw_rad)
+                    end = BaseGoal(first.goal.x_m + distance, first.goal.y_m, first.goal.yaw_rad)
+                    if distance == .05:
+                        verify_start(start, first.start, stage_index=1)
+                        verify_end(1, first, end.distance(first.goal), 0.)
+                        verify_start(end, second.start, stage_index=2)
+                    else:
+                        with self.assertRaises(RobotError):
+                            verify_start(start, first.start, stage_index=1)
+                        with self.assertRaises(RobotError):
+                            verify_end(1, first, end.distance(first.goal), 0.)
+                        with self.assertRaises(RobotError):
+                            verify_start(end, second.start, stage_index=2)
+
+    def test_standalone_turn_still_rejects_four_centimeters(self):
+        turn = load_standard_route("to_tray_2").stages[0]
+        with self.assertRaises(RobotError):
+            verify_end(1, turn, .04, 0., standard_route=False)

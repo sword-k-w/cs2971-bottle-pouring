@@ -1,0 +1,10 @@
+# Python 3.11. Supply the vendor x2robot wheel alongside this file (see README.md).
+openai==3.76.1
+Pillow==13.0.0
+x2robot==1.1.2
+numpy==1.26.4
+grpcio==1.76.0
+grpcio-tools==1.76.0
+protobuf==6.33.6
+opencv-python==4.11.0.86
+matplotlib==3.11.2
