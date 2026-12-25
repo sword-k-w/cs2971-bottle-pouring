@@ -12,6 +12,10 @@ from grab_and_move.tools.preprocess import REFERENCE_STEP_M
 from grab_and_move.tools.preprocess_demo import COLORS, DEFAULT_DIR, INK, MUTED, load_demo, plot_style
 
 
+# tray_map_01 托盘 1 静止采集 15 帧的圆周平均，去程起点与回程终点共用。
+HOME_YAW_RAD = 0.04772083
+
+
 def mean_pose(poses):
     """位置等权平均，航向使用圆周平均，避免 ±π 处的跳变。"""
     values = np.asarray(poses)
@@ -59,6 +63,7 @@ def combine(legs):
 
     outbound, inbound = by_route["to_tray_2"], by_route["return_home"]
     home, tray = dock(inbound, outbound), dock(outbound, inbound)
+    home[2] = HOME_YAW_RAD
     routes = {}
     for name, group in by_route.items():
         start, end = (home, tray) if name == "to_tray_2" else (tray, home)

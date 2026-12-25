@@ -18,9 +18,10 @@ from grab_and_move.tools import RUNS
 from robot.errors import RobotError, RobotTimeout
 
 
+CARRY = (("to_tray_2", "移动到托盘 2"),)
 OUTBOUND = (
     ("prepare", "准备移动"),
-    ("to_tray_2", "移动到托盘 2"),
+    *CARRY,
     ("finish", "移动结束"),
     ("pour_pose", "准备倾倒"),
 )
@@ -76,19 +77,19 @@ def check_pose(console, *, height=None, targets=None, held=None):
 
 def preflight(console, server, expected):
     check_pose(console)
-    check_start(console, server, expected, "sdk")
+    check_start(console, server, expected)
 
 
-def check_start(console, server, expected, backend):
+def check_start(console, server, expected, *, auto_localize=False):
     log = dict(start=monotonic(), samples=[])
-    with live_compare.transport(console, backend, lambda: None, server=server) as base:
-        live_compare.probe(console, base, log, count=3)
+    with live_compare.sdk_transport(console, lambda: None, server=server) as base:
+        live_compare.route_probe(console, base, log, auto_localize=auto_localize)
     for row in log["samples"]:
-        verify_start(BaseGoal(*row["pose"]), expected)
+        verify_start(BaseGoal(*row["pose"]), expected, stage_index=1)
     print("连续 3 帧地图位姿符合本次路线起点要求。", flush=True)
 
 
-def run(console, server, log, *, steps=STEPS, backend="sdk", held=None):
+def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False):
     offset = len(log["steps"])
     for number, (action, label) in enumerate(steps, offset+1):
         print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
@@ -104,8 +105,8 @@ def run(console, server, log, *, steps=STEPS, backend="sdk", held=None):
             prepare_pour_pose(console, held, empty_grippers_confirmed=held is None, wait_for_success=True)
             step["pose"] = check_pose(console, height=.40, targets=POUR_POSE_DEG, held=held)
         else:
-            step.update(samples=[], stages=[], backend=backend, server=server)
-            live_compare.execute(console, backend, server, step)
+            step.update(samples=[], stages=[], backend="sdk", server=server)
+            live_compare.execute(console, server, step, auto_localize=auto_localize)
             if not step.get("stopped") or not step.get("released"):
                 raise RobotError("未确认底盘停稳与控制权释放")
             step["pose"] = check_pose(console, height=.50, held=held)

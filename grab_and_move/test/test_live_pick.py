@@ -223,7 +223,7 @@ class LivePickTest(TestCase):
                 if change == "task":
                     self.http.job["id"] = "new"
                 elif change == "grip":
-                    self.http.grips["left"] = .1
+                    self.http.grips["left"] = .099
                 elif change == "final":
                     saved["is_final_step"] = True
                 else:
@@ -241,7 +241,9 @@ class LivePickTest(TestCase):
         self.assertFalse(any(k in ("gripper", "pose") for k, _ in self.http.calls))
 
     def test_resume_release_only_opens_after_confirmation_then_retreats(self):
-        self.run_resume_cli(self.release_record())
+        saved = self.release_record()
+        self.http.grips["left"] = .489
+        self.run_resume_cli(saved)
         identify, retreat, grasp, lift = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
         self.assertEqual(identify["target_location"], "table_left_of_tray")
         self.assertEqual([p["subtask"]["action"] for p in (retreat, grasp, lift)], ["retreat", "regrasp", "lift"])
@@ -278,7 +280,7 @@ class LivePickTest(TestCase):
                 elif change == "open":
                     self.http.grips["left"] = saved["grips"]["left"] = 1.526
                 else:
-                    self.http.grips["left"] = .4
+                    self.http.grips["left"] = .099
                 with self.assertRaises(RobotError):
                     self.run_trial(resume=saved)
                 self.assertFalse(self.http.calls)
@@ -784,21 +786,25 @@ class LivePickTest(TestCase):
         self.assertEqual([self.respond(c.args[0]) for c in self.inputs.call_args_list[-3:]],
                          ["release", "move", "close_empty"])
 
-    def test_right_grip_drift_still_stops_transport_before_handoff(self):
+    def test_right_grip_drift_allows_transport_before_handoff(self):
         self.http.grip_changes[5] = .32
+        self.assertEqual(self.run_trial().arm, "left")
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_lost_right_grip_stops_transport_before_handoff(self):
+        self.http.grip_changes[5] = .099
         with self.assertRaisesRegex(RobotError, "right 夹持开度异常"):
             self.run_trial()
         self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
 
-    def test_handoff_still_stops_on_left_drift_before_right_release(self):
+    def test_handoff_allows_left_drift_before_right_release(self):
         def respond(text):
             if "输入 release" in text:
                 self.http.grips["left"] = .32
             return self.respond(text)
         self.inputs.side_effect = respond
-        with self.assertRaisesRegex(RobotError, "发生变化"):
-            self.run_trial()
-        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 4)
+        self.assertEqual(self.run_trial().opening_rad, .32)
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
 
     def test_handoff_still_stops_on_lost_object_feedback(self):
         original = self.http.readings
@@ -1131,6 +1137,72 @@ class LivePickTest(TestCase):
         self.http._call = call
         self.assertEqual(self.run_trial().arm, "left")
 
+    def test_missing_mode_on_acquire_is_read_again_without_mode_write(self):
+        original = self.http.readings
+        missing = []
+
+        def delayed():
+            status = original()
+            if self.http._token and not missing:
+                status["readings"]["mode"]["mode"] = None
+                missing.append(True)
+            return status
+
+        with patch.object(self.http, "readings", delayed), patch("grab_and_move.pour_console.sleep"):
+            self.assertEqual(self.run_trial().arm, "left")
+        self.assertTrue(missing)
+        self.assertNotIn("mode", [path for path, _ in self.http.calls])
+
+    def test_stale_mode_after_pose_completion_rechecks_same_pose(self):
+        original = self.http.readings
+        polls = []
+
+        def delayed():
+            status = original()
+            if self.http.pose_count == 1:
+                polls.append(status["time"])
+                if len(polls) == 2:
+                    status["reading_times"]["mode"] -= 5.
+            return status
+
+        with patch.object(self.http, "readings", delayed):
+            self.assertEqual(self.run_trial().arm, "left")
+        self.assertGreaterEqual(len(polls), 3)
+        self.assertNotIn("stop", [path for path, _ in self.http.calls])
+
+    def test_mode_outage_does_not_hide_wrong_mode_lost_control_or_job_change(self):
+        for fault, reason, reads in (("persistent", "遥测未恢复.*mode", 4),
+                                     ("wrong", "切换到关节模式", 2),
+                                     ("control", "控制权已丢失", 2),
+                                     ("job", "被替换", 2),
+                                     ("estop", "急停", 1)):
+            with self.subTest(fault=fault):
+                self.http = Console()
+                original = self.http.readings
+                polls = []
+
+                def delayed():
+                    status = original()
+                    if self.http.pose_count == 1:
+                        polls.append(status["time"])
+                        if len(polls) == 1 or fault == "persistent":
+                            status["reading_times"]["mode"] -= 2.1
+                            if fault == "estop":
+                                status["readings"]["health"]["safety"]["emergency_stop_active"] = True
+                        elif fault == "wrong":
+                            status["readings"]["mode"]["mode"] = 0
+                        elif fault == "control":
+                            status["mine"] = False
+                        elif fault == "job":
+                            status["job"]["id"] = "replacement"
+                    return status
+
+                with patch.object(self.http, "readings", delayed), self.assertRaisesRegex(RobotError, reason):
+                    self.run_trial()
+                self.assertEqual(len(polls), reads)
+                self.assertEqual(self.http.pose_count, 1)
+                self.assertEqual([path for path, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_charging_blocks_before_control_and_sampling(self):
         original = self.http.readings
         def charging():
@@ -1243,7 +1315,7 @@ class LivePickTest(TestCase):
                 self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
                 self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 5)
 
-    def test_narrowed_during_plan_reobserves_before_sending_lift(self):
+    def test_narrowed_during_plan_continues_lift_without_extra_planning(self):
         def drop(**request):
             if unpack(request).get("subtask", {}).get("action") == "lift":
                 self.http.grips["right"] = .33
@@ -1252,11 +1324,11 @@ class LivePickTest(TestCase):
         self.run_trial(cal=dict(CAL, grip_range_rad={}))
         plans = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
         lifts = [p for p in plans if p.get("subtask_number") == 4]
-        self.assertEqual([p["arms"]["right"]["opening_rad"] for p in lifts], [.42, .33, .33, .33])
+        self.assertEqual([p["arms"]["right"]["opening_rad"] for p in lifts], [.42, .33, .33])
         self.assertEqual(self.http.pose_count, 7)
         self.assertNotIn("stop", dict(self.http.calls))
 
-    def test_lift_narrowing_at_threshold_keeps_original_goal_and_updates_baseline(self):
+    def test_lift_narrowing_at_threshold_keeps_goal_without_extra_confirmation(self):
         for side, step, pos in (("right", 2, .10), ("left", 2, .18), ("left", 7, .10)):
             with self.subTest(side=side, step=step):
                 self.http, self.side = Console(), side
@@ -1264,7 +1336,7 @@ class LivePickTest(TestCase):
                 self.inputs.reset_mock()
                 held = self.run_trial()
                 words = [self.respond(c.args[0]) for c in self.inputs.call_args_list]
-                self.assertEqual(words.count("held"), 3)
+                self.assertEqual(words.count("held"), 2)
                 self.assertNotIn("retry", words)
                 self.assertNotIn("stop", dict(self.http.calls))
                 self.assertEqual(self.http.pose_count, 7)
@@ -1355,10 +1427,10 @@ class LivePickTest(TestCase):
         self.assertEqual(self.http.pose_count, 4)
 
     def test_loss_without_confirmed_support_or_with_holding_signal_never_opens(self):
-        for blocked in ("retry", "holding", "held"):
+        for blocked in ("retry", "holding"):
             with self.subTest(blocked=blocked):
                 self.http = Console()
-                self.http.grip_changes[2] = .1 if blocked == "held" else .06
+                self.http.grip_changes[2] = .06
                 original = self.http.readings
                 def readings():
                     status = original()
@@ -1373,13 +1445,22 @@ class LivePickTest(TestCase):
                 self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
                 self.assertEqual(self.http.pose_count, 2)
 
-    def test_narrowing_outside_lift_still_aborts(self):
+    def test_transfer_can_leave_initial_grip_range_without_stopping(self):
         self.side = "left"
         self.http.grip_changes[3] = .20
-        with self.assertRaisesRegex(RobotError, "夹持开度异常"):
-            self.run_trial()
-        self.assertEqual(self.http.pose_count, 3)
-        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
+        self.assertEqual(self.run_trial().arm, "left")
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_lost_or_open_grip_stops_horizontal_transfer_without_release(self):
+        self.side = "left"
+        for value in (.099, 1.526):
+            with self.subTest(value=value):
+                self.http = Console()
+                self.http.grip_changes[3] = value
+                with self.assertRaisesRegex(RobotError, "夹持开度异常"):
+                    self.run_trial()
+                self.assertEqual(self.http.pose_count, 3)
+                self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
 
     def test_replaced_job(self):
         original = self.http.readings

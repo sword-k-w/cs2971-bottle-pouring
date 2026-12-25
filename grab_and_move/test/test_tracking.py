@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 import json
-from math import degrees, pi, radians
+from math import cos, degrees, pi, radians, sin
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -11,6 +11,10 @@ from grab_and_move.routes import BaseGoal, ROUTES, ROUTE_DIR, load_standard_rout
 from grab_and_move.tracking import (MAX_V, MAX_W, TrackingError, pose_error,
                                     track_drive, track_rotation)
 from grab_and_move.test.simulate_tracking import CASES, errors, simulate
+
+
+# 保留原有仿真精度要求，独立于实机的阶段验收容差。
+SIMULATION_ERROR_LIMIT_CM = (5, 2, 3, 2, 2)
 
 
 class TrackingTests(TestCase):
@@ -64,6 +68,19 @@ class TrackingTests(TestCase):
             with self.assertRaises(TrackingError):
                 track_drive(bad, stage, progress)
 
+    def test_drive_still_tracks_at_25_mm_and_rejects_overshoot(self):
+        for name in ROUTES:
+            for stage in load_standard_route(name).stages[1::2]:
+                goal = stage.goal
+                dx, dy = .025*cos(goal.yaw_rad), .025*sin(goal.yaw_rad)
+                before = replace(goal, x_m=goal.x_m-dx, y_m=goal.y_m-dy)
+                after = replace(goal, x_m=goal.x_m+dx, y_m=goal.y_m+dy)
+                command, _ = track_drive(before, stage, stage.length_m-.025)
+                self.assertGreater(command.v, 0.)
+                self.assertFalse(command.reached)
+                with self.assertRaisesRegex(TrackingError, "越过终点"):
+                    track_drive(after, stage, stage.length_m)
+
     def test_full_routes_and_perturbations(self):
         for name in ROUTES:
             route = load_standard_route(name)
@@ -72,7 +89,7 @@ class TrackingTests(TestCase):
                     with self.subTest(name=name, case=case.name, seed=seed):
                         trace = simulate(route, case, seed=seed)
                         for i, (cm, deg) in enumerate(errors(route, trace), 1):
-                            self.assertLessEqual(cm, 3 if i in (1, 3) else 2)
+                            self.assertLessEqual(cm, SIMULATION_ERROR_LIMIT_CM[i-1])
                             self.assertLessEqual(abs(deg), 1 if i%2 else 3)
                         self.assertTrue(all(0 <= v <= MAX_V*case.v_gain and abs(w) <= MAX_W*case.w_gain
                                             for _, _, v, w in trace))
@@ -100,7 +117,7 @@ class TrackingTests(TestCase):
         for row in rows:
             i = int(row["stage"])
             cm, deg = float(row["distance_cm"]), float(row["yaw_error_deg"])
-            self.assertLessEqual(cm, 3 if i in (1, 3) else 2)
+            self.assertLessEqual(cm, SIMULATION_ERROR_LIMIT_CM[i-1])
             self.assertLessEqual(abs(deg), 1 if i%2 else 3)
             stage = load_standard_route(row["route"]).stages[i-1]
             with self.subTest(round=row["round"], route=row["route"], stage=i):

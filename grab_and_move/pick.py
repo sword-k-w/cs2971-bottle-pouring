@@ -45,10 +45,6 @@ class LiftGripLost(RobotError):
         self.opening_at_close_rad = opening_at_close_rad
 
 
-class LiftGripChanged(RobotError):
-    """规划期间开度缩小，原抬升目标未下发，需要重新观测。"""
-
-
 class PickConsole(Protocol):
     """控制台适配器持有独占控制权。所有检查必须来自本地测量，失败时中止。"""
 
@@ -223,12 +219,6 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         if reason:
                             raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
                     console.move_and_wait(arm, target, current)
-                except LiftGripChanged:
-                    if task.action != "lift":
-                        raise
-                    current = capture(current)
-                    rejections.clear()
-                    continue
                 except PosePlanRejected as exc:
                     if turn+1 >= max_rounds:
                         raise PlanError(f"子任务已达规划轮数上限，最后一次拒绝原因为 {exc}") from exc

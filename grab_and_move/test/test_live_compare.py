@@ -1,4 +1,4 @@
-"""两种真机测试入口均用内存中的底盘、控制台和时钟验证。"""
+"""SDK 行驶与只读定位对比均用模拟设备和时钟验证。"""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
@@ -62,7 +62,7 @@ class Rig(live.ReplayConsole):
         return NS(is_success=True)
 
     def command(self, backend, v, w):
-        assert self._token and (self.enabled if backend == "console" else self.mode == 2)
+        assert self._token and backend == "sdk" and self.mode == 2
         self.calls.append(backend)
         self.commands.append((v, w))
         self.p = advance(self.p, v, w)
@@ -82,11 +82,7 @@ class Rig(live.ReplayConsole):
             return self.pose()
         if path == "control/acquire":
             return {"token": "offline"}
-        if path in ("drive/enable", "drive/disable"):
-            self.enabled = path == "drive/enable"
-        elif path == "drive":
-            self.command("console", body["x"], body["yaw"])
-        elif path not in ("control/release", "control/heartbeat", "stop"):
+        if path not in ("control/release", "control/heartbeat", "stop"):
             raise AssertionError(path)
         return {}
 
@@ -244,8 +240,7 @@ class LiveCompareTests(TestCase):
     def test_turn_without_localization_never_claims_control(self):
         with patch.object(self.rig, "get_pose_stream", side_effect=RuntimeError("StatusCode.DEADLINE_EXCEEDED")), \
                 patch.object(self.rig, "pose", side_effect=TimeoutError("timed out")):
-            for kind in live.BACKENDS:
-                self.assertEqual(self.cli("--execute-empty", "--backend", kind, "--trial", "turn"), 1)
+            self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "turn"), 1)
         for log in self.logs():
             self.assertIn("接管前定位检查失败", log["error"])
             self.assertIn("--start-localization", log["error"])
@@ -270,33 +265,31 @@ class LiveCompareTests(TestCase):
         self.assertNotIn("sdk_mode", self.rig.calls)
         self.assertFalse(self.rig.commands)
 
-    def test_every_trial_on_both_transports(self):
+    def test_every_trial_drives_only_via_sdk(self):
         r = self.rig
         for trial in live.TRIALS:
-            outcomes = []
-            for kind in live.BACKENDS:
-                with self.subTest(trial=trial, kind=kind):
-                    r.p = (live.load_standard_route(trial).start if trial in live.ROUTES
-                           else live.BaseGoal(0., 0., 3.1))
-                    r.commands.clear()
-                    r.calls.clear()
-                    rc = self.cli("--execute-empty", "--backend", kind, "--trial", trial)
-                    log = self.logs()[-1]
-                    self.assertEqual(rc, 0, log.get("error"))
-                    self.assertTrue(log["stopped"])
-                    self.assertEqual(len(log["stages"]), 5 if trial in live.ROUTES else 1)
-                    self.assertIn(kind, r.calls)
-                    self.assertEqual(r.calls[-1], "control/release")
-                    self.assertFalse(r.enabled)
-                    self.assertEqual(r.mode, 1)
-                    self.assertEqual(r.commands[-1], (0., 0.))
-                    self.assertEqual(any(v or w for v, w in r.commands), trial != "zero")
-                    self.assertTrue(all(0 <= v <= .050001 and abs(w) <= .120001 for v,w in r.commands))
-                    outcomes.append(r.p)
-            self.assertEqual(outcomes[0], outcomes[1])
+            with self.subTest(trial=trial):
+                with self.assertRaises(SystemExit):
+                    self.cli("--execute-empty", "--backend", "console", "--trial", trial)
+                r.p = (live.load_standard_route(trial).start if trial in live.ROUTES
+                       else live.BaseGoal(0., 0., 3.1))
+                r.commands.clear()
+                r.calls.clear()
+                rc = self.cli("--execute-empty", "--backend", "sdk", "--trial", trial)
+                log = self.logs()[-1]
+                self.assertEqual(rc, 0, log.get("error"))
+                self.assertTrue(log["stopped"])
+                self.assertEqual(len(log["stages"]), 5 if trial in live.ROUTES else 1)
+                self.assertIn("sdk", r.calls)
+                self.assertEqual(r.calls[-1], "control/release")
+                self.assertFalse(r.enabled)
+                self.assertEqual(r.mode, 1)
+                self.assertEqual(r.commands[-1], (0., 0.))
+                self.assertEqual(any(v or w for v, w in r.commands), trial != "zero")
+                self.assertTrue(all(0 <= v <= .050001 and abs(w) <= .120001 for v,w in r.commands))
 
     def test_ground_measurement(self):
-        self.assertEqual(self.cli("--execute-empty", "--backend", "console", "--trial", "drive",
+        self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "drive",
                                   "--measure", answers=("GO", "3 -4 -2")), 0)
         m = self.logs()[0]["metrics"]
         self.assertEqual((m["ground_cm"], m["ground_deg"]), (5., 2.))
@@ -365,13 +358,32 @@ class LiveCompareTests(TestCase):
                 self.assertTrue(any(v or w for v, w in tail))
                 self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
 
+    def test_separate_sdk_outages_reset_after_verified_motion(self):
+        r = self.rig
+        r.p = live.load_standard_route("return_home").start
+        flags = r.motion_flags
+        thresholds = [10, 170, 330, 490]
+
+        def intermittent():
+            if thresholds and len(r.commands) >= thresholds[0] and any(r.commands[-1]):
+                thresholds.pop(0)
+                raise TransientReadError("HTTP 502")
+            return flags()
+
+        with patch.object(r, "motion_flags", intermittent):
+            self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "return_home"),
+                             0, self.errors.getvalue())
+        events = self.logs()[-1]["recoveries"]
+        self.assertEqual([e["attempts"][0]["attempt"] for e in events], [1]*4)
+        self.assertTrue(all(e["verified"] for e in events))
+
     def test_persistent_status_outage_never_restarts(self):
         def unavailable(r, n):
             raise TransientReadError("HTTP 502")
 
         rc, log, tail = self.run_interruption(unavailable)
         self.assertEqual(rc, 1)
-        self.assertEqual(len(log["recoveries"][0]["attempts"]), 5)
+        self.assertEqual(len(log["recoveries"][0]["attempts"]), 3)
         self.assertFalse(any(v or w for v, w in tail))
 
     def test_stale_map_after_502_never_restarts(self):
@@ -452,44 +464,22 @@ class LiveCompareTests(TestCase):
                 self.cli("--execute-empty", *args)
         self.assertEqual(self.rig.calls.count("control/acquire"), 1)
 
-    def test_slow_mode_switch_keeps_short_write_deadline(self):
-        request = self.rig._call
-        deadlines = {}
-
-        def slow_switch(path, body=None, *, timeout_s=1.):
-            deadlines[path] = timeout_s
-            if path in ("drive/enable", "drive/disable"):
-                self.rig.sleep(.6)
-                if timeout_s < .6:
-                    raise TimeoutError(path)
-            return request(path, body, timeout_s=timeout_s)
-
-        with patch.object(self.rig, "_call", slow_switch):
-            self.assertEqual(self.cli("--execute-empty", "--trial", "zero", "--backend", "console"), 0)
-        self.assertEqual(deadlines["control/release"], 5.)
-        self.assertEqual(deadlines["drive"], .2)
-        self.assertEqual(deadlines["status"], .2)
-        self.assertAlmostEqual(self.logs()[0]["mode_ms"]["drive/enable"], 600.)
-
-    def test_release_timeout_does_not_hide_failed_enable(self):
+    def test_release_timeout_does_not_hide_failed_sdk_enable(self):
         request = self.rig._call
 
         def delayed(path, *args, **kwargs):
             result = request(path, *args, **kwargs)
             if path == "control/release":
-                self.rig.enabled = False  # 服务端已释放，但客户端没有收到应答。
-            if path in ("drive/enable", "control/release"):
                 raise TimeoutError(path)
             return result
 
-        with patch.object(self.rig, "_call", delayed):
-            self.assertEqual(self.cli("--execute-empty", "--backend", "console", "--trial", "zero"), 1)
+        with patch.object(self.rig, "_call", delayed), patch.object(
+                self.rig, "set_control_mode", side_effect=TimeoutError("SDK enable")) as enable:
+            self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "zero"), 1)
         log = self.logs()[0]
-        self.assertIn("drive/enable", log["error"])
+        self.assertIn("SDK enable", log["error"])
         self.assertIn("control/release", log["release_error"])
-        self.assertEqual(log["stop_error"], "控制台不就绪")
-        self.assertEqual(log["request_errors"][0]["path"], "drive/enable")
-        self.assertEqual(self.rig.calls.count("drive/enable"), 1)
+        enable.assert_called_once()
         self.assertEqual(self.rig.calls.count("control/release"), 1)
         self.assertFalse(self.rig.commands)
         self.assertTrue(log["stopped"] and log["released"])
@@ -507,7 +497,7 @@ class LiveCompareTests(TestCase):
             return result
 
         with patch.object(self.rig, "_call", no_release):
-            self.assertEqual(self.cli("--execute-empty", "--backend", "console", "--trial", "zero"), 1)
+            self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "zero"), 1)
         log = self.logs()[0]
         self.assertFalse(log["released"])
         self.assertIn("recheck_error", log)
@@ -516,10 +506,10 @@ class LiveCompareTests(TestCase):
 
     def test_jump_aborts_and_stops_without_fallback(self):
         self.rig.jump = True
-        self.assertEqual(self.cli("--execute-empty", "--backend", "console", "--trial", "drive"), 1)
+        self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "drive"), 1)
         self.assertIn("跳变", self.logs()[0]["error"])
         self.assertIn("stop", self.rig.calls)
-        self.assertNotIn("sdk_mode", self.rig.calls)
+        self.assertIn("sdk_mode", self.rig.calls)
         self.assertEqual(self.rig.commands[-1], (0., 0.))
         self.assertEqual(self.rig.calls[-2:], ["control/release", "status?page=arms"])
 
@@ -538,7 +528,7 @@ class LiveCompareTests(TestCase):
         for persistent in (False, True):
             self.rig.p = route.start
             self.rig.commands.clear()
-            offsets = iter([.002] * 20 + ([] if persistent else [-.002] * 20))
+            offsets = iter([.003] * 20 + ([] if persistent else [-.003] * 20))
 
             def drift(pose, v, w, step=advance):
                 p = step(pose, v, w)
@@ -553,7 +543,7 @@ class LiveCompareTests(TestCase):
                 if persistent:
                     self.assertEqual(rc, 1)
                     self.assertIn("阶段 1 停稳后位置或航向超差", log["error"])
-                    self.assertAlmostEqual(log["stages"][0]["distance_cm"], 4.)
+                    self.assertAlmostEqual(log["stages"][0]["distance_cm"], 6.)
                 else:
                     self.assertEqual(rc, 0, log.get("error"))
                     self.assertEqual(len(log["stages"]), 5)

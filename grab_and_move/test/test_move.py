@@ -60,6 +60,14 @@ class RouteTests(TestCase):
                 move_base(robot, "to_tray_2", directory=self.directory)
         dispatched.assert_not_called()
 
+    def test_held_bottle_allows_opening_drift_with_contact(self):
+        state = sample_feedback("s", holding="left")
+        robot = MockRobot(state).grasp()
+        held = HeldBottle("s", "blue", "left", (0, 0, 0), .54)
+        self.assertEqual(state.grippers["left"].opening_rad, .2)
+        move_base(robot, "to_tray_2", held=held, directory=self.directory)
+        self.assertAlmostEqual(robot.base.get_state().odometry[0], .2)
+
     def test_preview_never_connects(self):
         with patch("grab_and_move.test.live_move.PoseConnection") as connect, patch("builtins.print"):
             main(["return_home", "--dir", str(self.directory), "--server", "offline"])

@@ -11,24 +11,52 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from grab_and_move import load_standard_route
+from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_trip as live
 from grab_and_move.test.test_live_pick import CAL, Console
 from grab_and_move.test.test_live_round_trip import RoundTripRig
 from grab_and_move.test.test_pick_vision import answer, unpack
+from robot.errors import TransientReadError
 
 
 class TripRig(RoundTripRig, live.TripConsole):
     # 使用联测入口的实际负载和停稳检查，底盘和控制台命令由模拟器执行。
     motion_flags = live.TripConsole.motion_flags
     stationary = live.TripConsole.stationary
+    _call = live.TripConsole._call
 
     def __init__(self, pick):
         super().__init__()
         self.pick = pick
         self.contact = None
-        self.lose_grip = False
+        self.drive_opening = None
+        self.drop_map = None
+        self.restarts = []
+        self.on_restart = None
 
-    def _call(self, path, body=None, *, timeout_s=1.):
+    def map_sample(self):
+        if self.drop_map and self.drop_map():
+            raise TimeoutError("GetPoseStream")
+        return self.pose()
+
+    def get_pose_stream(self, timeout):
+        yield json.loads(json.dumps(self.map_sample()), object_hook=lambda obj: NS(**obj))
+
+    def _request_once(self, path, body=None, *, timeout_s=1.):
+        if path == "rpc" and body["key"] == "ChassisController/GetPoseStream":
+            raise AssertionError("联测必须经 SDK 读取位姿")
+        if path == "rpc" and body["key"] == "Navigation/GetMapList":
+            assert not self._token and not self.enabled and self.mode == 1
+            assert not self.commands or self.commands[-1] == (0., 0.)
+            return dict(header=dict(is_success=True), map_list=["tray_map_01"])
+        if path == "rpc" and body["key"] == "Navigation/StartLocalization":
+            assert self._token and not self.enabled and self.mode == 1
+            assert body["data"] == dict(map_name="tray_map_01", use_init_pose=False)
+            self.restarts.append(len(self.commands))
+            self.drop_map = None
+            if self.on_restart:
+                self.on_restart()
+            return dict(is_success=True)
         if path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus":
             health = self.pick.readings()["readings"]["health"]
             health["execution"]["is_holding_object"] = self.contact
@@ -50,8 +78,8 @@ class TripRig(RoundTripRig, live.TripConsole):
 
     def command(self, backend, v, w):
         super().command(backend, v, w)
-        if self.lose_grip and (v or w):
-            self.pick.grips["left"] = .30
+        if self.drive_opening is not None and (v or w):
+            self.pick.grips["left"] = self.drive_opening
 
 
 class TripTests(TestCase):
@@ -67,9 +95,9 @@ class TripTests(TestCase):
         self.enterContext(patch("grab_and_move.test.pick_console.sleep"))
         self.enterContext(patch("grab_and_move.test.console_replay.sleep", r.sleep))
         for module in ("move_pose", "prepare_pour", "pour_console", "route_execution",
-                       "test.live_round_trip", "test.live_compare", "test.live_trip"):
+                       "test.live_round_trip", "test.live_compare", "test.live_trip", "test.route_recovery"):
             self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: r.now))
-            if module not in ("test.live_compare", "test.live_trip"):
+            if module != "test.live_compare":
                 self.enterContext(patch(f"grab_and_move.{module}.sleep", r.sleep))
         self.enterContext(patch.dict(os.environ, OPENAI_API_KEY="", OPENAI_MODEL=""))
         self.client = Mock()
@@ -111,6 +139,22 @@ class TripTests(TestCase):
         with patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"):
             return self.cli("outbound", "--color", color, "--execute")
 
+    def test_console_motion_rejected_before_connecting(self):
+        for direction in ("outbound", "carry", "return"):
+            with self.subTest(direction=direction), self.assertRaises(SystemExit):
+                self.cli(direction, "--backend", "console", "--execute")
+        self.connect.assert_not_called()
+
+    def test_missing_sdk_never_falls_back_to_console(self):
+        self.rig.height = .50
+        self.pick.grips["left"] = .517
+        with patch.dict("sys.modules", {"x2robot": None, "x2robot.sdk": None}):
+            self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertIn("无法加载底盘 SDK", self.output.getvalue())
+        self.connect.assert_not_called()
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.commands or self.rig.jobs or self.rig.restarts)
+
     def test_preview_and_check_are_read_only(self):
         self.assertEqual(self.cli("outbound", "--color", "red"), 0)
         self.assertEqual(self.cli("return"), 0)
@@ -119,6 +163,27 @@ class TripTests(TestCase):
         self.assertFalse(self.pick.calls)
         self.assertNotIn("control/acquire", self.rig.calls)
         self.openai.assert_not_called()
+
+    def test_localization_only_with_or_without_trip_arguments(self):
+        with patch.object(live.live_compare, "start_localization") as start:
+            self.assertEqual(self.cli("outbound", "--color", "blue", "--start-localization"), 0)
+            start.assert_called_once_with(self.rig)
+            start.reset_mock()
+            self.assertEqual(live.main(["--server", "offline:8088", "--start-localization"]), 0)
+            start.assert_called_once_with(self.rig)
+        self.pick_connect.assert_not_called()
+        self.openai.assert_not_called()
+        self.assertFalse(self.rig.calls)
+
+    def test_localization_cannot_run_with_check_or_execute(self):
+        for mode in ("--check", "--execute"):
+            with self.subTest(mode=mode), self.assertRaises(SystemExit):
+                self.cli("outbound", "--color", "blue", "--start-localization", mode)
+        with self.assertRaises(SystemExit):
+            live.main(["--start-localization"])
+        with self.assertRaises(SystemExit):
+            live.main(["--server", "offline:8088", "--check"])
+        self.connect.assert_not_called()
 
     def test_right_outbound_free_then_final_pose(self):
         self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
@@ -134,19 +199,532 @@ class TripTests(TestCase):
         self.assertEqual(self.rig.height, .4)
         self.assertIsNone(self.rig._token)
 
+    def test_missing_map_check_stays_read_only_execute_starts_before_pick(self):
+        r = self.rig
+        r.drop_map = lambda: True
+        self.assertEqual(self.cli("outbound", "--color", "blue", "--check"), 1)
+        self.assertNotIn("control/acquire", r.calls)
+        r.on_restart = self.openai.assert_not_called
+        self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        self.assertEqual(r.restarts, [0])
+        self.openai.assert_called_once()
+
+    def test_yellow_pick_refreshes_mode_without_repeating_motion(self):
+        read = self.pick.readings
+        failures = []
+
+        def intermittent():
+            status = read()
+            if self.pick.pose_count == 1 and len(failures) < 3:
+                failures.append(status["time"])
+                if len(failures) == 1:
+                    status["reading_times"]["mode"] -= 2.1
+                elif len(failures) == 2:
+                    status["readings"].pop("mode")
+                else:
+                    status["errors"] = {"mode": "timeout"}
+            return status
+
+        with patch.object(self.pick, "readings", intermittent):
+            self.assertEqual(self.outbound("yellow"), 0, self.output.getvalue())
+        self.assertEqual(len(failures), 3)
+        self.assertIn("只读复核 3/3", self.output.getvalue())
+        self.assertEqual(self.pick.pose_count, 9)
+        self.assertNotIn("mode", [path for path, _ in self.pick.calls])
+        self.openai.assert_called_once()
+
+    def test_missing_grip_and_health_during_pick_do_not_repeat_gripper_write(self):
+        read = self.pick.readings
+        failures = []
+
+        def intermittent():
+            status = read()
+            if self.pick.calls and self.pick.calls[-1][0] == "gripper" and len(failures) < 2:
+                key = ("left_grip", "health")[len(failures)]
+                failures.append(key)
+                status["reading_times"].pop(key)
+            return status
+
+        with patch.object(self.pick, "readings", intermittent):
+            self.assertEqual(self.outbound("yellow"), 0, self.output.getvalue())
+        self.assertEqual(failures, ["left_grip", "health"])
+        self.assertEqual(sum(path == "gripper" for path, _ in self.pick.calls), 4)
+
+    def test_stale_carry_feedback_stops_drive_before_rechecking(self):
+        r = self.rig
+        send = r._request_once
+        interrupted = []
+
+        def stale(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            if (not interrupted and path == "status?page=arms" and r.mode == 2
+                    and r.commands and any(r.commands[-1])):
+                interrupted.append(len(r.commands))
+                reply["reading_times"]["left_grip"] -= 3.
+            return reply
+
+        with patch.object(r, "_request_once", stale):
+            self.assertEqual(self.outbound("yellow"), 0, self.output.getvalue())
+        self.assertEqual(r.commands[interrupted[0]], (0., 0.))
+        event, = self.log()["steps"][2]["recoveries"]
+        self.assertTrue(event["verified"])
+        self.assertIn("left_grip", event["error"])
+        self.assertFalse(r.restarts)
+
+    def test_missing_feedback_during_lift_rechecks_original_job(self):
+        r = self.rig
+        send = r._request_once
+        failures = []
+
+        def missing(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            if path == "status?page=lift-head" and len(r.jobs) == 1 and not failures:
+                failures.append(reply["job"]["id"])
+                reply["readings"].pop("lift")
+            return reply
+
+        with patch.object(r, "_request_once", missing):
+            self.assertEqual(self.outbound("yellow"), 0, self.output.getvalue())
+        self.assertEqual(failures, ["1"])
+        self.assertEqual([job["target"] for job in r.jobs if "target" in job], [.5, .4])
+
+    def test_stale_odometry_restarts_the_whole_stationary_check(self):
+        r = self.rig
+        send = r._request_once
+        samples = []
+
+        def interrupted(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            if path == "rpc" and body["key"] == "ChassisController/GetOdometry":
+                samples.append(r.now)
+                if len(samples) == 2:
+                    reply["header"]["stamp"]["sec"] -= 1
+                elif len(samples) == 3:
+                    reply.pop("pose")
+            return reply
+
+        with patch.object(r, "_request_once", interrupted):
+            r.stationary()
+        self.assertEqual(len(samples), 5)
+        self.assertAlmostEqual(samples[-1] - samples[-2], .25)
+        self.assertFalse(r.commands)
+
+    def test_map_lost_after_pick_before_drive_never_repeats_pick(self):
+        r = self.rig
+        r.drop_map = lambda: len(r.jobs) == 3
+        self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        self.assertEqual(r.restarts, [0])
+        self.assertTrue(self.log()["steps"][2]["precheck"]["localization_restart"])
+        self.openai.assert_called_once()
+
+    def test_map_loss_mid_drive_restarts_and_resumes_progress(self):
+        r = self.rig
+        r.drop_map = lambda: sum(v > 0 for v, w in r.commands) >= 12
+        self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        self.assertEqual(len(r.restarts), 1)
+        self.openai.assert_called_once()
+        drive = self.log()["steps"][2]
+        event, = drive["map_interruptions"]
+        self.assertEqual(event["stage"], 2)
+        self.assertGreater(event["progress_m"], 0)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+        self.assertEqual(len(r.jobs), 6)
+        self.assertIsNone(r._token)
+
+    def test_return_sdk_can_restart_mid_turn(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        r.drop_map = lambda: len(r.commands) >= 9
+        self.pick.grips["left"] = .43
+        self.assertEqual(self.cli("return", "--execute", "--backend", "sdk"), 0, self.output.getvalue())
+        self.assertEqual(len(r.restarts), 1)
+        self.assertEqual(len(r.jobs), 4)
+        self.assertEqual(r.mode, 1)
+        self.assertIsNone(r._token)
+
+    def test_status_502_after_two_map_restarts_before_first_motion(self):
+        r = self.rig
+        send = r._request_once
+        failures = []
+        def intermittent(path, body, *, timeout_s):
+            if r.mode == 2 and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus":
+                if len(r.restarts) < 2:
+                    r.drop_map = lambda: True
+                elif not failures:
+                    self.assertFalse(any(v or w for v, w in r.commands))
+                    failures.append("502")
+                    raise TransientReadError("控制台 RobotStatus/GetRobotStatus HTTP 502")
+            return send(path, body, timeout_s=timeout_s)
+        with patch.object(r, "_request_once", intermittent):
+            self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        drive = self.log()["steps"][2]
+        self.assertEqual(len(r.restarts), 2)
+        self.assertEqual(len(drive["map_interruptions"]), 2)
+        event, = drive["read_interruptions"]
+        self.assertIn("HTTP 502", event["error"])
+        self.assertIsNone(event["reference"])
+        self.assertEqual(len(drive["stages"]), 5)
+        self.openai.assert_called_once()
+
+    def test_read_timeout_mid_drive_stops_before_retry_then_resumes(self):
+        r = self.rig
+        send = r._request_once
+        interrupted = []
+        def delayed(path, body, *, timeout_s):
+            if r.mode == 2 and path == "status?page=arms" and sum(v > 0 for v, w in r.commands) >= 12:
+                if not interrupted:
+                    self.assertLess(timeout_s, .15)
+                    r.sleep(timeout_s)
+                    interrupted.append(len(r.commands))
+                    raise TimeoutError("timeout")
+            return send(path, body, timeout_s=timeout_s)
+        with patch.object(r, "_request_once", delayed):
+            self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        self.assertEqual(r.commands[interrupted[0]], (0., 0.))
+        self.assertFalse(r.restarts)
+        drive = self.log()["steps"][2]
+        event, = drive["recoveries"]
+        self.assertTrue(event["verified"])
+        self.assertEqual(event["stage"], 2)
+        self.assertGreater(event["progress_m"], 0.)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+        self.assertEqual(len(r.jobs), 6)
+
+    def test_stationary_and_precheck_gateway_failures_do_not_restart_map(self):
+        r = self.rig
+        send = r._request_once
+        failures = {"ChassisController/GetOdometry": 502, "RobotStatus/GetRobotStatus": 503,
+                    "status": 504, "status?page=lift-head": 502}
+        def intermittent(path, body, *, timeout_s):
+            key = body["key"] if path == "rpc" else path
+            if key in failures:
+                raise ConsoleHTTPError(key, failures.pop(key))
+            return send(path, body, timeout_s=timeout_s)
+        with patch.object(r, "_request_once", intermittent):
+            self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        self.assertFalse(failures)
+        self.assertFalse(r.restarts)
+        self.assertEqual(len(r.jobs), 6)
+
+    def test_recurrent_502_exhausts_read_budget_and_stops(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        send = r._request_once
+        def unavailable(path, body, *, timeout_s):
+            if r.mode == 2 and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus":
+                raise ConsoleHTTPError(body["key"], 502)
+            return send(path, body, timeout_s=timeout_s)
+        with patch.object(r, "_request_once", unavailable):
+            self.assertEqual(self.cli("return", "--execute", "--empty"), 1)
+        self.assertIn("控制台反馈连续 3 次恢复失败", self.log()["error"])
+        self.assertEqual(r.calls.count("sdk_mode"), 8)
+        self.assertFalse(any(v or w for v, w in r.commands))
+        self.assertFalse(r.restarts)
+        self.assertIsNone(r._token)
+
+    def test_two_read_outages_can_each_use_the_third_retry(self):
+        r = self.rig
+        send = r._request_once
+        failures = [3, 3]
+
+        def intermittent(path, body, *, timeout_s):
+            if any(failures) and r.mode == 2 and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus":
+                index = 1 if any(v or w for v, w in r.commands) else 0
+                if failures[index]:
+                    failures[index] -= 1
+                    raise ConsoleHTTPError(body["key"], 502)
+            return send(path, body, timeout_s=timeout_s)
+
+        with patch.object(r, "_request_once", intermittent):
+            self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        self.assertEqual(failures, [0, 0])
+        drive = self.log()["steps"][2]
+        self.assertEqual([e["attempt"] for e in drive["read_interruptions"]], [1, 2, 3])
+        recovery, = drive["recoveries"]
+        self.assertTrue(recovery["verified"])
+        self.assertEqual([e["attempt"] for e in recovery["attempts"]], [1, 2, 3])
+        self.assertFalse(r.restarts)
+
+    def test_drive_map_outage_without_progress_stops_after_three_retries(self):
+        r = self.rig
+        r.drop_map = lambda: r.mode == 2
+        self.assertEqual(self.outbound("blue"), 1)
+        self.assertIn("定位连续 3 次恢复失败", self.log()["error"])
+        self.assertEqual(r.calls.count("sdk_mode"), 8)
+        self.assertFalse(r.restarts)  # 停车后位姿流正常，无需重启定位。
+        self.assertFalse(any(v or w for v, w in r.commands))
+        self.assertIsNone(r._token)
+
+    def test_spaced_map_losses_age_out_of_window(self):
+        r = self.rig
+        thresholds = [10, 170, 330, 490]
+        def schedule():
+            if thresholds:
+                threshold = thresholds.pop(0)
+                r.drop_map = lambda: len(r.commands) >= threshold
+        schedule()
+        r.on_restart = schedule
+        self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        events = self.log()["steps"][2]["map_interruptions"]
+        self.assertEqual([e["attempt"] for e in events], [1]*4)
+        self.assertGreater(events[-1]["t"] - events[0]["t"], 30.)
+        self.assertEqual(len(r.restarts), 4)
+        self.openai.assert_called_once()
+
+    def test_map_and_console_share_frequency_guard(self):
+        r = self.rig
+        send = r._request_once
+        failures = ["map", "read"] * 2
+
+        def moving():
+            return failures and r.mode == 2 and r.commands and any(r.commands[-1])
+
+        def drop_pose():
+            if moving() and failures[0] == "map":
+                failures.pop(0)
+                return True
+            return False
+
+        def intermittent(path, body, *, timeout_s):
+            if moving() and failures[0] == "read" and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus":
+                failures.pop(0)
+                raise ConsoleHTTPError(body["key"], 502)
+            return send(path, body, timeout_s=timeout_s)
+
+        r.drop_map = drop_pose
+        with patch.object(r, "_request_once", intermittent):
+            self.assertEqual(self.outbound("blue"), 1)
+        self.assertFalse(failures)
+        self.assertIn("中断过于频繁", self.log()["error"])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+
+    def test_sdk_timeout_after_velocity_write_never_replays(self):
+        r = self.rig
+        send = r.set_velocity
+
+        def lost_ack(msg, timeout):
+            reply = send(msg, timeout)
+            if msg.vel_x or msg.vel_yaw:
+                raise TimeoutError("SDK velocity")
+            return reply
+
+        with patch.object(r, "set_velocity", lost_ack):
+            self.assertEqual(self.outbound("blue"), 1)
+        self.assertEqual(sum(bool(v or w) for v, w in r.commands), 1)
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertNotIn("read_interruptions", self.log()["steps"][2])
+        self.assertIsNone(r._token)
+
+    def test_lost_control_after_502_does_not_reacquire(self):
+        r = self.rig
+        send = r._request_once
+        claims = []
+        def lost_control(path, body, *, timeout_s):
+            if not claims and r.mode == 2 and path == "status" and r.commands and any(r.commands[-1]):
+                claims.append(r.calls.count("control/acquire"))
+                raise ConsoleHTTPError(path, 502)
+            reply = send(path, body, timeout_s=timeout_s)
+            if claims and path == "status?page=arms":
+                reply["mine"] = False
+            return reply
+        with patch.object(r, "_request_once", lost_control):
+            self.assertEqual(self.outbound("green"), 1)
+        self.assertEqual(claims, [r.calls.count("control/acquire")])
+        self.assertIn("持瓶监测失去遥测或控制权", self.log()["error"])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertEqual(len(r.jobs), 3)
+
+    def test_stationary_read_outage_is_bounded(self):
+        with patch.object(self.rig, "_request_once", side_effect=TimeoutError("offline")) as send:
+            with self.assertRaises(TransientReadError):
+                self.rig.stationary()
+        self.assertEqual(send.call_count, 4)
+        self.assertFalse(self.rig.commands)
+
+    def test_probe_retries_intermittent_map_without_restart(self):
+        r = self.rig
+        # 每轮 3 帧中丢 1 帧，直到第三次重试才收到完整的一组。
+        drops = iter([True, False, False] * 3)
+        r.drop_map = lambda: next(drops, False)
+        self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        self.assertFalse(r.restarts)
+
+    def test_temporary_drop_needs_no_restart(self):
+        r = self.rig
+        r.drop_map = lambda: len(r.commands) == 9
+        self.assertEqual(self.outbound("green"), 0, self.output.getvalue())
+        self.assertFalse(r.restarts)
+        self.assertEqual(len(self.log()["steps"][2]["map_interruptions"]), 1)
+
+    def test_position_jump_after_restart_never_drives_again(self):
+        r = self.rig
+        r.drop_map = lambda: len(r.commands) >= 9
+        r.on_restart = lambda: setattr(r, "p", load_standard_route("return_home").start)
+        self.assertEqual(self.outbound("green"), 1)
+        self.assertEqual(r.restarts, [len(r.commands)])
+        self.assertIn("起点不符", self.log()["error"])
+        self.assertEqual(len(r.jobs), 3)
+        self.assertIsNone(r._token)
+
+    def test_ambiguous_restart_never_resent(self):
+        r = self.rig
+        r.drop_map = lambda: True
+        r.on_restart = Mock(side_effect=TimeoutError("no reply"))
+        self.assertEqual(self.outbound("blue"), 1)
+        self.assertEqual(r.restarts, [0])
+        self.assertIn("启动应答缺失", self.output.getvalue())
+        self.assertIsNone(r._token)
+        self.openai.assert_not_called()
+
+    def test_stale_map_restarts_but_wrong_frame_does_not(self):
+        r = self.rig
+        original = r.map_sample
+        def sample():
+            row = original()
+            if not r.restarts:
+                row["header"]["stamp"]["sec"] -= 1
+            else:
+                row["header"]["frame_id"] = "odom"
+            return row
+        with patch.object(r, "map_sample", sample):
+            self.assertEqual(self.outbound("red"), 1)
+            self.assertIn("invalid_map_pose", self.output.getvalue())
+            self.assertEqual(self.outbound("red"), 1)
+        self.assertEqual(r.restarts, [0])
+        self.openai.assert_not_called()
+
+    def test_release_failure_after_map_loss_never_restarts(self):
+        r = self.rig
+        r.drop_map = lambda: len(r.commands) >= 9
+        request = r._call
+        def failed_release(path, *args, **kwargs):
+            if path == "control/release" and r.commands:
+                raise TimeoutError("release timeout")
+            return request(path, *args, **kwargs)
+        with patch.object(r, "_call", failed_release):
+            self.assertEqual(self.outbound("green"), 1)
+        self.assertIn("release timeout", self.log()["error"])
+        self.assertFalse(r.restarts)
+        self.assertEqual(len(r.jobs), 3)
+        self.assertEqual(r.commands[-1], (0., 0.))
+
+    def test_grip_loss_during_restart_prevents_resume(self):
+        r = self.rig
+        r.drop_map = lambda: len(r.commands) >= 9
+        def slip():
+            self.pick.grips["left"] = .099
+        r.on_restart = slip
+        self.assertEqual(self.outbound("green"), 1)
+        self.assertEqual(r.restarts, [len(r.commands)])
+        self.assertIn("左爪开度异常", self.log()["error"])
+        self.assertIsNone(r._token)
+
+    def test_repeated_interruptions_are_bounded(self):
+        r = self.rig
+        def lose_again():
+            since = len(r.commands)
+            r.drop_map = lambda: len(r.commands) >= since + 9
+        lose_again()
+        r.on_restart = lose_again
+        self.assertEqual(self.outbound("blue"), 1)
+        self.assertEqual(len(r.restarts), 3)
+        self.assertIn("中断过于频繁", self.log()["error"])
+        events = self.log()["steps"][2]["map_interruptions"]
+        self.assertEqual([e.get("attempt") for e in events], [1, 1, 1, None])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+
     def test_left_outbound(self):
         self.assertEqual(self.outbound("green"), 0, self.output.getvalue())
         self.assertEqual(self.log()["steps"][0]["position"], "left_near")
         self.assertEqual(self.pick.grips, {"left": .42, "right": 1.526})
 
+    def test_carry_only_drives_to_tray_2_with_map_recovery(self):
+        r = self.rig
+        r.height = .50
+        self.pick.grips["left"] = .517
+        r.drop_map = lambda: True
+        self.assertEqual(self.cli("carry", "--execute"), 0, self.output.getvalue())
+        log = self.log()
+        self.assertTrue(log["ok"])
+        self.assertEqual(log["direction"], "carry")
+        self.assertEqual(log["server"], "offline:50051")
+        self.assertEqual(log["backend"], "sdk")
+        self.assertIn("sdk", r.calls)
+        self.assertEqual(log["left_opening_rad"], .517)
+        self.assertEqual(log["start_pose"]["height_m"], .50)
+        drive, = log["steps"]
+        self.assertEqual(drive["trial"], "to_tray_2")
+        self.assertEqual(len(drive["stages"]), 5)
+        self.assertTrue(drive["stopped"] and drive["released"])
+        self.assertEqual(r.restarts, [0])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+        self.assertFalse(r.jobs)
+        self.assertFalse(self.pick.calls)
+        self.pick_connect.assert_not_called()
+        self.openai.assert_not_called()
+
+    def test_carry_preview_and_check_never_start_localization_or_drive(self):
+        r = self.rig
+        self.assertEqual(self.cli("carry"), 0)
+        self.connect.assert_not_called()
+        r.height = .50
+        self.pick.grips["left"] = .517
+        self.assertEqual(self.cli("carry", "--check"), 0, self.output.getvalue())
+        r.drop_map = lambda: True
+        self.assertEqual(self.cli("carry", "--check"), 1)
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.restarts or r.commands or r.jobs)
+        self.pick_connect.assert_not_called()
+        self.openai.assert_not_called()
+
+    def test_carry_rejects_unprepared_pose_bad_load_or_wrong_start(self):
+        r = self.rig
+        for option in (["--empty"], ["--color", "yellow"]):
+            with self.assertRaises(SystemExit):
+                self.cli("carry", "--execute", *option)
+        self.connect.assert_not_called()
+        self.pick.grips["left"] = .517
+        self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertIn("升降高度不符", self.output.getvalue())
+        r.height = .50
+        for side in ("left", "right"):
+            r.angles[side][0] = .1
+            self.assertEqual(self.cli("carry", "--execute"), 1)
+            self.assertIn(f"{side} 臂未回零", self.output.getvalue())
+            r.angles[side][0] = 0.
+        self.pick.grips["left"] = .099
+        self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.pick.grips["left"] = .517
+        r.p = load_standard_route("return_home").start
+        self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertIn("起点不符", self.output.getvalue())
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.commands or r.jobs or self.pick.calls)
+
+    def test_carry_stops_on_lost_grip(self):
+        r = self.rig
+        r.height = .50
+        self.pick.grips["left"] = .517
+        r.drive_opening = .099
+        self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertIn("左爪开度异常", self.log()["error"])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+        self.assertFalse(r.jobs or self.pick.calls)
+
     def test_return_held_without_model_or_cameras(self):
         self.rig.p = load_standard_route("return_home").start
-        self.pick.grips["left"] = .43
+        self.pick.grips["left"] = .12
+        self.rig.drive_opening = .489
         self.rig.contact = True
         self.assertEqual(self.cli("return", "--execute"), 0, self.output.getvalue())
         self.assertEqual([s["trial"] for s in self.log()["steps"]], ["prepare", "return_home", "finish"])
         self.assertEqual(self.rig.height, .4)
         self.assertEqual(len(self.rig.jobs), 4)
+        self.assertEqual(self.pick.grips["left"], .489)
         self.pick_connect.assert_not_called()
         self.openai.assert_not_called()
 
@@ -184,8 +762,25 @@ class TripTests(TestCase):
         self.assertFalse(self.log()["ok"])
         self.assertIsNone(self.pick._token)
 
+    def test_yellow_slip_during_transfer_and_drive_preserves_trip(self):
+        self.pick.closures = iter([.54, .50])
+        self.rig.drive_opening = .12
+        def slip(**request):
+            if unpack(request).get("subtask", {}).get("action") == "stage":
+                self.pick.grips["left"] = .489
+            return self.model(**request)
+        self.client.chat.completions.create.side_effect = slip
+        self.assertEqual(self.outbound("yellow"), 0, self.output.getvalue())
+        self.assertEqual(self.pick.grips["left"], .12)
+        self.assertEqual(self.log()["steps"][-1]["trial"], "pour_pose")
+        self.assertEqual(self.pick.pose_count, 9)
+        self.assertNotIn("stop", dict(self.pick.calls))
+        self.assertNotIn("stop", self.rig.calls)
+        plans = [unpack(c.kwargs) for c in self.client.chat.completions.create.call_args_list]
+        self.assertTrue(any(p.get("arms", {}).get("left", {}).get("opening_rad") == .489 for p in plans))
+
     def test_grip_loss_during_drive_stops_before_lowering(self):
-        self.rig.lose_grip = True
+        self.rig.drive_opening = .099
         self.assertEqual(self.outbound("red"), 1)
         self.assertIn("左爪开度异常", self.log()["error"])
         self.assertEqual(len(self.rig.jobs), 3)

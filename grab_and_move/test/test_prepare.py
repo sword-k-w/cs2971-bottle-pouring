@@ -193,7 +193,7 @@ class PrepareTests(ConsoleCase):
             lambda s: s["job"].update(state="cancelled"),
             lambda s: s["job"].update(id="changed"),
             lambda s: s["readings"]["health"]["motion"].update(is_navigating=True),
-            lambda s: s["readings"]["left_grip"].update(position=.56),
+            lambda s: s["readings"]["left_grip"].update(position=.099),
             lambda s: s["readings"]["health"]["execution"].update(is_holding_object=False),
         ):
             with self.subTest(update=update):
