@@ -66,13 +66,36 @@ def verify_end(index, stage, distance_m, yaw_error_rad, *, standard_route=True):
         raise RobotError(f"阶段 {index} 停稳后位置或航向超差")
 
 
-def stationary(base, guard, timeout=3., *, reference=None):
-    """至少 0.35 s 的连续静止反馈。运动标志和地图位姿都必须稳定。"""
+def wait_stationary(read, timeout=3., *, min_samples=2):
+    """在一次观察窗口内确认停稳。read 返回经过校验的位姿和运动标志。"""
     end = monotonic()+timeout
     anchor = None
-    previous_ns = None
     while monotonic() < end:
         t = monotonic()
+        pose, moving = read()
+        now = monotonic()
+        if now >= end:
+            break
+        if moving:
+            anchor = None
+        elif (anchor is None or anchor.distance(pose) > .005
+              or abs(angle(anchor.yaw_rad-pose.yaw_rad)) > radians(.5)):
+            anchor, since = pose, now
+            consecutive = 1
+        else:
+            consecutive += 1
+            if now-since >= .35 and consecutive >= min_samples:
+                return pose
+        wait_period(t)
+    raise StopUnconfirmed("未确认底盘停稳")
+
+
+def stationary(base, guard, timeout=3., *, reference=None):
+    """用地图位姿检查停稳，断点恢复时还要核实位置和帧间隔。"""
+    previous_ns = None
+
+    def read():
+        nonlocal previous_ns
         moving = guard.health()
         frame = base.get_map_pose()
         pose = as_goal(frame)
@@ -81,18 +104,9 @@ def stationary(base, guard, timeout=3., *, reference=None):
             if previous_ns is not None and not 0 < frame.stamp_ns-previous_ns <= MAX_GAP*1e9:
                 raise RobotError("恢复检查期间地图位姿断帧")
             previous_ns = frame.stamp_ns
-        if moving:
-            anchor = None
-        elif (anchor is None or anchor.distance(pose) > .005
-              or abs(angle(anchor.yaw_rad-pose.yaw_rad)) > radians(.5)):
-            anchor, since = pose, monotonic()
-            consecutive = 1
-        elif monotonic()-since >= .35 and (reference is None or consecutive >= 3):
-            return pose
-        else:
-            consecutive += 1
-        wait_period(t)
-    raise StopUnconfirmed("未确认底盘停稳")
+        return pose, moving
+
+    return wait_stationary(read, timeout, min_samples=4 if reference is not None else 2)
 
 
 def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None):

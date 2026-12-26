@@ -123,6 +123,9 @@ class PickTrial:
             check(name == "identify_bottle" and self.seq == 1, "首轮应仅识别")
             check(data["target_color"] == self.color and "side" not in data, "识别请求目标有误")
             reply = self.detection
+        elif name == "inspect_left_grip":
+            check(self.side == "right" and self.index == len(self.steps), "交接未结束就检查夹持质量")
+            reply = dict(capture_seq=self.seq, secure=True, middle=True, parallel=True)
         else:
             step = self.steps[self.index]
             arm, goal = step.arm, step.goal
@@ -196,7 +199,8 @@ class PickTrial:
         client = Mock()
         client.chat.completions.create.side_effect = self.respond
         held = pick_bottle(self, self.color, console=self, planner=gpt_pose_planner(client, "offline"))
-        check(self.index == len(self.steps) and self.requests == self.moves+1, "流程或规划轮次不完整")
+        check(self.index == len(self.steps) and self.requests == self.moves+1+(self.side == "right"),
+              "流程或规划轮次不完整")
         check(held.initial_detection.position == self.detection["position"], "原瓶位有误")
         check(held.color == self.color and held.initial_detection.side == self.side, "持瓶记录有误")
         check(held.arm == "left" and self.held == self.verified == {"left"} and held.opening_rad == .2,

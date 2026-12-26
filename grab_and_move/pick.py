@@ -1,6 +1,7 @@
 """抓取指定颜色的瓶子。"""
 
 from dataclasses import dataclass, replace
+from functools import partial
 from math import dist
 from typing import Protocol, get_args
 
@@ -10,8 +11,10 @@ from robot.feedback import Observation
 from robot.interfaces import RobotView
 from robot.types import Arm, Vector3
 
-from .pick_check import CheckContext, CompletionChecker, check_lift_target, completed, lift_complete, planner_check
-from .pick_gpt import BottleDetection, EndPose, GripFailure, PlannedMove, RejectedPlan, Snapshot, TASKS, VIEWS
+from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
+                         completed, descent_complete, lift_complete, planner_check)
+from .pick_gpt import (TABLE_REGRASP_TASK, TASKS, VIEWS, BottleDetection, EndPose, GripFailure,
+                       GripQuality, PlannedMove, RejectedPlan, Snapshot)
 from .pick_motion import MAX_ROTATION_DEG, MAX_STEP_M, pose_error
 from .pick_plan import PlanError
 
@@ -26,6 +29,7 @@ class HeldBottle:
     original_bottom_odom_m: Vector3 | None
     opening_rad: float
     initial_detection: BottleDetection | None = None
+    handoff_quality: GripQuality | None = None  # 右爪撤离后的首次结果，保留触发重抓的原因。
 
 
 class PosePlanRejected(RobotError):
@@ -34,6 +38,10 @@ class PosePlanRejected(RobotError):
     def __init__(self, reason: str, *, start: EndPose | None = None):
         super().__init__(reason)
         self.start = start
+
+
+class ModeReadConflict(RobotError):
+    """控制台场景检查读模式冲突，已核实运动未开始、任务未替换且模式已刷新。"""
 
 
 class LiftGripLost(RobotError):
@@ -97,12 +105,106 @@ def _check_target(current: EndPose, target: EndPose, offset: Vector3, *, rejecti
 
 
 class Planner(Protocol):
+    def inspect_left_grip(self, detection: BottleDetection, sample: Snapshot, *,
+                          after_regrasp: bool) -> GripQuality: ...
+
+    def table_supported(self, color: Color, sample: Snapshot) -> bool: ...
+
     def identify(self, color: Color, sample: Snapshot, *, on_table: bool = False,
                  carrying: bool = False) -> BottleDetection: ...
 
     def __call__(self, detection: BottleDetection, index: int, sample: Snapshot,
                  start: EndPose, previous: EndPose | None, *,
-                 rejections: tuple[RejectedPlan, ...] = ()) -> PlannedMove: ...
+                 rejections: tuple[RejectedPlan, ...] = (), handoff: GripQuality | None = None) -> PlannedMove: ...
+
+
+def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
+                     last: Snapshot | None = None) -> Snapshot:
+    obs = devices.get_observation(required=tuple(VIEWS), timeout_s=6.)
+    if (obs.session_id != session or not obs.state.stationary or obs.state.health != "OK"
+            or not VIEWS.keys() <= obs.frames.keys()):
+        raise PlanError("未获得同会话、停稳且健康的四路观测")
+    if last is not None:
+        before = last.observation
+        if (obs.capture_seq <= before.capture_seq or obs.calibration_id != before.calibration_id
+                or any(obs.frames[k].timestamp_s <= before.frames[k].timestamp_s for k in VIEWS)):
+            raise PlanError("图像未更新或标定发生变化")
+    sample = console.snapshot(obs)
+    if sample.observation is not obs:
+        raise PlanError("控制台读数未绑定当前观测")
+    return sample
+
+
+def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
+                    index: int, current: Snapshot, capture, verify, max_rounds: int,
+                    failure=None, rejected=None, vertical_lower=False) -> Snapshot:
+    """抓放共用单个移动子任务。只有明确未下发的目标可以重规划。"""
+    arm = task.arm
+    descending = task.action in ("table_down", "tray_down")
+    check_tray = task.action in ("grasp", "tray_down", "above_tray", "tray_retreat")
+    start, previous = current, None
+    rejections = [rejected] if rejected is not None else []
+    mode_retries = 0
+    for turn in range(max_rounds+1):
+        verify(current)
+        if task.action == "lift":
+            if lift_complete(arm, start, current):
+                break
+        elif descending:
+            if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
+                break
+        elif previous is not None and not rejections and not mode_retries:
+            result = checker(CheckContext(detection, task, start, current,
+                                          previous.target, previous.is_final_step))
+            if not devices.confirms_observation(current.observation.observation_id):
+                raise PlanError("判断期间观测已过期或被替换")
+            if completed(result):
+                break
+        if turn == max_rounds:
+            raise PlanError("子任务未在限定轮数内完成")
+        sample = replace(current, grip_failure=failure) if failure else current
+        args = detection, index, sample, start.pose(arm), previous.target if previous else None
+        plan = planner(*args, rejections=tuple(rejections)) if rejections else planner(*args)
+        if not isinstance(plan, PlannedMove):
+            raise PlanError("规划结果须包含末端目标和 is_final_step")
+        target = plan.target
+        if not devices.confirms_observation(current.observation.observation_id):
+            raise PlanError("规划期间观测已被替换")
+        try:
+            _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
+            if task.action == "lift":
+                check_lift_target(arm, start, current, target)
+            if descending or vertical_lower:
+                check_descent_target(arm, start, current, target)
+            if check_tray:
+                reason = current.tray_height_error(arm, target)
+                if reason:
+                    raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
+            console.move_and_wait(arm, target, current)
+        except ModeReadConflict as exc:
+            if mode_retries >= 3 or turn+1 >= max_rounds:
+                raise PlanError(f"控制模式读取冲突，已重试 {mode_retries} 次，停止当前子任务") from exc
+            mode_retries += 1
+            print(f"控制模式读取冲突，复核通过。重采四图重新规划，恢复 {mode_retries}/3。", flush=True)
+            # 此次目标没有执行，也不是不可达目标。保留此前成功的路点和几何拒绝记录。
+            current = capture(current)
+            continue
+        except PosePlanRejected as exc:
+            if turn+1 >= max_rounds:
+                raise PlanError(f"子任务已达规划轮数上限，最后一次拒绝原因为 {exc}") from exc
+            rejections.append(RejectedPlan(current.observation.capture_seq, exc.start or current.pose(arm),
+                                           target, str(exc)))
+            current = capture(current)
+            continue
+        mode_retries = 0
+        rejections.clear()
+        current = capture(current)
+        if check_tray:
+            reason = current.tray_height_error(arm, current.pose(arm))
+            if reason:
+                raise PlanError(f"实测{reason}，停止并禁止开闭爪")
+        previous = plan
+    return current
 
 
 def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, planner: Planner,
@@ -116,20 +218,8 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         raise ValueError("需要有效的子任务判断器")
     session = devices.session_id
 
-    def capture(last: Snapshot | None = None) -> Snapshot:
-        obs = devices.get_observation(required=tuple(VIEWS), timeout_s=6.)
-        if (obs.session_id != session or not obs.state.stationary or obs.state.health != "OK"
-                or not VIEWS.keys() <= obs.frames.keys()):
-            raise PlanError("未获得同会话、停稳且健康的四路观测")
-        if last is not None:
-            before = last.observation
-            if (obs.capture_seq <= before.capture_seq or obs.calibration_id != before.calibration_id
-                    or any(obs.frames[k].timestamp_s <= before.frames[k].timestamp_s for k in VIEWS)):
-                raise PlanError("图像未更新或标定发生变化")
-        sample = console.snapshot(obs)
-        if sample.observation is not obs:
-            raise PlanError("控制台读数未绑定当前观测")
-        return sample
+    def capture(last=None):
+        return capture_snapshot(devices, console, session, last)
 
     def verify(sample):
         for arm in holding:
@@ -181,58 +271,27 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         initial_detection = detection
         failure = None
         retried = False
+        quality = None
+        handoff = None
+
+        def inspect():
+            if holding != {"left"}:
+                raise PlanError("质量检查要求左爪独立持瓶")
+            verify(current)
+            result = planner.inspect_left_grip(initial_detection, current, after_regrasp=handoff is not None)
+            if (not isinstance(result, GripQuality)
+                    or not devices.confirms_observation(current.observation.observation_id)):
+                raise PlanError("左爪质量检查无效或观测已过期")
+            return result
 
         def run_motion(index):
             nonlocal current
-            task = tasks[index]
-            arm = task.arm
-            start, previous = current, None
-            rejections = [resume_regrasp] if resume_regrasp is not None and index == first and not retried else []
-            for turn in range(max_rounds+1):
-                verify(current)
-                if task.action == "lift":
-                    if lift_complete(arm, start, current):
-                        break
-                elif previous is not None and not rejections:
-                    result = checker(CheckContext(detection, task, start, current,
-                                                  previous.target, previous.is_final_step))
-                    if not devices.confirms_observation(current.observation.observation_id):
-                        raise PlanError("判断期间观测已过期或被替换")
-                    if completed(result):
-                        break
-                if turn == max_rounds:
-                    raise PlanError("子任务未在限定轮数内完成")
-                sample = replace(current, grip_failure=failure) if failure else current
-                args = detection, index, sample, start.pose(arm), previous.target if previous else None
-                plan = planner(*args, rejections=tuple(rejections)) if rejections else planner(*args)
-                if not isinstance(plan, PlannedMove):
-                    raise PlanError("规划结果须包含末端目标和 is_final_step")
-                target = plan.target
-                if not devices.confirms_observation(current.observation.observation_id):
-                    raise PlanError("规划期间观测已被替换")
-                try:
-                    _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
-                    if task.action == "lift":
-                        check_lift_target(arm, start, current, target)
-                    if task.action == "grasp":
-                        reason = current.tray_height_error(arm, target)
-                        if reason:
-                            raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
-                    console.move_and_wait(arm, target, current)
-                except PosePlanRejected as exc:
-                    if turn+1 >= max_rounds:
-                        raise PlanError(f"子任务已达规划轮数上限，最后一次拒绝原因为 {exc}") from exc
-                    rejections.append(RejectedPlan(current.observation.capture_seq, exc.start or current.pose(arm),
-                                                   target, str(exc)))
-                    current = capture(current)
-                    continue
-                rejections.clear()
-                current = capture(current)
-                if task.action == "grasp":
-                    reason = current.tray_height_error(arm, current.pose(arm))
-                    if reason:
-                        raise PlanError(f"实测{reason}，停止并禁止闭爪")
-                previous = plan
+            plan = planner if handoff is None else partial(planner, handoff=handoff)
+            current = run_motion_step(
+                devices, console, planner=plan, checker=checker, detection=detection, task=tasks[index],
+                index=index, current=current, capture=capture, verify=verify, max_rounds=max_rounds, failure=failure,
+                vertical_lower=handoff is not None and tasks[index].action == "lower",
+                rejected=resume_regrasp if index == first and not retried else None)
 
         index = first
         while index < len(tasks):
@@ -249,6 +308,10 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         raise PlanError("左爪尚未接稳")
                     if arm == "left" and not lower_finished:
                         raise PlanError("暂放下降步骤未完成")
+                    if arm == "left" and handoff is not None:
+                        if (planner.table_supported(color, current) is not True
+                                or not devices.confirms_observation(current.observation.observation_id)):
+                            raise PlanError("未确认交接后暂放的瓶底已受桌面支撑，禁止松爪")
                 console.grip_and_wait(arm, task.action, current)
                 if task.action == "close":
                     holding.add(arm)
@@ -260,6 +323,15 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                     holding.discard(arm)
                 current = capture(current)
                 verify(current)
+                if task.action == "close_empty":
+                    quality = inspect()
+                    if quality.needs_regrasp:
+                        # 保留首帧的右侧瓶位。只切换后续动作，不重选标定或重跑托盘抓取。
+                        handoff = quality
+                        tasks = TABLE_REGRASP_TASK
+                        index = 0
+                        current = capture(current)
+                        continue
             elif task.action == "lift":
                 start = current
                 console.set_lift_arm(arm)
@@ -289,13 +361,13 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                     if not isinstance(fresh, BottleDetection):
                         raise PlanError("滑脱后未获得有效识别结果")
                     fresh.validate(color, current.observation, on_table=on_table)
-                    if on_table and fresh.position is None:
-                        # 桌面识别仅返回左右侧，保留首帧的托盘瓶位标识。
+                    if on_table and fresh.position is None and handoff is None:
                         fresh = replace(fresh, position=initial_detection.position)
-                    if (fresh.side != arm or fresh.position != initial_detection.position
+                    # 右侧交接后的桌面识别只描述当前左侧桌面，不改变回程的右侧原位。
+                    if (fresh.side != arm or (handoff is None and fresh.position != initial_detection.position)
                             or not devices.confirms_observation(current.observation.observation_id)):
                         raise PlanError("滑脱后目标瓶位变化或观测失效，停止重抓")
-                    detection = fresh
+                    detection = initial_detection if handoff is not None else fresh
                     retried = True
                     index = grasp_index
                     continue
@@ -309,9 +381,11 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
 
         if holding != {"left"}:
             raise PlanError("最终持瓶臂未确认")
+        if handoff is not None and inspect().needs_regrasp:
+            raise PlanError("桌面重抓后仍明确夹持不稳，保持夹持，不进入移动准备")
         opening = current.observation.state.grippers["left"].opening_rad
         return HeldBottle(session, color, "left", original_bottom_odom_m=None,
-                          opening_rad=opening, initial_detection=initial_detection)
+                          opening_rad=opening, initial_detection=initial_detection, handoff_quality=quality)
     except BaseException:
         console.stop()
         raise

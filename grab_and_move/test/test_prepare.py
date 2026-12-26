@@ -92,6 +92,26 @@ class ConsoleCase(TestCase):
 
 
 class PrepareTests(ConsoleCase):
+    def test_ready_refreshes_the_page_with_missing_feedback(self):
+        for missing, expected in (
+            (("lift",), ["lift-head", "lift-head", "lift-head"]),
+            (("right_grip", "left_joints"), ["lift-head", "arms", "arms"]),
+            (("lift", "left_joints"), ["lift-head", "arms", "lift-head"]),
+        ):
+            pages = []
+
+            def delayed(status):
+                pages.append(self.http.return_value.request.call_args.args[1].split("=")[1])
+                if len(pages) < 3:
+                    for key in missing:
+                        status["reading_times"][key] -= 3.
+
+            with self.subTest(missing=missing):
+                self.hook = delayed
+                PourConsole("offline").ready(required=("lift", "right_grip", "left_joints"))
+                self.assertEqual(pages, expected)
+                self.assertFalse(self.posts)
+
     def test_left_then_right_despite_continuous_motion_flag(self):
         self.ack_only = True
         self.contact = True

@@ -17,7 +17,7 @@ from grab_and_move.pick_check import CompletionChecker, LIFT_M, human_check, pla
 from grab_and_move.pick_confirmation import (
     AutomaticConfirmation, ConfirmationFree, ConfirmationPolicy, HumanConfirmation, confirm,
 )
-from grab_and_move.pick_gpt import EndPose, TASKS, gpt_pose_planner, tray_side
+from grab_and_move.pick_gpt import EndPose, TABLE_REGRASP_TASK, TASKS, gpt_pose_planner, tray_side
 from robot.errors import RobotError
 from grab_and_move.test.pick_console import (
     LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, endpoint, grip_limits, healthy,
@@ -27,6 +27,7 @@ from grab_and_move.test.pick_console import (
 
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
+PLACE_RECEIVE_REFS = ("place_receive_pregrasp_reference", "place_receive_closed_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
 
@@ -37,11 +38,8 @@ def show_status(status, images):
           f"  升降={r['lift']['position']:.3f} m")
     health = r["health"]
     energy = health["energy"]
-    print(f"充电={energy['is_charging']}  充电方式={energy.get('battery_charging_method', '未知')}"
-          f"  电源故障={energy['has_power_fault']}  活动错误数={health['health']['active_error_count']}"
+    print(f"电源故障={energy['has_power_fault']}  活动错误数={health['health']['active_error_count']}"
           f"  急停={health['safety']['emergency_stop_active']}")
-    if energy["is_charging"] is not False:
-        print("当前未确认停止充电，抓瓶程序会阻止运动。")
     print("组件", health["safety"]["component_health"])
     for arm in SIDES:
         print(endpoint(status, arm), f"开度 {opening(status, arm):.3f} rad")
@@ -110,7 +108,8 @@ def load_calibration(path, color=None):
                 and not raw.get("right_tray_grasp_reference"), "公共标定不能绑定颜色、瓶位或托盘斜抓参考")
     cal = {k: raw[k] for k in ("id", "lift_m", "tcp_offset_m", "neutral_origin_m", "cameras")}
     cal["grip_range_rad"] = raw.get("grip_range_rad", {})
-    load_left_references(cal, raw, ("left_tray_grasp_reference", "left_table_place_reference", *TABLE_REFS))
+    load_left_references(cal, raw, ("left_tray_grasp_reference", "left_table_above_reference",
+                                    "left_table_place_reference", *TABLE_REFS))
     return cal
 
 
@@ -136,9 +135,11 @@ def _position_data(directory, common, position):
     if tray_side(position) == "left":
         allowed.update(TABLE_REFS)
     else:
-        allowed.update(("tray_lift_reference", *HANDOFF_REFS))
+        allowed.update(("tray_lift_reference", *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
         allowed.add("handoff_from")
+    if position == "right_far":
+        allowed.update(("place_mouth_reference", "place_mouth_above_reference", "place_mouth_retreat_reference"))
     require(not (raw.keys() - allowed), f"{path} 包含未支持的瓶位字段 {sorted(raw.keys() - allowed)}")
     return raw
 
@@ -155,6 +156,9 @@ def position_calibration(directory, common, position):
         for key in HANDOFF_REFS:
             require(source.get(key) is not None, f"right_far 缺少共用交接示范 {key}")
             raw[key] = source[key]
+        for key in PLACE_RECEIVE_REFS:
+            if raw.get(key) is None:
+                raw[key] = source.get(key)
         print("右近瓶位共用 right_far 的交接、接瓶及撤离示范", flush=True)
     cal = dict(common, position=position)
     if arm == "left":
@@ -176,7 +180,28 @@ def position_calibration(directory, common, position):
                 "transfer_reference", "retreat_reference"):
         if raw.get(key) is not None:
             cal[arm+"_"+key] = reference_pose(raw[key])
-    for key in ("receive_pregrasp_reference", "receive_closed_reference"):
+    if "place_mouth_reference" in raw:
+        mouth = raw["place_mouth_reference"]
+        pose = reference_pose(mouth)
+        opening = mouth.get("opening_rad")
+        require(finite_number(opening), "右远瓶口参考开度无效")
+        if "opening_range_rad" in mouth:
+            limits = mouth["opening_range_rad"]
+            require(isinstance(limits, list) and len(limits) == 2 and all(map(finite_number, limits)),
+                    "右远瓶口开度范围须包含两个数值")
+            low, high = limits
+        else:
+            # 兼容只提供实测开度和对称容差的旧标定。
+            tolerance = mouth.get("opening_tolerance_rad")
+            require(finite_number(tolerance) and tolerance > 0, "右远瓶口参考开度容差无效")
+            low, high = opening-tolerance, opening+tolerance
+        require(0 < low < high < 1.6 and low <= opening <= high, "右远瓶口开度范围无效或未覆盖实测开度")
+        cal["place_mouth_reference"] = dict(pose, opening_rad=opening, opening_range_rad=(low, high))
+    for key in ("place_mouth_above_reference", "place_mouth_retreat_reference"):
+        if key in raw:
+            require("place_mouth_reference" in raw, f"{key} 缺少对应的右远瓶口落盘参考")
+            cal[key] = reference_pose(raw[key])
+    for key in ("receive_pregrasp_reference", "receive_closed_reference", *PLACE_RECEIVE_REFS):
         receive = raw.get(key)
         if receive is not None:
             require(isinstance(receive, dict) and set(receive) == set(SIDES), f"{key} 需要同一时刻的左右臂位姿")
@@ -202,6 +227,8 @@ def resume_calibration(args, resume):
 
 
 class ReportPlanner:
+    tasks = TASKS
+
     def __init__(self, planner, *, select_position=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
         self.confirmation = confirmation
         self.planner = planner
@@ -209,7 +236,7 @@ class ReportPlanner:
 
     def identify(self, color, sample, *, on_table=False, carrying=False):
         result = self.planner.identify(color, sample, on_table=on_table, carrying=carrying)
-        if on_table or carrying:
+        if (on_table or carrying) and sample.calibration.get("position") not in ("right_near", "right_far"):
             result = replace(result, position=sample.calibration.get("position"))
         print("GPT 滑脱后重新识别" if sample.grip_failure else "GPT 首帧识别", asdict(result), flush=True)
         if carrying:
@@ -224,8 +251,25 @@ class ReportPlanner:
             confirm(self.confirmation, f"现场核对目标 {color} 和托盘瓶位 {result.position} 正确", result.position)
         return result
 
-    def __call__(self, detection, index, sample, start, previous, *, rejections=()):
-        task = TASKS[detection.side][index]
+    def inspect_left_grip(self, detection, sample, *, after_regrasp):
+        phase = "桌面重抓后" if after_regrasp else "右爪撤离后"
+        print(f"{phase}检查左爪夹持，帧 {sample.observation.capture_seq}", flush=True)
+        quality = self.planner.inspect_left_grip(detection, sample, after_regrasp=after_regrasp)
+        print(f"左爪夹稳={quality.secure}，夹持中段={quality.middle}，瓶口平行={quality.parallel}"
+              "（None 表示无法判断）", flush=True)
+        if quality.needs_regrasp and not after_regrasp:
+            print("进入左侧桌面暂放和水平重抓，保留原托盘瓶位。", flush=True)
+        elif quality.secure is None:
+            print("视觉无法判断夹持稳定性，按原流程继续。", flush=True)
+        return quality
+
+    def table_supported(self, color, sample):
+        print("核对交接后暂放的瓶底支撑与盘沿间距。", flush=True)
+        return self.planner.table_supported(color, sample)
+
+    def __call__(self, detection, index, sample, start, previous, *, rejections=(), **context):
+        tasks = TABLE_REGRASP_TASK if context.get("handoff") is not None else self.tasks[detection.side]
+        task = tasks[index]
         if rejections:
             print(f"目标被拒绝，{rejections[-1].error}。已更新四图，重新规划当前步骤。", flush=True)
         print(f"[{task.arm}] {task.requirement}", flush=True)
@@ -235,7 +279,7 @@ class ReportPlanner:
             dz = sample.pose(arm).pinch(offset).tcp_m[2] - start.pinch(offset).tcp_m[2]
             print(f"累计抬升 {dz*100:.1f} / {LIFT_M[arm]*100:.0f} cm")
         print(f"请求 GPT 规划  帧 {sample.observation.capture_seq}  子任务 {index+1}", flush=True)
-        plan = self.planner(detection, index, sample, start, previous, rejections=rejections)
+        plan = self.planner(detection, index, sample, start, previous, rejections=rejections, **context)
         print(f"GPT 预测 is_final_step={json.dumps(plan.is_final_step)}"
               + ("，抬升以实测高度为准" if task.action == "lift" else ""), flush=True)
         return plan

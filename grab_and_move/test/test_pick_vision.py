@@ -66,6 +66,8 @@ class VisionTest(TestCase):
 
     def respond(self, **request):
         data = unpack(request)
+        if "after_regrasp" in data:
+            return answer(dict(capture_seq=data["capture_seq"], secure=True, middle=True, parallel=True))
         if request["response_format"]["json_schema"]["name"] == "identify_bottle":
             self.console.grip_and_wait.assert_not_called()
             self.console.move_and_wait.assert_not_called()
@@ -89,8 +91,8 @@ class VisionTest(TestCase):
         self.assertIsNone(held.original_bottom_odom_m)
         self.assertEqual(held.initial_detection.side, "right")
         self.assertEqual(held.initial_detection.bottle_bottom_pixel, (1, 3))
-        self.assertEqual(self.api.call_count, 8)
-        self.assertEqual(self.api.call_count, self.console.move_and_wait.call_count+1)
+        self.assertEqual(self.api.call_count, 9)
+        self.assertEqual(self.api.call_count, self.console.move_and_wait.call_count+2)
         data = []
         for index, call in enumerate(self.api.call_args_list):
             request = call.kwargs
@@ -114,6 +116,11 @@ class VisionTest(TestCase):
                                       ["left_near", "left_far", "right_near", "right_far", "unknown"])
                 self.assertEqual(set(schema["schema"]["required"]), set(self.identification))
                 self.assertEqual(item, dict(capture_seq=1, target_color="blue", head_rgb_size_px=[4, 4]))
+                continue
+            if index == self.api.call_count-1:
+                self.assertEqual(schema["name"], "inspect_left_grip")
+                self.assertFalse(item["after_regrasp"])
+                self.assertGreater(item["capture_seq"], data[-1]["capture_seq"])
                 continue
             self.assertEqual(schema["name"], "next_end_pose")
             self.assertIn("is_final_step", schema["schema"]["required"])
@@ -226,6 +233,26 @@ class VisionTest(TestCase):
             self.run_pick()
         self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("left", "close"))
         self.console.stop.assert_called_once()
+
+    def test_invalid_grip_inspection_never_starts_table_motion(self):
+        for change in (dict(capture_seq=1), dict(secure=0), dict(secure="false"),
+                       dict(middle="true"), dict(parallel=1), dict(extra=True)):
+            with self.subTest(change=change):
+                self.setUp()
+
+                def respond(**request):
+                    data = unpack(request)
+                    if "after_regrasp" not in data:
+                        return self.respond(**request)
+                    result = dict(capture_seq=data["capture_seq"], secure=True, middle=True, parallel=True)
+                    return answer({**result, **change})
+
+                self.api.side_effect = respond
+                with self.assertRaises(PlanError):
+                    self.run_pick()
+                self.assertEqual(self.console.move_and_wait.call_count, 7)
+                self.assertEqual(self.console.grip_and_wait.call_args.args[:2], ("right", "close_empty"))
+                self.console.stop.assert_called_once()
 
     def test_wrong_arm_stale_reply_and_unknown_fields_stop_without_replanning(self):
         for change in ({"frame": "left_zero"}, {"capture_seq": 99}, {"speed": .1}):

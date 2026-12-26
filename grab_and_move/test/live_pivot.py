@@ -1,0 +1,349 @@
+"""Reference capture, GPT alignment using 8088, timed left-arm commands using X1 SDK."""
+import argparse
+from contextlib import contextmanager
+from math import dist, radians
+import os
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+
+import numpy as np
+
+from grab_and_move.console_feedback import fresh_stamp, holding_opening
+from grab_and_move.pick_confirmation import HumanConfirmation
+from grab_and_move.pivot import ArmModel, check, validate_motion, vector
+from grab_and_move.pivot_control import TiltController, align, check_pose
+from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
+from grab_and_move.prepare_pour import POUR_POSE_DEG, joint_degrees
+from grab_and_move.test.live_pick import DEFAULT_CALIBRATION_DIR, load_calibration
+from grab_and_move.test.live_round_trip import joint_arrival
+from grab_and_move.test.pick_console import (BEFORE_CONTROL, REQUIRED, PickHTTP, check_calibration, check_pose_job,
+                                            confirm_site_warnings, endpoint, healthy, opening, pose_command,
+                                            site_warnings, stationary, unchanged)
+from robot.errors import RobotTimeout
+
+
+def snapshot(images, status):
+    r = status["readings"]
+    head = tuple(r["head"][k] for k in ("pitch", "yaw"))
+    vector(head, 2)
+    return View(images, endpoint(status, "left"), endpoint(status, "right"),
+                head, r["lift"]["position"], joint_degrees(status, "left"), joint_degrees(status, "right"))
+
+
+def verify_prepared(status):
+    angles = {side: joint_degrees(status, side) for side in POUR_POSE_DEG}
+    arrived, error = joint_arrival(status, angles, POUR_POSE_DEG, allow_left_pose=True)
+    check(arrived, f"未确认准备倾倒姿态，检查任务结束后的反馈和双臂关节偏差（最大 {error:.2f}°）")
+    check(holding_opening(opening(status, "left"), "left", status)
+          and status["readings"]["health"]["execution"].get("is_holding_object") is not False,
+          "左爪持瓶未确认")
+    return error
+
+
+def precheck(http, cal, *, prepared):
+    """Confirm only reported site warnings before taking control, then re-read the robot."""
+    required = REQUIRED if prepared else BEFORE_CONTROL
+    status = http.ready(required=required)
+    warnings = site_warnings(status)
+    for attempt in range(2):
+        check(status.get("owned") is False, "请先释放控制权")
+        stationary(status, cal, warnings=warnings, before_control=not prepared)
+        if prepared:
+            error = verify_prepared(status)
+        if not warnings or attempt:
+            break
+        confirm_site_warnings(warnings, HumanConfirmation())
+        status = http.ready(required=required)
+    if prepared:
+        job = status["job"]
+        print(f"上次任务 {job['kind']} {job['state']}，实测双臂准备姿态最大偏差 {error:.2f}°。", flush=True)
+    return warnings
+
+
+def capture_reference(http, cal, directory):
+    warnings = precheck(http, cal, prepared=False)
+
+    def guard(a, b):
+        for status in (a, b):
+            stationary(status, cal, warnings=warnings, before_control=True)
+            check(status.get("owned") is False, "示教采集前请释放控制权")
+        for side in ("left", "right"):
+            check_pose(endpoint(a, side), endpoint(b, side), cal["tcp_offset_m"][side], .001, .3)
+        check(abs(opening(a, "left")-opening(b, "left")) <= .01, "采集期间夹持变化")
+
+    _, group, status = http.capture(1, guard=guard)
+    snapshot(group, status).save(directory, cal["id"])
+
+
+class LiveDriver:
+    def __init__(self, http, cal, arm, command, baseline, warnings):
+        self.http, self.cal, self.arm, self.command = http, cal, arm, command
+        self.warnings = warnings
+        self.anchor = baseline
+        self.baseline = opening(baseline, "left")
+        self.contact = False
+        self.failed = Event()
+        self.closed = False
+        self.adjusting = False
+        self.lock = Lock()
+        self.error = None
+        self.last_check = monotonic()
+        self.observed = None
+        self.frame_times = {}
+        self._held(baseline)
+
+    def _held(self, status):
+        healthy(status, warnings=self.warnings)
+        check(status.get("mine") is True, "控制权丢失")
+        if not self.adjusting:
+            check((status.get("job") or {}).get("state") not in ("pending", "running"),
+                  "检测到其他控制台任务")
+        value = opening(status, "left")
+        check(holding_opening(value, "left", status) and abs(value-self.baseline) <= .04,
+              "左爪开度异常")
+        contact = status["readings"]["health"]["execution"].get("is_holding_object")
+        check(contact is not False and (not self.contact or contact is True), "持瓶反馈丢失")
+        self.contact = self.contact or contact is True
+
+    def stop(self):
+        with self.lock:
+            if not self.closed and not self.failed.is_set():
+                self.failed.set()
+                self.http._call("stop", {})
+
+    def monitor(self, done):
+        try:
+            while not done.wait(.1):
+                self._held(self.http.status())
+                self.last_check = monotonic()
+        except Exception as exc:
+            self.error = exc
+            self.stop()
+
+    def active(self):
+        check(not self.closed and self.http._token and not self.failed.is_set()
+              and monotonic()-self.last_check < .5,
+              f"倾倒监测中断，{self.error or '租约失效或状态超时'}")
+
+    def _stationary(self, status):
+        self.active()
+        self._held(status)
+        stationary(status, self.cal, warnings=self.warnings)
+        r, initial = status["readings"], self.anchor["readings"]
+        check_pose(endpoint(status, "right"), endpoint(self.anchor, "right"),
+                   self.cal["tcp_offset_m"]["right"])
+        for field in ("pitch", "yaw"):
+            check(abs(r["head"][field]-initial["head"][field]) <= .01, "头部已移动")
+        for field, keys in (("position", "xy"), ("orientation", "xyzw")):
+            def base(readings):
+                p = readings["odom"]["pose"]["pose"][field]
+                return tuple(p[k] for k in keys)
+            check(dist(base(r), base(initial)) <= .003, "底盘已移动")
+
+    def capture(self, seq):
+        def guard(a, b):
+            self._stationary(a)
+            self._stationary(b)
+            unchanged(a, b, self.cal, warnings=self.warnings, held=("left",))
+        self.captured = monotonic()
+        _, images, self.observed = self.http.capture(seq, guard=guard)
+        times = {name: frame.timestamp_s for name, frame in images.frames.items()}
+        check(all(times[name] > stamp for name, stamp in self.frame_times.items()),
+              "夹持估计需要新画面，相机时间戳未更新")
+        self.frame_times = times
+        return snapshot(images, self.observed)
+
+    def recheck(self):
+        status = self.http.ready(required=REQUIRED)
+        self._stationary(status)
+        unchanged(self.observed, status, self.cal, warnings=self.warnings, held=("left",))
+        check_pose(endpoint(status, "left"), endpoint(self.observed, "left"),
+                   self.cal["tcp_offset_m"]["left"], .001, .3)
+        check(monotonic()-self.captured < 60., "视觉规划已过期")
+        return status
+
+    def move(self, target):
+        before = self.recheck()
+        with self.lock:
+            self.active()
+            self.adjusting = True
+            job_id = self.http._submit_job("pose", pose_command("left", target))
+        deadline = monotonic()+25.
+        previous = None
+        cutoff = before["time"]
+        while monotonic() < deadline:
+            status = self.http.status()
+            self.active()
+            self._held(status)
+            job = status.get("job") or {}
+            job_id = job_id or job.get("id")
+            check(job_id != (before.get("job") or {}).get("id"), "未确认新末端任务")
+            check_pose_job(job, job_id, "left")
+            if job["state"] == "succeeded" and not status.get("arm_poll_paused"):
+                status = self.http.ready(required=REQUIRED)
+                current = status.get("job") or {}
+                check_pose_job(current, job_id, "left")
+                stamps = [fresh_stamp(status, key) for key in ("left_pose", "left_joints", "health")]
+                if (current["state"] == "succeeded" and current["finished"] >= before["time"]
+                        and min(stamps) > max(current["finished"], cutoff)):
+                    self._stationary(status)
+                    actual = endpoint(status, "left")
+                    if previous is not None:
+                        check_pose(actual, previous, self.cal["tcp_offset_m"]["left"], .001, .3)
+                        self.adjusting = False
+                        return actual, np.deg2rad(joint_degrees(status, "left"))
+                    previous, cutoff = actual, max(stamps)
+            sleep(.1)
+        raise RobotTimeout("微调任务超时")
+
+    def read_joints(self):
+        result = self.arm.get_joint_states(timeout=.04)
+        values = tuple(result.position)
+        names = tuple(result.name)
+        if names:
+            check(names == tuple(f"left_arm_joint{i}" for i in range(1, 7)), "SDK 左臂关节顺序不符")
+        return tuple(vector(values, 6).tolist())
+
+    def send(self, target):
+        with self.lock:
+            self.active()
+            result = self.arm.set_joint_positions(self.command(positions=list(target)), timeout=.04)
+            check(result.is_success is True, "SDK 拒绝关节指令")
+
+    def measure(self, after_motion=False):
+        deadline = monotonic()+3.
+        cutoff = None
+        while True:
+            status = self.http.ready(required=REQUIRED)
+            self.active()
+            self._held(status)
+            if not after_motion:
+                break
+            if cutoff is None:
+                cutoff = status["time"]
+            if (min(fresh_stamp(status, k) for k in ("left_joints", "left_pose", "health")) > cutoff
+                    and status["readings"]["health"]["execution"]["arm_state_left"] == "idle"
+                    and max(map(abs, status["readings"]["left_joints"]["velocity"])) < .05):
+                break
+            check(monotonic() < deadline, "旋转后未确认停稳")
+            sleep(.05)
+        self._stationary(status)
+        q = self.read_joints()
+        check(np.max(abs(np.deg2rad(joint_degrees(status, "left"))-q)) <= radians(.5),
+              "SDK 和控制台关节反馈不符")
+        return endpoint(status, "left"), q
+
+
+@contextmanager
+def monitored(http, cal, arm, command, *, warnings=frozenset()):
+    # The driver owns emergency stop, including failures while a caller is idle.
+    with http.control(motion=False, lease_timeout_s=4.):
+        initial = http.ready(required=REQUIRED)
+        stationary(initial, cal, warnings=warnings)
+        driver = LiveDriver(http, cal, arm, command, initial, warnings)
+        done = Event()
+        thread = Thread(target=driver.monitor, args=(done,), daemon=True)
+        thread.start()
+        try:
+            yield driver
+            driver.active()
+        except BaseException:
+            driver.stop()
+            raise
+        finally:
+            done.set()
+            thread.join()
+            driver.closed = True
+
+
+def calibration(path):
+    cal = load_calibration(path)
+    check_calibration(cal)
+    return cal
+
+
+DEFAULT_CAL = DEFAULT_CALIBRATION_DIR/"common.json"
+DEFAULT_REFERENCE = DEFAULT_CALIBRATION_DIR/"pour"
+
+
+@contextmanager
+def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL, sdk_port=50051):
+    """Call after prepare_pour_pose has completed and released control. No automatic return."""
+    import grpc
+    from x2robot import sdk
+
+    cal = calibration(calibration_path)
+    ref = Reference.load(directory, cal)
+    planner = PivotPlanner(client, model, ref, cal)
+    http = PickHTTP(server)
+    warnings = precheck(http, cal, prepared=True)
+    with grpc.insecure_channel(f"{http.host}:{sdk_port}",
+                               options=(("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0))) as channel:
+        kind = sdk.SystemStub(channel).get_model_type(timeout=2.).model_type
+        check(sdk.RobotModelType(kind).name == "EX001", "机型不匹配")
+        with monitored(http, cal, sdk.LeftArmControllerStub(channel), sdk.JointPositions,
+                       warnings=warnings) as driver:
+            verify_prepared(driver.anchor)
+            r = driver.anchor["readings"]["head"]
+            arm = ArmModel(vector(cal["neutral_origin_m"]["left"]), vector(cal["tcp_offset_m"]["left"]),
+                           cal["lift_m"], (r["pitch"], r["yaw"]))
+            driver.measure()
+            pivot = align(driver, planner, arm)
+            yield TiltController(driver, arm, pivot)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE, help="默认使用 calibration/pour")
+    parser.add_argument("--calibration", type=Path, default=DEFAULT_CAL)
+    parser.add_argument("--server", help="控制台 HOST:8088")
+    parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
+    parser.add_argument("--tilt", nargs=2, type=float, action="append", metavar=("DEG", "DEG_PER_S"),
+                        help="瓶身绝对倾角 30–90°，角速度 5–20°/s，可重复指定")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="只读复核准备姿态、健康和持瓶反馈，不接管或调用 GPT")
+    mode.add_argument("--capture", action="store_true", help="只读记录参考位姿和四图")
+    mode.add_argument("--execute", action="store_true", help="确认左爪持瓶、全程净空、急停值守，立即执行")
+    args = parser.parse_args(argv)
+    if (args.check or args.capture or args.execute) and not args.server:
+        parser.error("检查、采集或执行需要 --server")
+    if (args.capture or args.check) and args.tilt:
+        parser.error("只读模式不接受 --tilt")
+    if args.capture and args.reference.exists():
+        parser.error("采集请用 --reference 指定新目录，避免覆盖已有参考")
+    if args.execute and not (args.model and os.getenv("OPENAI_API_KEY") and args.tilt):
+        parser.error("执行需要 --model、OPENAI_API_KEY 和 --tilt")
+    for command in args.tilt or ():
+        validate_motion(*command)
+    cal = calibration(args.calibration)
+    if args.check:
+        Reference.load(args.reference, cal)
+        precheck(PickHTTP(args.server), cal, prepared=True)
+        print("准备姿态只读检查通过。未申请控制权、调用 GPT 或验证旋转轨迹。")
+    elif args.capture:
+        capture_reference(PickHTTP(args.server), cal, args.reference)
+        print("已记录参考，请补充 reference.json 的 bottle 字段")
+    elif args.execute:
+        from openai import OpenAI
+        with OpenAI(timeout=40., max_retries=0) as client, open_pour(
+                args.server, args.reference, client=client, model=args.model, calibration_path=args.calibration) as ctrl:
+            b = ctrl.pivot.bottle
+            print("本次夹持轴向距离 (mm)", round(b.grip_to_mouth_m*1000, 2),
+                  "末端系偏心 (mm)", np.round(np.array(b.lateral_local_m)*1000, 2),
+                  "末端系瓶轴", np.round(b.axis_local, 5), flush=True)
+            print("支点 left_zero (m)", ctrl.pivot.point, "各段预计秒数", ctrl.preflight(args.tilt), flush=True)
+            for angle, speed in args.tilt:
+                print(ctrl.tilt_to(angle, speed), flush=True)
+    elif not args.tilt:
+        view = View.load(args.reference, cal)
+        print("离线视觉参考检查通过，未验证瓶身几何或运动。", args.reference)
+        print(view.left, view.right)
+        print({k: v.shape for k, v in view.images.frames.items()})
+    else:
+        ref = Reference.load(args.reference, cal)
+        print("仅离线检查参考与输入，未连接设备或调用 GPT。先验估算示教倾角", ref.bottle.angle(ref.view.left), args.tilt)
+
+
+if __name__ == "__main__":
+    main()

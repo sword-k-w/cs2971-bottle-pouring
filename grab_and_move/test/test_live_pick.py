@@ -18,7 +18,7 @@ from grab_and_move.pick_plan import PlanError
 from grab_and_move.test.live_pick import (
     DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration, main, position_calibration,
 )
-from grab_and_move.test.pick_console import CAMERAS, LivePick, PickHTTP, SIDES, endpoint, stationary
+from grab_and_move.test.pick_console import CAMERAS, MODE_READ_PENDING, LivePick, PickHTTP, SIDES, endpoint, stationary
 from grab_and_move.test.test_pick_vision import answer, observation, unpack
 from robot.errors import RobotError, RobotTimeout
 
@@ -41,6 +41,7 @@ class Console(PickHTTP):
         self.grip_changes = {}
         self.pose_count = 0
         self.mode = 1
+        self.energy = dict(has_power_fault=False, is_charging=False)
 
     def capture(self, seq, timeout_s=6., *, guard=None):
         before, after = self.status(), self.status()
@@ -55,7 +56,7 @@ class Console(PickHTTP):
                                                       "left_gripper", "right_gripper"), "ok"))
         health = dict(safety=safety, health=dict(active_error_count=0), motion=dict(is_navigating=False),
                       execution=dict(arm_state_left="idle", arm_state_right="idle"),
-                      energy=dict(has_power_fault=False, is_charging=False))
+                      energy=self.energy.copy())
         odom = dict(twist=dict(twist=dict(linear=dict(x=0, y=0), angular=dict(z=0))),
                     pose=dict(pose=dict(position=dict(x=0, y=0), orientation=dict(x=0,y=0,z=0,w=1))))
         r = dict(health=health, mode=dict(mode=self.mode), head=dict(yaw=0., pitch=0.),
@@ -117,6 +118,8 @@ class LivePickTest(TestCase):
     def model(self, **request):
         data = unpack(request)
         self.assertEqual(sum(c["type"] == "image_url" for c in request["messages"][1]["content"]), 4)
+        if "after_regrasp" in data:
+            return answer(dict(capture_seq=data["capture_seq"], secure=True, middle=True, parallel=True))
         if "target_color" in data:
             self.assertEqual(data["target_color"], self.color)
             location = {"side": self.side} if "target_location" in data else {"position": self.side+"_"+self.row}
@@ -364,7 +367,7 @@ class LivePickTest(TestCase):
                                           error="路径不可达，未下发运动")
         def model(**request):
             data = unpack(request)
-            if "target_color" in data:
+            if "target_color" in data or "after_regrasp" in data:
                 return self.model(**request)
             pose = data["arms"][data["arm"]]["endpoint"]
             action = data["subtask"]["action"]
@@ -381,12 +384,13 @@ class LivePickTest(TestCase):
         self.api.chat.completions.create.side_effect = model
         self.assertEqual(self.run_trial().arm, "left")
         requests = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
-        self.assertEqual([d["subtask"]["action"] for d in requests[1:]],
+        self.assertFalse(requests[-1]["after_regrasp"])
+        self.assertEqual([d["subtask"]["action"] for d in requests[1:-1]],
                          ["grasp"]*3 + ["lift"]*2 + ["transfer", "receive", "retreat"])
         self.assertIsNone(requests[2]["previous_target"])
         self.assertEqual(requests[3]["previous_target"], requests[3]["arms"]["right"]["endpoint"])
         self.assertAlmostEqual(self.http.positions["right"].position_m[2], .25)
-        self.assertEqual(len(requests), self.http.pose_count+1)
+        self.assertEqual(len(requests), self.http.pose_count+2)
         prompts = [self.respond(c.args[0]) for c in self.inputs.call_args_list]
         self.assertNotIn("done", prompts)
         self.assertEqual(prompts.count("close"), 2)
@@ -396,7 +400,7 @@ class LivePickTest(TestCase):
     def test_nonfinal_prediction_exhausts_budget_without_closing(self):
         def model(**request):
             data = unpack(request)
-            if "target_color" in data:
+            if "target_color" in data or "after_regrasp" in data:
                 return self.model(**request)
             pose = data["arms"][data["arm"]]["endpoint"]
             pose["position_m"][0] += .03
@@ -535,7 +539,7 @@ class LivePickTest(TestCase):
         self.inputs.side_effect = AssertionError("不应读取终端")
         return directory
 
-    def test_free_both_routes_and_retry_without_input_or_extra_gpt_checks(self):
+    def test_free_both_routes_and_retry_without_input_or_confirmation_requests(self):
         directory = self.confirmation_directory()
         for side, slip in (("left", False), ("right", False), ("right", True)):
             with self.subTest(side=side, slip=slip):
@@ -544,6 +548,7 @@ class LivePickTest(TestCase):
                     self.http.grip_changes[2] = .099
                 requests = self.position_cli(directory, "--execute", "--confirmation-mode", "free")
                 self.assertFalse(any("checkpoint" in r for r in requests))
+                self.assertEqual(sum("after_regrasp" in r for r in requests), int(side == "right"))
                 self.assertEqual(sum("target_color" in r for r in requests), 2 if slip else 1)
                 self.assertEqual(self.http.grips, {"left": .42, "right": 0. if side == "right" else 1.526})
                 self.assertEqual(self.http.calls[-1][0], "control/release")
@@ -655,6 +660,9 @@ class LivePickTest(TestCase):
                     self.assertEqual(requests[1]["arm"], self.side)
                     self.assertEqual(requests[1][self.side+"_tray_grasp"]["reference_endpoint"], ref)
                     for data in requests[1:]:
+                        if "after_regrasp" in data:
+                            self.assertEqual(self.side, "right")
+                            continue
                         self.assertEqual(data["initial_detection"]["position"], slot)
                         self.assertEqual(data["calibration"]["position"], slot)
                         self.assertEqual(data["bottle_side"], self.side)
@@ -1058,6 +1066,7 @@ class LivePickTest(TestCase):
         self.assertEqual(requests[1]["left_table_regrasp"]["reference_endpoint"], ref)
 
     def test_read_only_grip_sample(self):
+        self.http.energy["is_charging"] = True
         self.enterContext(patch("grab_and_move.test.live_pick.sleep"))
         directory = Path(self.enterContext(TemporaryDirectory()))
         path = directory/"left_near.json"
@@ -1203,25 +1212,21 @@ class LivePickTest(TestCase):
                 self.assertEqual(self.http.pose_count, 1)
                 self.assertEqual([path for path, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
-    def test_charging_blocks_before_control_and_sampling(self):
-        original = self.http.readings
-        def charging():
-            status = original()
-            status["readings"]["health"]["energy"]["is_charging"] = True
-            status["readings"]["health"]["safety"]["component_health"]["body"] = "error"
-            return status
-        self.http.readings = charging
-        with self.assertRaisesRegex(RobotError, "充电"):
+    def test_charging_does_not_block_pick_table_release_or_handoff(self):
+        for side in SIDES:
+            with self.subTest(side=side):
+                self.side = side
+                self.http = Console()
+                self.http.energy["is_charging"] = True
+                self.assertEqual(self.run_trial().arm, "left")
+                self.assertEqual(sum(path == "gripper" and cmd["target"] > 0
+                                     for path, cmd in self.http.calls), 2 if side == "left" else 3)
+
+    def test_power_fault_still_blocks_pick(self):
+        self.http.energy.update(is_charging=True, has_power_fault=True)
+        with self.assertRaisesRegex(RobotError, "供电"):
             self.run_trial()
-        path = Path(self.enterContext(TemporaryDirectory()))/"left_near.json"
-        slot = dict(position="left_near", calibration_id="test")
-        path.write_text(json.dumps(slot))
-        with patch("grab_and_move.test.live_pick.PickHTTP", return_value=self.http), patch("sys.stderr", StringIO()):
-            self.assertEqual(main(["--server", "offline.invalid", "--color", "green",
-                                  "--record-grip", "left", "--calibration", str(path)]), 1)
-        self.assertEqual(json.loads(path.read_text()), slot)
-        self.inputs.assert_not_called()
-        self.assertEqual(self.http.calls, [])
+        self.assertFalse(self.http.calls)
 
     def test_bad_mode_no_control(self):
         self.http.mode = 0
@@ -1241,6 +1246,97 @@ class LivePickTest(TestCase):
             self.run_trial()
         self.assertEqual(self.http.grips, {"left": .42, "right": .42})
         self.assertEqual([k for k,b in self.http.calls[-2:]], ["stop", "control/release"])
+
+    def handoff_trial(self, *, secure=False, middle=False, parallel=True, supported=True, final=True, blocked=False):
+        self.http = Console()
+        self.api.chat.completions.create.reset_mock()
+        common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
+        cal = position_calibration(DEFAULT_CALIBRATION_DIR, common, "right_"+self.row)
+
+        def respond(**request):
+            data = unpack(request)
+            seq = data["capture_seq"]
+            if "after_regrasp" in data:
+                self.assertEqual(data["arms"]["right"]["opening_rad"], 0.)
+                self.assertEqual(data["arms"]["left"]["contact"], "CANDIDATE")
+                if data["after_regrasp"]:
+                    return answer(dict(capture_seq=seq, secure=final, middle=None, parallel=True))
+                return answer(dict(capture_seq=seq, secure=secure, middle=middle, parallel=parallel))
+            if "checkpoint" in data:
+                self.assertEqual(data["checkpoint"], "handoff_table_support")
+                self.assertEqual(self.http.grips, {"left": .42, "right": 0.})
+                return answer(dict(capture_seq=seq, checkpoint=data["checkpoint"], approved=supported))
+            if "handoff_quality" not in data:
+                return self.model(**request)
+            self.assertEqual(data["initial_detection"]["position"], "right_"+self.row)
+            self.assertEqual(data["calibration"]["position"], "right_"+self.row)
+            self.assertEqual(data["arm"], "left")
+            self.assertNotIn("right_tray_lift", data)
+            self.assertNotIn("left_table_above_reference", data["calibration"])
+            action = data["subtask"]["action"]
+            pose = data["arms"]["left"]["endpoint"]
+            if action == "stage":
+                self.assertEqual(data["left_table_above"]["reference_endpoint"]["position_m"],
+                                 list(common["left_table_above_reference"]["position_m"]))
+                self.assertIn("preferred_pinch_xy_m", data["left_table_place"])
+                pose["position_m"][1] += .08
+            elif action == "lower":
+                pose["position_m"][2] -= .095
+            elif action == "retreat":
+                pose["position_m"][0] -= .05
+            elif action == "regrasp":
+                self.assertIn("closed_reference", data["left_table_regrasp"])
+                pose["position_m"][0] += .05
+            elif action == "lift":
+                self.assertIn("lifted_reference", data["left_table_lift"])
+                pose["position_m"][2] += .10
+            else:
+                self.fail(action)
+            return answer(dict(capture_seq=seq, is_final_step=True, blocked=blocked, **pose))
+
+        self.api.chat.completions.create.side_effect = respond
+        return self.run_trial(cal=cal)
+
+    def test_unknown_or_secure_handoff_skips_table_even_with_bad_alignment(self):
+        for secure, middle, parallel in ((None, None, None), (None, False, False),
+                                         (True, False, False), (True, None, True), (True, True, None)):
+            with self.subTest(secure=secure, middle=middle, parallel=parallel):
+                held = self.handoff_trial(secure=secure, middle=middle, parallel=parallel)
+                self.assertIs(held.handoff_quality.secure, secure)
+                calls = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+                self.assertEqual([r["after_regrasp"] for r in calls if "after_regrasp" in r], [False])
+                self.assertFalse(any("handoff_quality" in r for r in calls))
+                self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
+
+    def test_explicitly_insecure_handoff_reuses_left_table_sequence_and_keeps_right_slot(self):
+        for self.row, middle, parallel in (("near", True, True), ("far", None, None), ("far", False, False)):
+            with self.subTest(row=self.row, middle=middle, parallel=parallel):
+                held = self.handoff_trial(middle=middle, parallel=parallel)
+                self.assertEqual((held.arm, held.initial_detection.position), ("left", "right_"+self.row))
+                calls = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+                self.assertEqual([r["after_regrasp"] for r in calls if "after_regrasp" in r], [False, True])
+                self.assertEqual([r["subtask"]["action"] for r in calls if "handoff_quality" in r],
+                                 ["stage", "lower", "retreat", "regrasp", "lift"])
+                self.assertEqual([r["capture_seq"] for r in calls], sorted({r["capture_seq"] for r in calls}))
+                grips = [(b["side"], b["target"]) for k,b in self.http.calls if k == "gripper"]
+                self.assertEqual(grips[-3:], [("right", 0.), ("left", 1.526), ("left", 0.)])
+                self.assertEqual(self.http.grips, {"left": .42, "right": 0.})
+
+    def test_unknown_after_table_regrasp_finishes_without_loop(self):
+        held = self.handoff_trial(final=None)
+        self.assertIs(held.handoff_quality.secure, False)
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 8)
+
+    def test_handoff_stops_on_blocked_path_or_no_support_and_never_loops(self):
+        for options, reason, grips in ((dict(blocked=True), "净空", 6),
+                                       (dict(supported=False), "支撑", 6),
+                                       (dict(final=False), "仍明确夹持不稳", 8)):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(PlanError, reason):
+                    self.handoff_trial(**options)
+                self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), grips)
+                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+                self.assertEqual(self.http.grips, {"left": .42, "right": 0.})
 
     def test_right_retreat_replans_after_release_with_left_holding(self):
         retreats = []
@@ -1506,6 +1602,51 @@ class LivePickTest(TestCase):
         self.assertNotIn("stop", dict(self.http.calls))
         self.assertEqual(sum(k == "pose" for k, _ in self.http.calls), 1)
 
+    def test_after_progress_waits_for_speeds_and_discards_unstable_images(self):
+        trial = LivePick(self.http, CAL)
+        with trial.session():
+            obs = trial.get_observation(required=(), timeout_s=6.)
+            trial.move_and_wait("left", EndPose("left_zero", (.13, 0., .1), (0.,)*3), trial.snapshot(obs))
+            read = self.http.readings
+            # 先在采图前超限，再在首组图采集结束时超限。第二组才可用于规划。
+            speeds = iter([-.05, .049, 0., .06, 0., 0., 0.])
+            def feedback():
+                status = read()
+                status["readings"]["left_joints"]["velocity"][4] = next(speeds)
+                return status
+            with patch.object(self.http, "readings", side_effect=feedback), \
+                    patch.object(self.http, "capture", wraps=self.http.capture) as capture, \
+                    patch("grab_and_move.test.pick_console.sleep") as wait:
+                after = trial.get_observation(required=(), timeout_s=6.)
+            self.assertEqual([args[0][0] for args in wait.call_args_list], [.1, .1])
+            self.assertEqual([args[0][0] for args in capture.call_args_list], [2, 2])
+            self.assertEqual(after.capture_seq, 2)
+            self.assertEqual(self.http.pose_count, 1)
+
+    def test_after_progress_velocity_timeout_shares_three_second_deadline(self):
+        trial = LivePick(self.http, CAL)
+        clock = [0.]
+        def wait(delay):
+            self.assertLessEqual(delay, .1)
+            clock[0] += delay
+        read = self.http.readings
+        def feedback():
+            status = read()
+            if clock[0] < 1.:
+                status["job"]["state"] = "running"
+            status["readings"]["right_joints"]["velocity"][0] = -.07
+            return status
+        with self.assertRaisesRegex(RobotTimeout, "等待停稳超时.*right 臂未停稳.*0.0700"), trial.session():
+            obs = trial.get_observation(required=(), timeout_s=6.)
+            trial.move_and_wait("right", EndPose("right_zero", (.13, 0., .1), (0.,)*3), trial.snapshot(obs))
+            with patch.object(self.http, "readings", side_effect=feedback), \
+                    patch("grab_and_move.test.pick_console.monotonic", side_effect=lambda: clock[0]), \
+                    patch("grab_and_move.test.pick_console.sleep", side_effect=wait):
+                trial.get_observation(required=(), timeout_s=6.)
+        self.assertAlmostEqual(clock[0], 3.)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_progress_and_failure_checks(self):
         for state, progress, error, expected in (
             ("running", .999, None, RobotTimeout),
@@ -1659,12 +1800,61 @@ class LivePickTest(TestCase):
                 self.assertEqual(self.http.pose_count, 1)
                 self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
+    def test_mode_conflict_reobserves_same_step_without_blacklisting_target(self):
+        self.side = "left"
+        failure = dict(state="failed", phase="checking_scene", progress=0., error=MODE_READ_PENDING)
+        self.http.pose_failures = {i: failure for i in (3, 4, 5)}
+        self.assertEqual(self.run_trial().arm, "left")
+        stages = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list
+                  if unpack(c.kwargs).get("subtask_number") == 5]
+        self.assertEqual(len(stages), 4)
+        self.assertEqual(len({s["capture_seq"] for s in stages}), 4)
+        for s in stages:
+            self.assertNotIn("rejected_plans", s)
+            self.assertIsNone(s["previous_target"])
+            self.assertEqual(s["subtask_start"], stages[0]["subtask_start"])
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 4)
+
+    def test_mode_conflict_is_bounded_and_checks_post_failure_state(self):
+        failure = dict(state="failed", phase="checking_scene", progress=0., error=MODE_READ_PENDING)
+        for case in ("limit", "moved", "replaced", "stale", "lost", "mode"):
+            with self.subTest(case=case):
+                self.http = Console()
+                self.http.pose_failures = {i: failure for i in range(2, 6)}
+                read = self.http.readings
+                def changed():
+                    s = read()
+                    if self.http.pose_count == 2:
+                        if case == "moved":
+                            s["readings"]["right_pose"]["pose"]["position"]["x"] += .02
+                        if case == "replaced":
+                            s["job"]["id"] = "other"
+                        if case == "stale":
+                            s["reading_times"]["mode"] = s["job"]["finished"]
+                        if case == "lost":
+                            s["readings"]["right_grip"]["position"] = .05
+                        if case == "mode":
+                            s["readings"]["mode"]["mode"] = 0
+                    return s
+                self.http.readings = changed
+                with self.assertRaises((PlanError, RobotError)):
+                    self.run_trial()
+                self.assertEqual(self.http.pose_count, 5 if case == "limit" else 2)
+                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_ambiguous_or_unrelated_failure_never_replans(self):
         for phase, progress, error in [
+            ("command_sent", 0., MODE_READ_PENDING),
+            ("checking_scene", .1, MODE_READ_PENDING),
+            ("checking_scene", 0., MODE_READ_PENDING + " additional fault"),
+            ("checking_scene", 0., MODE_READ_PENDING.replace("GetManipulatorControlMode", "Other")),
             ("planning", 0., "路径不可达"),
             ("planning", 0., "急停，未下发运动"),
             ("command_sent", 0., "触及关节限位，未下发运动"),
             ("planning", .1, "路径不可达，未下发运动"),
+            ("planning", 0., "逆解在奇异点附近不连续"),
+            ("command_sent", 0., "逆解在奇异点附近不连续，未下发运动"),
+            ("planning", .1, "逆解在奇异点附近不连续，未下发运动"),
         ]:
             with self.subTest(phase=phase, progress=progress, error=error):
                 self.http = Console()
