@@ -12,8 +12,9 @@ import sys
 from time import monotonic
 
 from grab_and_move.routes import BaseGoal, ROUTES, Stage, angle, load_standard_route
-from grab_and_move.test.console_replay import ReplayConsole
-from grab_and_move.test.route_recovery import MAX_RECOVERY_ATTEMPTS, RouteRecovery, read_checkpoint, recover_feedback
+from grab_and_move.test.chassis_console import ChassisConsole
+from grab_and_move.test.route_recovery import (MAX_RECOVERY_ATTEMPTS, RouteRecovery, manual_drive_position,
+                                                read_checkpoint, recover_feedback)
 from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import read_ground_error
 from grab_and_move.route_execution import Checkpoint, follow_stages, point, verify_start, wait_period
@@ -268,7 +269,12 @@ def trial_control(console, log):
     log["released"] = True
 
 
-def execute(console, server, log, *, resume=None, auto_localize=False):
+def execute(console, server, log, *, resume=None, auto_localize=False, manual_resume=False):
+    if manual_resume:
+        if resume is None or auto_localize or log["trial"] != "to_tray_2":
+            raise ValueError("人工恢复仅用于已校验的持瓶去程，禁止自动重启定位")
+        # 单次受监督执行。再次中断时退出，不能在此分支自动接管或续跑。
+        return _drive_once(console, server, log, resume, False, None, manual_resume=True)
     if auto_localize and log["trial"] not in ROUTES:
         raise ValueError("仅标准路线可自动恢复定位")
     recovery = RouteRecovery(log)
@@ -298,20 +304,42 @@ def execute(console, server, log, *, resume=None, auto_localize=False):
               f"恢复 {event['attempt']}/{MAX_RECOVERY_ATTEMPTS}，复核通过后继续。", flush=True)
 
 
-def _drive_once(console, server, log, resume, auto_localize, recovery):
+def _verify_stop_channel(console, log):
+    """在新租约下验证独立停车应答，再独立核实里程计和运动标志。"""
+    log["stop_probe_ok"] = False
+    console.stationary()
+    start = monotonic()
+    reply = console._call("stop", {}, timeout_s=.25)
+    elapsed = monotonic() - start
+    log["stop_probe_ms"] = elapsed * 1000
+    flags = [reply[key] for key in ("ok", "success", "is_success") if key in reply]
+    if (elapsed >= .25 or reply.get("errors") or any(flag is not True for flag in flags)
+            or (not flags and reply.get("errors") != [])):
+        raise RobotError("独立停车请求未明确成功，禁止续跑")
+    console.stationary()
+    log["stop_probe_ok"] = True
+    print("独立停车请求应答及里程计停稳检查通过，复核地图断点。", flush=True)
+
+
+def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual_resume=False):
     console.ready()
     console.stationary()
     guard = Guard(console)
     interruption = None
     recover = None
     if log["trial"] in ROUTES:
-        recover = partial(recover_feedback, console, log, recovery=recovery, auto_localize=auto_localize)
+        if not manual_resume:
+            recover = partial(recover_feedback, console, log, recovery=recovery, auto_localize=auto_localize)
         log["map_name"] = load_standard_route(log["trial"]).map_name
     with sdk_transport(console, guard.check, server=server, log=log) as base:
         # Keep these samples separate from motion metrics and never use them to drive.
         precheck = log["precheck"] = {"start": log["start"], "samples": []}
         try:
-            route_probe(console, base, precheck, auto_localize=auto_localize, recovering=bool(recovery.attempts))
+            route_probe(console, base, precheck, auto_localize=auto_localize,
+                        recovering=bool(recovery and recovery.attempts))
+            if manual_resume:
+                resume = manual_drive_position(resume, precheck["samples"])
+                log.update(resume_pose=point(resume.pose), projected_progress_m=resume.progress_m)
             if resume or auto_localize:
                 expected = resume.pose if resume else load_standard_route(log["trial"]).start
                 for sample in precheck["samples"]:
@@ -324,15 +352,17 @@ def _drive_once(console, server, log, resume, auto_localize, recovery):
         except (OSError, RobotError) as exc:
             prefix = "行驶前定位检查失败。" if auto_localize else "接管前定位检查失败，未申请控制权，未发送运动指令。"
             raise RobotError(prefix + str(exc)) from exc
-        if auto_localize:
+        if auto_localize or manual_resume:
             # 持瓶联测还需要为夹持反馈及停车留出时间。
             base.pose_timeout_s = .10
         log.update(stopped=False, released=False)
         with trial_control(console, log):
             try:
+                if manual_resume:
+                    _verify_stop_channel(console, log)
                 with guard:
                     try:
-                        with console.drive_feedback(guard) if auto_localize else nullcontext():
+                        with console.drive_feedback(guard) if auto_localize or manual_resume else nullcontext():
                             follow_stages(base, guard, lambda origin: stages_for(log["trial"], origin),
                                           log=log, recover=recover, resume=resume)
                     except (MapStreamUnavailable, TransientReadError) as exc:
@@ -410,7 +440,7 @@ def run(args, kind):
     # 在任何连接或动作之前确认日志可新建。
     with path.open("x", encoding="utf-8") as f:
         try:
-            console = ReplayConsole(args.server, args.console_port)
+            console = ChassisConsole(args.server, args.console_port)
             if args.check and kind == "console":
                 probe(console, lambda: console.rpc("ChassisController/GetPoseStream", timeout_s=.2), log)
             elif args.check:
@@ -470,7 +500,7 @@ def main(argv=None):
         if not args.server or args.backend or args.trial:
             parser.error("--start-localization 需要 --server，不指定 --backend 或 --trial")
         try:
-            start_localization(ReplayConsole(args.server, args.console_port))
+            start_localization(ChassisConsole(args.server, args.console_port))
         except (RobotError, OSError, ValueError, KeyError) as exc:
             print("定位启动或验证失败，", exc, file=sys.stderr)
             return 1

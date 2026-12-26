@@ -1,5 +1,6 @@
 """Left-arm X1 lip pivot. Positions in left_zero metres, absolute bottle angles in degrees."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from math import atan2, ceil, degrees, radians
 
 import numpy as np
@@ -14,6 +15,39 @@ from .pick_gpt import EndPose
 
 
 UP = np.array([0., 0., 1.])
+PLANE_TOL_M = .002
+LIP_HEIGHT_M = (.005, .15)
+MOUTH_TOL_M = .005
+LIP_TOL_M = .003
+AXIS_TOL_DEG = 2.
+AXIS_PRIOR_TOL_DEG = 15.
+
+
+@dataclass(frozen=True)
+class AlignmentLimits:
+    step_m: float
+    step_deg: float
+    tilt_increase_deg: float
+    total_m: float
+    total_deg: float
+    max_moves: int
+
+
+ALIGNMENT_LIMITS = {
+    "approach": AlignmentLimits(.020, 5., 5., .150, 30., 10),
+    "fine": AlignmentLimits(.010, 2., .5, .050, 6., 6),
+}
+# Leave tracking headroom inside the measured-motion limits above.
+PLAN_LIMITS = {
+    "approach": replace(ALIGNMENT_LIMITS["approach"], step_m=.015, step_deg=3., tilt_increase_deg=3.),
+    "fine": replace(ALIGNMENT_LIMITS["fine"], step_m=.007, step_deg=1., tilt_increase_deg=.3),
+}
+MAX_REPLANS_PER_STAGE = 2
+GAP_MARGIN_M = .004  # 1 mm half slice + 3 mm nominal clearance
+
+
+class BottleClearanceError(RobotError):
+    """Only a future, unsent alignment sample may be replanned."""
 
 
 def check(condition, reason):
@@ -28,8 +62,8 @@ def vector(raw, size=3):
 
 
 def validate_motion(angle_deg, speed_deg_s):
-    if not finite_number(angle_deg) or not 0 <= angle_deg <= 90:
-        raise ValueError("瓶身绝对倾角须在 0–90°")
+    if not finite_number(angle_deg) or not 30 <= angle_deg <= 90:
+        raise ValueError("外部目标倾角须在 30–90°")
     if not finite_number(speed_deg_s) or not 5 <= speed_deg_s <= 20:
         raise ValueError("倾倒和回正角速度须在 5–20°/s")
 
@@ -52,6 +86,10 @@ class Bottle:
     height_m: float
     body_radius_m: float
     cylinder_outer_radius_m: float
+    # Per-hold displacement from the pinch centre to the closest point on the axis.
+    lateral_local_m: tuple[float, float, float] = (0., 0., 0.)
+    # Contiguous from the mouth. Each pair is (end depth, maximum outer radius).
+    upper_sections_m: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self):
         angles = vector(self.upright_rpy_deg)
@@ -61,6 +99,19 @@ class Bottle:
             and .01 < self.grip_to_mouth_m < self.height_m <= .5
             and 0 < self.lip_radius_m <= self.body_radius_m < .1
             and 0 < self.cylinder_outer_radius_m < .1, "请补全并核实瓶身、瓶口和量筒尺寸及直立角")
+        lateral = vector(self.lateral_local_m)
+        check(np.linalg.norm(lateral) < self.body_radius_m and abs(lateral @ self.axis_local) < 1e-7,
+              "夹持偏心超出瓶身或与瓶轴不垂直")
+        check(isinstance(self.upper_sections_m, (list, tuple)), "瓶颈和瓶肩分段须为数组")
+        sections = []
+        start, min_radius = 0., self.lip_radius_m
+        for section in self.upper_sections_m:
+            end, radius = vector(section, 2).tolist()
+            check(start < end < self.height_m and min_radius <= radius <= self.body_radius_m,
+                  "瓶身分段深度须递增且小于瓶高，外半径须从瓶口到瓶身不递减且不超过最大半径")
+            sections.append((end, radius))
+            start, min_radius = end, radius
+        object.__setattr__(self, "upper_sections_m", tuple(sections))
 
     @property
     def axis_local(self):
@@ -69,23 +120,118 @@ class Bottle:
     def geometry(self, pose, tcp_offset):
         rot = rotation(pose)
         axis = rot.apply(self.axis_local)
-        mouth = pose.position_m + rot.apply(tcp_offset) + axis * self.grip_to_mouth_m
+        mouth = pose.position_m + rot.apply(np.add(tcp_offset, self.lateral_local_m)) + axis * self.grip_to_mouth_m
         return mouth, axis
 
     def angle(self, pose):
         n = rotation(pose).apply(self.axis_local)
         return degrees(atan2(np.linalg.norm(n[:2]), n[2]))
 
+    def lip_geometry(self, pose, tcp_offset, upright_xy=(0., -1.)):
+        """Return the lowest lip point and the normal of the vertical rotation plane."""
+        mouth, n = self.geometry(pose, tcp_offset)
+        horizontal = np.linalg.norm(n[:2])
+        if horizontal > 1e-9:
+            direction = np.r_[n[:2]/horizontal, 0.]
+            # Gravity projected onto the plane perpendicular to the bottle axis.
+            radial = direction*n[2] - horizontal*UP
+        else:
+            # All points on a level rim are equally low. Select the pouring side.
+            direction = np.r_[upright_xy, 0.]
+            radial = direction
+        return mouth + self.lip_radius_m*radial, np.cross(UP, direction)
+
+    @property
+    def center_tol_m(self):
+        return min(.003, self.cylinder_outer_radius_m/4)
+
+    def check_alignment(self, lip, normal, rim):
+        relative = lip-rim
+        check(LIP_HEIGHT_M[0] <= relative[2] <= LIP_HEIGHT_M[1], "瓶口最低点高度不合适")
+        check(np.linalg.norm(relative[:2]) <= self.center_tol_m, "瓶口最低点未对准量筒口中心上方")
+        check(abs(relative @ normal) <= PLANE_TOL_M, "量筒轴线偏离瓶子旋转平面")
+
+    def check_lip(self, pose, tcp, observed, aligned_rim=None, upright_xy=(0., -1.)):
+        lip, normal = self.lip_geometry(pose, tcp, upright_xy)
+        check(np.linalg.norm(lip-observed) <= LIP_TOL_M, "视觉下沿与本次夹持几何不一致")
+        if aligned_rim is not None:
+            self.check_alignment(lip, normal, aligned_rim)
+            self.check_alignment(observed, normal, aligned_rim)
+            self.check_gap(*self.geometry(pose, tcp), aligned_rim)
+        return lip, normal
+
+    @cached_property
+    def _slices(self):
+        # Sample both sides of each radius change, even for a section shorter than 2 mm.
+        depths, radii = [], []
+        start = 0.
+        for end, radius in (*self.upper_sections_m, (self.height_m, self.body_radius_m)):
+            samples = np.linspace(start, end, ceil((end-start)/.002)+1)
+            depths.append(samples)
+            radii.append(np.full_like(samples, radius))
+            start = end
+        return np.concatenate(depths), np.concatenate(radii)
+
     def check_gap(self, mouth, axis, rim):
-        # Bound each 2 mm section by a horizontal disk and a Z interval.
-        # Treat the full bottle, including the neck, as wide as its widest part.
-        samples = np.linspace(0, self.height_m, ceil(self.height_m/.002)+1)
-        centers = mouth - samples[:, None]*axis
-        margin = .004  # 1 mm half slice + 3 mm nominal clearance
-        low = centers[:, 2] - self.body_radius_m*np.linalg.norm(axis[:2]) <= rim[2]+margin
-        gap = np.linalg.norm(centers[:, :2]-rim[:2], axis=1) - self.body_radius_m
-        check(not np.any(low & (gap <= self.cylinder_outer_radius_m+margin)),
-              "瓶身包络与量筒净空不足，请调整参考支点或倾角范围")
+        depths, radii = self._slices
+        centers = mouth - depths[:, None]*axis
+        bottom = centers[:, 2] - radii*np.linalg.norm(axis[:2]) - rim[2]
+        distance = np.linalg.norm(centers[:, :2]-rim[:2], axis=1)
+        required = radii + self.cylinder_outer_radius_m + GAP_MARGIN_M
+        blocked = np.flatnonzero((bottom <= GAP_MARGIN_M) & (distance <= required))
+        if blocked.size:
+            i = blocked[0]
+            raise BottleClearanceError(
+                f"瓶身包络与量筒净空不足，沿瓶轴从瓶口向下 {depths[i]*1000:.1f} mm，"
+                f"截面半径 {radii[i]*1000:.1f} mm，截面最低点相对筒口 {bottom[i]*1000:+.1f} mm，"
+                f"截面中心到筒轴水平距离 {distance[i]*1000:.1f} mm"
+                f"（最低点不高于筒口 {GAP_MARGIN_M*1000:g} mm 时须大于 {required[i]*1000:.1f} mm）")
+
+
+class GripFit:
+    """One hold, in the gripper frame. Never average world coordinates across moves."""
+
+    def __init__(self, prior: Bottle):
+        self.prior = prior
+        self.samples = []
+
+    def _bottle(self, offset, axis):
+        axis = axis / np.linalg.norm(axis)
+        distance = float(offset @ axis)
+        lateral = offset - distance*axis
+        # Only the upright axis is observable on a round bottle. Preserve the prior
+        # heading by applying the shortest correction that brings this axis to +Z.
+        prior = Rotation.from_euler("xyz", self.prior.upright_rpy_deg, degrees=True)
+        correction, _ = Rotation.align_vectors(UP, prior.apply(axis))
+        upright = (correction*prior).as_euler("xyz", degrees=True)
+        return replace(self.prior, upright_rpy_deg=tuple(upright.tolist()), grip_to_mouth_m=distance,
+                       lateral_local_m=tuple(lateral.tolist()))
+
+    def check_sample(self, pose, tcp, *, mouth_m, axis, lip_m=None, aligned_rim=None):
+        inv = rotation(pose).inv()
+        offset = inv.apply(vector(mouth_m)-pose.position_m) - tcp
+        n = inv.apply(vector(axis))
+        check(abs(np.linalg.norm(n)-1) < .01, "视觉瓶轴须为从瓶底指向瓶口的单位向量")
+        n /= np.linalg.norm(n)
+        check(n @ self.prior.axis_local >= np.cos(radians(AXIS_PRIOR_TOL_DEG)), "瓶轴与直立先验偏差过大")
+        sample = self._bottle(offset, n)
+        check(sample.angle(pose) <= 90.000001, "观测瓶身超过水平")
+        for old_offset, old_axis in self.samples:
+            check(np.linalg.norm(offset-old_offset) <= MOUTH_TOL_M, "多帧夹持位置不一致，疑似滑移")
+            check(n @ old_axis >= np.cos(radians(AXIS_TOL_DEG)), "多帧夹持瓶轴不一致")
+        if lip_m is not None:
+            sample.check_lip(pose, tcp, vector(lip_m), aligned_rim)
+        return offset, n
+
+    def observe(self, pose, tcp, *, mouth_m, axis, lip_m=None, aligned_rim=None):
+        offset, n = self.check_sample(pose, tcp, mouth_m=mouth_m, axis=axis, lip_m=lip_m, aligned_rim=aligned_rim)
+        samples = self.samples + [(offset, n)]
+        mean_offset, mean_axis = np.mean(samples, axis=0)
+        fitted = self._bottle(mean_offset, mean_axis)
+        if lip_m is not None:
+            fitted.check_lip(pose, tcp, vector(lip_m), aligned_rim)
+        self.samples = samples
+        return fitted
 
 
 @dataclass(frozen=True)
@@ -105,34 +251,20 @@ class Pivot:
         check(abs(np.linalg.norm(direction)-1) < .01, "倾倒方向须为水平单位向量")
         direction /= np.linalg.norm(direction)
         check(direction[1] < -.7, "左臂应从量筒左侧向右倾倒")
-        mouth, n = bottle.geometry(pose, tcp)
-        check(np.linalg.norm(mouth-vector(mouth_m)) <= .005, "视觉瓶口与夹持标定不一致")
+        mouth, _ = bottle.geometry(pose, tcp)
+        check(np.linalg.norm(mouth-vector(mouth_m)) <= MOUTH_TOL_M, "视觉瓶口与本次夹持估计不一致")
         angle = bottle.angle(pose)
         check(angle <= 90.000001, "起始倾角超出范围")
-        if angle > .1:
-            # Keep the actual bottle in its vertical tilt plane. GPT picks the
-            # pouring side, the measured axis refines its azimuth.
-            measured = np.r_[n[:2]/np.linalg.norm(n[:2]), 0.]
-            check(measured @ direction >= np.cos(radians(5)), "倾倒平面与瓶轴不一致")
-            direction = measured
-        axis = np.cross(UP, direction)
+        point, axis = bottle.check_lip(pose, tcp, proposed, rim, direction[:2])
+        check(np.cross(axis, UP) @ direction >= np.cos(radians(5)), "倾倒平面与瓶轴不一致")
         upright = Rotation.from_rotvec(-axis*radians(angle))*rotation(pose)
-        if angle <= .1:
-            upright = Rotation.align_vectors([UP], [n])[0]*rotation(pose)
-        # At zero tilt this radial vector points toward the receiving vessel.
-        # At positive tilt it is the normalized projection of gravity onto the lip plane.
-        local = tcp + bottle.axis_local*bottle.grip_to_mouth_m + upright.inv().apply(direction)*bottle.lip_radius_m
-        point = pose.position_m + rotation(pose).apply(local)
-        check(np.linalg.norm(proposed-point) <= .003, "GPT 支点与实测下沿偏差超过 3 mm，需重新对准")
-        relative = point-rim
-        check(.005 <= relative[2] <= .15 and abs(relative @ axis) <= .01 and
-              -.03 <= relative @ direction + bottle.cylinder_outer_radius_m <= .015,
-              "支点不在量筒左边沿上方的允许区域")
-        bottle.check_gap(mouth, n, rim)
+        local = rotation(pose).inv().apply(point-pose.position_m)
         return cls(bottle, tcp, rim, point, axis, upright, local)
 
     def pose_at(self, angle_deg):
-        validate_motion(angle_deg, 5)
+        # Measured starts and interpolated poses can be below the minimum command.
+        if not finite_number(angle_deg) or not 0 <= angle_deg <= 90:
+            raise ValueError("几何倾角须在 0–90°")
         rot = Rotation.from_rotvec(self.axis*radians(angle_deg))*self.upright
         return make_pose(self.point-rot.apply(self.lip_local), rot)
 

@@ -27,6 +27,8 @@ class LivePrepareTests(ConsoleCase):
         with patch.object(live_prepare, "prepare_pour_pose", wraps=live_prepare.prepare_pour_pose) as action:
             self.assertEqual(self.run_cli("--execute-held", "left"), 0, self.output.getvalue())
         action.assert_called_once()
+        self.assertTrue(action.call_args.kwargs["wait_for_success"])
+        self.assertEqual(self.job["state"], "succeeded")
         self.assertTrue(all(call.args == ("offline", 8088) for call in self.http.call_args_list))
         self.assertEqual([j["side"] for j in self.jobs], ["left", "right"])
         self.assertIn("持物标志未知", self.output.getvalue())

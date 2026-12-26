@@ -40,6 +40,10 @@ class PosePlanRejected(RobotError):
         self.start = start
 
 
+class ModeReadConflict(RobotError):
+    """控制台场景检查读模式冲突，已核实运动未开始、任务未替换且模式已刷新。"""
+
+
 class LiftGripLost(RobotError):
     """抬升中开度过小。先停止并核实支撑，不能把这次运动当作未下发。"""
 
@@ -140,6 +144,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
     check_tray = task.action in ("grasp", "tray_down", "above_tray", "tray_retreat")
     start, previous = current, None
     rejections = [rejected] if rejected is not None else []
+    mode_retries = 0
     for turn in range(max_rounds+1):
         verify(current)
         if task.action == "lift":
@@ -148,7 +153,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         elif descending:
             if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
                 break
-        elif previous is not None and not rejections:
+        elif previous is not None and not rejections and not mode_retries:
             result = checker(CheckContext(detection, task, start, current,
                                           previous.target, previous.is_final_step))
             if not devices.confirms_observation(current.observation.observation_id):
@@ -176,6 +181,14 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                 if reason:
                     raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
             console.move_and_wait(arm, target, current)
+        except ModeReadConflict as exc:
+            if mode_retries >= 3 or turn+1 >= max_rounds:
+                raise PlanError(f"控制模式读取冲突，已重试 {mode_retries} 次，停止当前子任务") from exc
+            mode_retries += 1
+            print(f"控制模式读取冲突，复核通过。重采四图重新规划，恢复 {mode_retries}/3。", flush=True)
+            # 此次目标没有执行，也不是不可达目标。保留此前成功的路点和几何拒绝记录。
+            current = capture(current)
+            continue
         except PosePlanRejected as exc:
             if turn+1 >= max_rounds:
                 raise PlanError(f"子任务已达规划轮数上限，最后一次拒绝原因为 {exc}") from exc
@@ -183,6 +196,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                                            target, str(exc)))
             current = capture(current)
             continue
+        mode_retries = 0
         rejections.clear()
         current = capture(current)
         if check_tray:
@@ -311,7 +325,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                 verify(current)
                 if task.action == "close_empty":
                     quality = inspect()
-                    if not quality.acceptable:
+                    if quality.needs_regrasp:
                         # 保留首帧的右侧瓶位。只切换后续动作，不重选标定或重跑托盘抓取。
                         handoff = quality
                         tasks = TABLE_REGRASP_TASK
@@ -367,8 +381,8 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
 
         if holding != {"left"}:
             raise PlanError("最终持瓶臂未确认")
-        if handoff is not None and not inspect().acceptable:
-            raise PlanError("桌面重抓后夹持仍不合格，保持夹持，不进入移动准备")
+        if handoff is not None and inspect().needs_regrasp:
+            raise PlanError("桌面重抓后仍明确夹持不稳，保持夹持，不进入移动准备")
         opening = current.observation.state.grippers["left"].opening_rad
         return HeldBottle(session, color, "left", original_bottom_odom_m=None,
                           opening_rad=opening, initial_detection=initial_detection, handoff_quality=quality)

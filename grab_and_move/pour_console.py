@@ -106,6 +106,11 @@ class PourConsole:
                         pending.append(key)
                 if not pending:
                     return status
+                # 只缺一类反馈时直接唤醒对应页面，同时缺两类时沿用上面的交替轮询。
+                if pending == ["lift"]:
+                    lift = True
+                elif all(key.endswith(("_grip", "_joints")) for key in pending):
+                    lift = False
                 if expired:
                     missing = [key for key in pending if key in required]
                     if missing:

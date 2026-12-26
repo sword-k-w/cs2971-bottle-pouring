@@ -11,12 +11,12 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from grab_and_move.test import live_compare as live
-from grab_and_move.test.console_replay import ReplayConsole
+from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.test.simulate_tracking import advance
 from robot.errors import RobotError, TransientReadError
 
 
-class Rig(live.ReplayConsole):
+class Rig(live.ChassisConsole):
     def __init__(self):
         super().__init__("offline")
         self.now = 100.
@@ -28,7 +28,7 @@ class Rig(live.ReplayConsole):
     def sleep(self, seconds):
         self.now += seconds
 
-    def stationary(self):
+    def stationary(self, *, for_drive=True):
         if self.enabled:
             raise RobotError("控制台不就绪")
         if self.motion_flags()[0]:
@@ -93,7 +93,7 @@ class LiveCompareTests(TestCase):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.errors = self.enterContext(redirect_stderr(StringIO()))
-        self.connect = self.enterContext(patch.object(live, "ReplayConsole", return_value=r))
+        self.connect = self.enterContext(patch.object(live, "ChassisConsole", return_value=r))
         self.enterContext(patch.object(live, "monotonic", lambda: r.now))
         self.enterContext(patch("grab_and_move.route_execution.monotonic", lambda: r.now))
         self.enterContext(patch("grab_and_move.route_execution.sleep", r.sleep))
@@ -201,7 +201,7 @@ class LiveCompareTests(TestCase):
         with patch("grab_and_move.pour_console.HTTPConnection") as http:
             http.return_value.getresponse.side_effect = TimeoutError("timed out")
             with self.assertRaisesRegex(TimeoutError, "Navigation/GetMapList.*3 秒"):
-                ReplayConsole("offline").rpc("Navigation/GetMapList", timeout_s=3.)
+                ChassisConsole("offline").rpc("Navigation/GetMapList", timeout_s=3.)
 
     def test_localization_needs_fresh_pose_even_after_success_reply(self):
         self.rig.stale = True
@@ -302,7 +302,7 @@ class LiveCompareTests(TestCase):
     def test_502_is_transient_only_for_read_requests(self):
         with patch("grab_and_move.pour_console.HTTPConnection") as http:
             http.return_value.getresponse.return_value.status = 502
-            c = ReplayConsole("offline")
+            c = ChassisConsole("offline")
             with self.assertRaisesRegex(TransientReadError, "RobotStatus/GetRobotStatus HTTP 502"):
                 c.motion_flags()
             for name in ("drive", "control/heartbeat", "control/acquire", "stop"):

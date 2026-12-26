@@ -14,7 +14,9 @@ from .pour_console import JointJobConflict, PourConsole
 
 POUR_POSE_DEG: dict[Arm, JointPositions] = {
     "left": (-3.9, 125.7, -73.7, -58.8, 0.2, 22.9),
-    "right": (27.7, 114.5, -107.5, 17.5, 0.6, 0.5),
+    # Measured with the right wrist observing the two rims (calibration/pour).
+    "right": (25.323117593119033, 119.60644783932808, -116.68416506331647,
+              21.649295442352575, 16.57850836102175, -6.436879556846737),
 }
 JOINT_SPEED_DEG_S = 5.0
 _JOB_MARGIN_S = 10.

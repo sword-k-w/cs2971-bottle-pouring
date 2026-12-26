@@ -3,6 +3,7 @@
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from math import radians
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from grab_and_move import load_standard_route
 from grab_and_move.test import live_round_trip as trip
 from grab_and_move.test.test_live_compare import Rig
+from robot.errors import RobotError, RobotTimeout
 
 
 class RoundTripRig(Rig):
@@ -22,6 +24,8 @@ class RoundTripRig(Rig):
         self.angles = {"left": [0.] * 6, "right": [0.] * 6}
         self.jobs = []
         self.job = {}
+        self.components = dict.fromkeys(("body", "left_gripper", "right_gripper", "head",
+                                         "chassis", "left_arm", "right_arm"), "ok")
         self.stuck = False
 
     def _call(self, path, body=None, *, timeout_s=1.):
@@ -47,7 +51,8 @@ class RoundTripRig(Rig):
             else:
                 side = cmd.get("side") or cmd["sides"][0]
                 self.angles[side] = [.3] * 6 if self.stuck else cmd["targets"][0]
-        health = dict(health=dict(active_error_count=0), safety=dict(emergency_stop_active=False),
+        health = dict(health=dict(active_error_count=0), energy=dict(has_power_fault=False),
+                      safety=dict(emergency_stop_active=False, fault_alerts=[], component_health=self.components.copy()),
                       motion=dict(is_moving=False, is_navigating=False),
                       execution=dict(is_holding_object=False))
         readings = dict(health=health, mode=dict(mode=1), lift=dict(position=self.height),
@@ -64,7 +69,7 @@ class RoundTripTests(TestCase):
         self.output = StringIO()
         self.enterContext(redirect_stdout(self.output))
         self.enterContext(redirect_stderr(self.output))
-        self.connect = self.enterContext(patch.object(trip, "ReplayConsole", return_value=r))
+        self.connect = self.enterContext(patch.object(trip, "ChassisConsole", return_value=r))
         for module in ("move_pose", "prepare_pour", "pour_console", "route_execution",
                        "test.live_round_trip", "test.live_compare"):
             self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: r.now))
@@ -116,6 +121,33 @@ class RoundTripTests(TestCase):
         self.assertEqual(self.cli(), 1)
         self.assertIn("关节偏差", self.log()["error"])
         self.assertFalse(self.rig.commands)
+
+    def test_cancelled_pour_handover_requires_complete_progress_and_fresh_measured_pose(self):
+        r = self.rig
+        r.angles = {side: list(map(radians, goals)) for side, goals in trip.POUR_POSE_DEG.items()}
+        r.job = dict(kind="joints", state="cancelled", progress=1., finished=r.now)
+        r.components["body"] = "error"
+        with patch("builtins.input", return_value="verified") as ask:
+            pose = trip.check_pose(r, targets=trip.POUR_POSE_DEG, height=.40)
+        ask.assert_called_once()
+        self.assertEqual(pose["job_state"], "cancelled")
+        self.assertLess(pose["max_error_deg"], .001)
+        with patch("builtins.input", return_value="no"), self.assertRaisesRegex(RobotError, "verified"):
+            trip.check_pose(r, targets=trip.POUR_POSE_DEG)
+        r.components["body"] = "ok"
+        for change in [dict(progress=.99), dict(error="halt"), dict(state="failed"),
+                       dict(kind="lift"), dict(finished=None), dict(progress=True)]:
+            with self.subTest(change=change), patch.dict(r.job, change), self.assertRaises(RobotError):
+                trip.check_pose(r, targets=trip.POUR_POSE_DEG)
+        with patch.dict(r.job, finished=r.now+10.), self.assertRaises(RobotTimeout):
+            trip.check_pose(r, targets=trip.POUR_POSE_DEG)
+        r.angles["right"][2] += radians(3.1)
+        with self.assertRaises(RobotTimeout):
+            trip.check_pose(r, targets=trip.POUR_POSE_DEG)
+        r.angles = {side: [0.] * 6 for side in trip.HOME_DEG}
+        with self.assertRaisesRegex(RobotError, "cancelled"):
+            trip.check_pose(r, targets=trip.HOME_DEG)
+        self.assertNotIn("control/acquire", r.calls)
 
     def test_interrupted_outbound_never_lowers_or_returns(self):
         self.rig.interrupt = True

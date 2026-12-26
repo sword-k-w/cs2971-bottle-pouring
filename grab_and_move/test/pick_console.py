@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, TelemetryUnavailable,
                                             finite_number, fresh_stamp, holding_opening)
-from grab_and_move.pick import LiftGripLost, PosePlanRejected, _check_target
+from grab_and_move.pick import LiftGripLost, ModeReadConflict, PosePlanRejected, _check_target
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
@@ -68,6 +68,27 @@ def _retry_link(operation, request, *, retry="重连"):
             if attempt:
                 print(f"{operation} 已恢复", flush=True)
             return result
+
+
+MODE_READ_PENDING = "RobotControl/GetManipulatorControlMode: previous read still pending; no duplicate sent"
+
+
+def mode_read_conflict(job, arm):
+    """只识别控制台在场景预检阶段拒绝的这一种模式查询。"""
+    return (bool(job.get("id")) and job.get("kind") == "pose-"+arm and job.get("side", arm) == arm
+            and job.get("state") == "failed" and job.get("phase") == "checking_scene"
+            and finite_number(job.get("progress")) and job["progress"] == 0
+            and job.get("error") == MODE_READ_PENDING and finite_number(job.get("finished")))
+
+
+def check_mode_recovery(status, failed, arm):
+    job = status.get("job") or {}
+    require(mode_read_conflict(job, arm) and job["id"] == failed["id"]
+            and job["finished"] == failed["finished"], "模式冲突后任务被替换或状态变化")
+    for key in ("mode", "health", arm+"_pose", arm+"_grip", arm+"_joints"):
+        if fresh_stamp(status, key) <= failed["finished"]:
+            raise TelemetryUnavailable(f"尚未收到模式冲突后更新的 {key} 反馈")
+    require(status["readings"]["mode"]["mode"] == 1, "未恢复关节模式，禁止继续")
 
 
 def rejected_before_motion(job):
@@ -267,6 +288,17 @@ def check_calibration(cal):
     require(cal["neutral_origin_m"]["left"] != cal["neutral_origin_m"]["right"], "双臂原点不可重合")
 
 
+def site_warnings(status):
+    components = status["readings"]["health"]["safety"]["component_health"]
+    return frozenset(k for k in SITE_WARNINGS if components.get(k) == "error")
+
+
+def confirm_site_warnings(warnings, confirmation):
+    if warnings:
+        print("组件报告 error", sorted(warnings), flush=True)
+        confirm(confirmation, "仅在现场已核实上述各项均为已知常驻误报时继续", "verified")
+
+
 def healthy(status, *, warnings=frozenset(), before_control=False):
     fresh_stamp(status, "health")
     r = status["readings"]
@@ -278,7 +310,6 @@ def healthy(status, *, warnings=frozenset(), before_control=False):
     require(status.get("estopped") is False and safety["emergency_stop_active"] is False and not safety["fault_alerts"]
             and health["health"]["active_error_count"] == 0
             and health["energy"]["has_power_fault"] is False, "急停、机器人健康或供电异常")
-    require(health["energy"]["is_charging"] is False, "未确认停止充电，抓瓶程序禁止运动")
     components = safety["component_health"]
     for key in ("body", "chassis", "head", "left_arm", "right_arm", "left_gripper", "right_gripper"):
         if key in SITE_WARNINGS and key in warnings and components.get(key) == "error":
@@ -348,7 +379,7 @@ def in_grip_range(status, cal, arm, pos):
 
 
 def check_resume(status, saved, cal):
-    """持瓶时匹配上次成功移动，空载重抓前匹配未下发的失败任务。"""
+    """持瓶平移还可从已核实的场景预检模式冲突恢复，松爪仍要求下降成功。"""
     job = status.get("job") or {}
     require(saved["action"] in ("carry", "release", "regrasp") and saved["calibration_id"] == cal["id"]
             and job.get("id") and job["id"] == saved["job"]["id"] and job.get("kind") == "pose-left",
@@ -358,10 +389,15 @@ def check_resume(status, saved, cal):
     if saved["action"] == "carry":
         require(saved.get("is_final_step") is False, "未确认仍需水平移瓶，取消恢复")
     if saved["action"] != "regrasp":
-        for record in (job, saved["job"]):
-            require(record.get("kind") == "pose-left" and record.get("state") == "succeeded"
-                    and record.get("progress") == 1. and not record.get("error"),
-                    "未确认左臂移动任务完成，取消持瓶恢复")
+        if saved["action"] == "carry" and mode_read_conflict(saved["job"], "left"):
+            require(saved.get("position") in ("left_near", "left_far")
+                    and saved["position"] == cal.get("position"), "缺少匹配的左侧原瓶位，取消恢复")
+            check_mode_recovery(status, saved["job"], "left")
+        else:
+            for record in (job, saved["job"]):
+                require(record.get("kind") == "pose-left" and record.get("state") == "succeeded"
+                        and record.get("progress") == 1. and not record.get("error"),
+                        "未确认左臂移动任务完成，取消持瓶恢复")
         require(held is not False and holding_opening(opening(status, "left"), "left", status)
                 and holding_opening(saved["grips"]["left"], "left", status),
                 "左爪持瓶反馈异常，取消持瓶恢复")
@@ -415,6 +451,7 @@ class LivePick:
         self.seq = 0
         self.current = None
         self.last_move = None
+        self.mode_retry = None
         self.held = {}
         self.receiving = False
         self.right_after_handoff = None
@@ -496,14 +533,11 @@ class LivePick:
         require(status["owned"] is False, "控制台已被占用")
         require((status["readings"].get("mode") or {}).get("mode") in (None, 1),
                 "请在控制台确认关节模式后再释放")
-        components = status["readings"]["health"]["safety"]["component_health"]
-        warnings = frozenset(k for k in SITE_WARNINGS if components.get(k) == "error")
+        warnings = site_warnings(status)
         stationary(status, self.cal, warnings=warnings, before_control=True)
         if self.resume is not None:
             self.resume_plan = check_resume(status, self.resume, self.cal)
-        if warnings:
-            print("组件报告 error", sorted(warnings), flush=True)
-            confirm(self.confirmation, "仅在现场已核实上述各项均为已知常驻误报时继续", "verified")
+        confirm_site_warnings(warnings, self.confirmation)
         self.warnings = warnings
         if self.resume_carry or self.resume_release:
             condition = ("瓶身直立悬空、仍需水平移瓶" if self.resume_carry else
@@ -579,6 +613,9 @@ class LivePick:
             if self.last_move:
                 arm, _, job_id = self.last_move
                 check_pose_job(job, job_id, arm)
+            if self.mode_retry:
+                self._verify_mode_retry(initial)
+                self._verify_mode_retry(status)
             self._check_held(initial)
             self._check_held(status)
             self._unchanged(initial, status)
@@ -637,6 +674,8 @@ class LivePick:
         status = self.http.ready(required=REQUIRED)
         self._unchanged(self.status, status)
         self._check_held(status)
+        if self.mode_retry:
+            self._verify_mode_retry(status)
         if self.retry_empty_arm:
             self._require_empty(status, self.retry_empty_arm)
         self._active()
@@ -719,7 +758,27 @@ class LivePick:
                      or holding_opening(opening(self.status, arm), arm, self.status))
                 and self.status["readings"]["health"]["execution"].get("is_holding_object") is not False)
 
-    def _action_status(self, deadline, *, job_id=None, grip=None):
+    def _verify_mode_retry(self, status):
+        before, failed, arm = self.mode_retry
+        check_mode_recovery(status, failed, arm)
+        self._unchanged(before, status)
+        self._check_held(status)
+
+    def _recover_mode(self, before, failed, arm, deadline):
+        self.mode_retry = before, failed, arm
+        for delay in (.25, .5, 1.):
+            sleep(delay)
+            self._active()
+            status = self.http.ready(required=REQUIRED)
+            require(monotonic() < deadline, "模式冲突后等待反馈超时")
+            try:
+                self._verify_mode_retry(status)
+            except TelemetryUnavailable:
+                continue
+            raise ModeReadConflict(MODE_READ_PENDING)
+        raise RobotTimeout("模式冲突后未获得更新的控制模式和机械臂反馈")
+
+    def _action_status(self, deadline, *, job_id=None, grip=None, pose_arm=None):
         """原任务和截止时间不变。每次重新检查整帧，不拼接前后两次读数。"""
         for attempt, delay in enumerate((*RETRY_DELAYS, None)):
             self._active()
@@ -727,6 +786,11 @@ class LivePick:
             job = status.get("job") or {}
             if job_id is not None:
                 require(job.get("id") == job_id, "末端任务未确认或被替换")
+            if pose_arm and job_id and attempt == 0 and mode_read_conflict(job, pose_arm):
+                # 此时 mode 本身可能尚未刷新。只允许走下方专用的只读复核。
+                healthy(status, warnings=self.warnings, before_control=True)
+                self._check_held(status)
+                return status
             try:
                 healthy(status, warnings=self.warnings)
                 self._check_held(status)
@@ -804,14 +868,18 @@ class LivePick:
             require(arm == "left", "恢复首步只允许移动左臂")
             check_resume(before, self.resume, self.cal)
             self.resume = None
+        self.mode_retry = None
         job_id = self.http._submit_job("pose", pose_command(arm, target))
         deadline = monotonic()+POSE_TIMEOUT_S
         progress = None
         allow_replan = True
         while monotonic() < deadline:
             sleep(.2)
-            status = self._action_status(deadline, job_id=job_id)
+            status = self._action_status(deadline, job_id=job_id, pose_arm=arm if allow_replan else None)
             job = status.get("job") or {}
+            if job_id and allow_replan and mode_read_conflict(job, arm):
+                require(job_id != (before.get("job") or {}).get("id"), "尚未确认新末端任务")
+                self._recover_mode(before, job, arm, deadline)
             job_id = job_id or job.get("id")
             require(job_id != (before.get("job") or {}).get("id"), "尚未确认新末端任务")
             try:

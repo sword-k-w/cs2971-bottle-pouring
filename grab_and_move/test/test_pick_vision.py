@@ -235,8 +235,8 @@ class VisionTest(TestCase):
         self.console.stop.assert_called_once()
 
     def test_invalid_grip_inspection_never_starts_table_motion(self):
-        for change in (dict(capture_seq=1), dict(secure=False), dict(secure=None),
-                       dict(middle="true"), dict(parallel=1), dict(parallel=None), dict(extra=True)):
+        for change in (dict(capture_seq=1), dict(secure=0), dict(secure="false"),
+                       dict(middle="true"), dict(parallel=1), dict(extra=True)):
             with self.subTest(change=change):
                 self.setUp()
 

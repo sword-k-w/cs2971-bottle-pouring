@@ -4,7 +4,7 @@ import json
 from math import isfinite, radians
 from time import monotonic, sleep
 
-from grab_and_move.console_feedback import RETRY_DELAYS
+from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
 from grab_and_move.route_execution import Checkpoint, point, stationary, verify_end, verify_start
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.tracking import pose_error, track_drive
@@ -93,14 +93,65 @@ def _pose(row):
 def read_checkpoint(path, server, trial):
     """只接受已停稳并释放的同机同向只读故障。目标和速度永远从当前路线重新计算。"""
     data = json.loads(path.read_text(encoding="utf-8"))
+    if data["trial_error"] not in ("RobotError 控制台 rpc HTTP 502", "RobotError 只读重连超限，保持停车并退出"):
+        raise ValueError("仅允许从已识别的只读通信故障续跑")
+    return _route_checkpoint(data, server, trial)
+
+
+def read_drive_checkpoint(path, server):
+    """只解析原始持瓶去程的看门狗故障记录，不能作为自动恢复授权。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    route = load_standard_route("to_tray_2")
+    steps = data["steps"]
+    expected = {"outbound": ["pick", "prepare", "to_tray_2"], "carry": ["to_tray_2"]}
+    if (data["server"] != server or data["backend"] != "sdk" or data["ok"] is not False
+            or data["map_name"] != route.map_name or data.get("resume_drive")
+            or [s["trial"] for s in steps] != expected.get(data["direction"])
+            or not all(s["ok"] is True for s in steps[:-1])):
+        raise ValueError("需要同机、同地图、在底盘移动中断的原始持瓶去程日志")
+    drive = steps[-1]
+    if (drive["map_name"] != route.map_name or drive["trial_error"] != data["error"]
+            or drive["trial_error"] != "StopUnconfirmed 独立停车请求失败，立即现场急停"):
+        raise ValueError("该入口仅用于独立停车请求失败后已复核停稳的去程")
+    opening = data["left_opening_rad"]
+    if not holding_opening(opening, "left"):
+        raise ValueError("缺少有效的原始持瓶开度")
+    checkpoint = _route_checkpoint(drive, server, route.name)
+    last = drive["samples"][-1]
+    if (not all(finite_number(last[k]) for k in ("v", "w", "write_ms"))
+            or not 0 <= last["v"] <= .05 or abs(last["w"]) > .12 + 1e-12 or last["write_ms"] < 0):
+        raise ValueError("断点指令或应答无效")
+    return checkpoint, opening, data.get("color")
+
+
+def manual_drive_position(checkpoint, samples):
+    """冷启动只允许在原阶段内核对小幅停车位移，绝不向下一阶段跳转。"""
+    stage = load_standard_route("to_tray_2").stages[checkpoint.stage-1]
+    if len(samples) != 3:
+        raise RobotError("需要三帧有效的地图位姿")
+    for row in samples:
+        pose = _pose(row["pose"])
+        progress = checkpoint.progress_m
+        if stage.kind == "DRIVE":
+            _, progress = track_drive(pose, stage, progress)
+            advance = progress - checkpoint.progress_m
+            delta = pose.relative_to(checkpoint.pose)
+            # 只抵消沿原路线前行的部分。横向、后退及航向仍按断点容差检查。
+            if advance > .05 or pose.distance(checkpoint.pose) > .05:
+                raise RobotError("停车位移超过 5 cm，不能从原断点恢复")
+            verify_start(delta, BaseGoal(advance, 0., 0.))
+        else:
+            verify_start(pose, checkpoint.pose)
+    return Checkpoint(checkpoint.stage, pose, progress)
+
+
+def _route_checkpoint(data, server, trial):
     route = load_standard_route(trial)
     if (data["server"] != server or data["backend"] != "sdk" or data["trial"] != trial
             or data["ok"] is not False or data["stopped"] is not True or data["released"] is not True
             or data.get("release_error") or data.get("recheck_error")
             or data.get("resume_from") or data.get("map_name", route.map_name) != route.map_name):
         raise ValueError("日志与本次路线、机器人或停稳释放条件不匹配")
-    if data["trial_error"] not in ("RobotError 控制台 rpc HTTP 502", "RobotError 只读重连超限，保持停车并退出"):
-        raise ValueError("仅允许从已识别的只读通信故障续跑")
     if not data["samples"]:
         raise ValueError("没有运动记录")
     last = data["samples"][-1]

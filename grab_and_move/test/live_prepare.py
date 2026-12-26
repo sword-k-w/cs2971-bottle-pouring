@@ -44,8 +44,9 @@ def main(argv=None) -> int:
         mode = f"人工持瓶（{args.execute_held}）" if args.execute_held else "空爪"
         print(f"{mode}真机测试。先左臂再右臂，各 5°/s，不自动回原位。", flush=True)
         _report(console.ready())
-        prepare_pour_pose(console, held=args.execute_held, empty_grippers_confirmed=args.execute_empty)
-        print("双臂控制台任务进度均已达到 100%，未验证实际到位精度。")
+        prepare_pour_pose(console, held=args.execute_held, empty_grippers_confirmed=args.execute_empty,
+                          wait_for_success=True)
+        print("双臂控制台任务进度均已达到 100%，均已确认 succeeded。到位精度由交接时复核。")
         return 0
     except KeyboardInterrupt:
         print("测试中断，请现场确认机器人已停稳。", file=sys.stderr)

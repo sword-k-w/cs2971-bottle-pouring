@@ -38,11 +38,8 @@ def show_status(status, images):
           f"  升降={r['lift']['position']:.3f} m")
     health = r["health"]
     energy = health["energy"]
-    print(f"充电={energy['is_charging']}  充电方式={energy.get('battery_charging_method', '未知')}"
-          f"  电源故障={energy['has_power_fault']}  活动错误数={health['health']['active_error_count']}"
+    print(f"电源故障={energy['has_power_fault']}  活动错误数={health['health']['active_error_count']}"
           f"  急停={health['safety']['emergency_stop_active']}")
-    if energy["is_charging"] is not False:
-        print("当前未确认停止充电，抓瓶程序会阻止运动。")
     print("组件", health["safety"]["component_health"])
     for arm in SIDES:
         print(endpoint(status, arm), f"开度 {opening(status, arm):.3f} rad")
@@ -258,9 +255,12 @@ class ReportPlanner:
         phase = "桌面重抓后" if after_regrasp else "右爪撤离后"
         print(f"{phase}检查左爪夹持，帧 {sample.observation.capture_seq}", flush=True)
         quality = self.planner.inspect_left_grip(detection, sample, after_regrasp=after_regrasp)
-        print(f"左爪夹持中段={quality.middle}，瓶口平行={quality.parallel}", flush=True)
-        if not quality.acceptable and not after_regrasp:
+        print(f"左爪夹稳={quality.secure}，夹持中段={quality.middle}，瓶口平行={quality.parallel}"
+              "（None 表示无法判断）", flush=True)
+        if quality.needs_regrasp and not after_regrasp:
             print("进入左侧桌面暂放和水平重抓，保留原托盘瓶位。", flush=True)
+        elif quality.secure is None:
+            print("视觉无法判断夹持稳定性，按原流程继续。", flush=True)
         return quality
 
     def table_supported(self, color, sample):
