@@ -57,11 +57,34 @@ def build_bindings(task, progress):
 | --- | --- |
 | `pinch_pose(side, q, lift_m)` | 返回夹持中心位置和 xyzw 四元数，坐标系为 `chassis_base_link` |
 | `ik(side, pose, seed)` | 返回六个关节目标角，单位为弧度 |
-| `grasp_factory(devices)` | 返回本阶段的 `GraspAdapter` |
+| `grasp_factory(devices)` | 返回本阶段的 `GraspController`，可直接使用 `GraspAdapter` |
 | `hold_factory(view, ready)` | 返回暂停期间的 `HoldMonitor` |
 | `reset_factory(devices, ready)` | 返回归位阶段的 `ResetController` |
 
 各工厂签名见 [live 装配](../controller/adapters/live.py)。现场模块缺失或返回的对象不符合约定时，入口会在连接前退出，不会回退到示例工厂。
+
+### 在同一任务中保留原瓶位
+
+使用 `pick_bottle` 的现场模块可在每次 `build_bindings` 中创建一个 [BottleTransfer](../controller/adapters/bottle_transfer.py)，将它的两个工厂配对使用。以下两个现场类分别负责抓取转运和返程放回，仍由现场模块提供。
+
+```python
+from controller.adapters.bottle_transfer import BottleTransfer
+from controller.live_runner import LiveBindings
+
+def build_bindings(task, progress):
+    transfer = BottleTransfer(SiteGraspBackend, SiteReset)
+    return LiveBindings(
+        pinch_pose=pinch_pose, ik=solve_ik,
+        grasp_factory=transfer.grasp_factory,
+        hold_factory=make_hold_monitor,
+        reset_factory=transfer.reset_factory,
+    )
+```
+
+1. `SiteGraspBackend(devices)` 在 `grasp_and_transfer` 中将本次 `pick_bottle` 返回的 `HeldBottle` 保存到 `self.held`，照常返回 `HoldReport`。总控先通过 `GraspAdapter` 验证持瓶交接，再核对会话、持瓶臂、颜色和首帧瓶位。左右两侧的瓶子都由左爪持瓶交接。原位缺失或信息冲突会在倾倒前终止任务。
+2. 暂停后恢复倾倒或提前归位都保留同一记录。归位工厂核对当前设备授权和原始 `PourReady`，只向 `SiteReset(devices, ready, held)` 交付一次记录。`held.initial_detection.position` 指向抓取前的托盘位置。返程和放回时使用归位阶段的新观测核验持瓶和支撑条件。
+
+记录只保存在本次任务的内存中，进程重启后失效。离线运行 `python3 -m unittest controller.tests.test_bottle_transfer` 可验证四个瓶位及异常路径，测试使用模拟抓放动作。
 
 ### 在同一会话中调整移动和倒液姿态
 
