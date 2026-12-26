@@ -35,7 +35,13 @@ from ..examples.robot_grasp import ExampleGrasp, mock_selection
 from ..examples.robot_reset import ExampleReset
 from ..examples.trajectory_executor import MockHoldMonitor
 from ..examples.volume_example import DemoReader
-from ..interfaces import HoldMonitor, PourExecutor, ResetController, VolumeReader
+from ..interfaces import (
+    GraspController,
+    HoldMonitor,
+    PourExecutor,
+    ResetController,
+    VolumeReader,
+)
 from ..models import MockProvider
 from ..state_machine import Operator, TaskController, TaskLog
 from ..types import PourReady, Scenario
@@ -44,7 +50,7 @@ from .runtime_session import RuntimeSession
 
 # The live grasp module is the grasp owner's adapter; the defaults below stay
 # the offline examples so a live session fails fast instead of pretending.
-GraspFactory = Callable[[Robot], GraspAdapter]
+GraspFactory = Callable[[Robot], GraspController]
 HoldFactory = Callable[[RobotView, PourReady], HoldMonitor]
 ResetFactory = Callable[[Robot, PourReady], ResetController]
 
