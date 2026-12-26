@@ -186,10 +186,20 @@ def position_calibration(directory, common, position):
     if "place_mouth_reference" in raw:
         mouth = raw["place_mouth_reference"]
         pose = reference_pose(mouth)
-        opening, tolerance = mouth.get("opening_rad"), mouth.get("opening_tolerance_rad")
-        require(finite_number(opening) and finite_number(tolerance) and tolerance > 0
-                and 0 < opening-tolerance < opening+tolerance < 1.6, "右远瓶口参考开度或容差无效")
-        cal["place_mouth_reference"] = dict(pose, opening_rad=opening, opening_tolerance_rad=tolerance)
+        opening = mouth.get("opening_rad")
+        require(finite_number(opening), "右远瓶口参考开度无效")
+        if "opening_range_rad" in mouth:
+            limits = mouth["opening_range_rad"]
+            require(isinstance(limits, list) and len(limits) == 2 and all(map(finite_number, limits)),
+                    "右远瓶口开度范围须包含两个数值")
+            low, high = limits
+        else:
+            # 兼容只提供实测开度和对称容差的旧标定。
+            tolerance = mouth.get("opening_tolerance_rad")
+            require(finite_number(tolerance) and tolerance > 0, "右远瓶口参考开度容差无效")
+            low, high = opening-tolerance, opening+tolerance
+        require(0 < low < high < 1.6 and low <= opening <= high, "右远瓶口开度范围无效或未覆盖实测开度")
+        cal["place_mouth_reference"] = dict(pose, opening_rad=opening, opening_range_rad=(low, high))
     for key in ("place_mouth_above_reference", "place_mouth_retreat_reference"):
         if key in raw:
             require("place_mouth_reference" in raw, f"{key} 缺少对应的右远瓶口落盘参考")

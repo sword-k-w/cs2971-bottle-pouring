@@ -60,7 +60,9 @@ LOG=grab_and_move/test/runs/trip/outbound_YYYYMMDD_HHMMSS_ffffff.json
 
 左近当前用 `tray_pregrasp_reference` 兼作闭爪参考，左远用 `tray_grasp_reference` 兼作张爪参考。右侧默认用各自的 `tray_grasp_reference` 落盘、`tray_pregrasp_reference` 撤离。右近通过 `handoff_from` 共用右远的交接示范。普通斜抓的 `transfer_reference` 仅描述运瓶出发状态，没有对应的独立移动。
 
-**右远瓶口夹持**仅在第 10 步开始前选择一次。左臂回零后，读取右爪独立持瓶时的开度。若与 [right_far.json](calibration/right_far.json) 中 `place_mouth_reference.opening_rad`（约 0.299649 rad）相差不超过 `opening_tolerance_rad`（暂取 0.02 rad），第 10 步用实测下放前位姿 `place_mouth_above_reference` 作为终点示范，第 11 步用 `place_mouth_reference` 作为落盘参考，第 13 步以落盘参考为起点示范，张爪后的实测位姿 `place_mouth_retreat_reference` 为撤离终点示范，末端比落盘时高约 10.21 cm。撤离时的张爪开度只作记录。旧标定缺少撤离终点时仍仅提供起点示范。下放前与落盘时的末端 Z 相差约 14.62 cm。仅当旧标定有瓶口落盘参考但缺少下放前参考时，才沿 Z 轴上移 15 cm 推算。重新规划或松爪后不再按开度切换。超出范围或缺少瓶口落盘参考时，沿用斜抓示范。开度只用于选择示范，无法单独确认夹持位置或稳定性。
+**右远瓶口夹持**仅在第 10 步开始前选择一次。左臂回零后，读取右爪独立持瓶时的开度。开度在 **0.20～0.38 rad（含两端）** 时使用瓶口参考，范围由 [right_far.json](calibration/right_far.json) 中的 `place_mouth_reference.opening_range_rad` 指定。`opening_rad` 保留实测值。旧标定未指定范围时，沿用其 `opening_tolerance_rad`。
+
+选用瓶口参考时，第 10 步用实测下放前位姿 `place_mouth_above_reference` 作为终点示范，第 11 步用 `place_mouth_reference` 作为落盘参考，第 13 步以落盘参考为起点示范，张爪后的实测位姿 `place_mouth_retreat_reference` 为撤离终点示范，末端比落盘时高约 10.21 cm。撤离时的张爪开度只作记录。旧标定缺少撤离终点时仍仅提供起点示范。下放前与落盘时的末端 Z 相差约 14.62 cm。仅当旧标定有瓶口落盘参考但缺少下放前参考时，才沿 Z 轴上移 15 cm 推算。重新规划或松爪后不再按开度切换。超出范围或缺少瓶口落盘参考时，沿用斜抓示范。开度只用于选择示范，无法单独确认夹持位置或稳定性。
 
 每个移动子任务最多规划 12 轮。每轮末端与指垫中心位移各限 15 cm，整体转角限 20°。下发前检查竖直下降目标及累计行程，左侧回盘还检查末端和指垫中心的标定高度下限。
 

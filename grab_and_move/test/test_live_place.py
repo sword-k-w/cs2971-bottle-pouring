@@ -269,7 +269,7 @@ class PlaceTest(TestCase):
         cal = calibration("right_far")
         ref = cal["place_mouth_reference"]
         self.assertAlmostEqual(ref["opening_rad"], .2996492385864258)
-        self.http.empty_close_rad = .2939271926879883  # 现场右爪交接闭合读数
+        self.http.empty_close_rad = .227169  # 现场曾被误判为斜抓的瓶口夹持读数
         self.place("right_far")
         above = cal["place_mouth_above_reference"]
         self.assertAlmostEqual(above["position_m"][2], .1240623356090017)
@@ -296,11 +296,12 @@ class PlaceTest(TestCase):
         cal = calibration("right_far")
         target = PlaceTarget("blue", "right_far")
         ref = cal["place_mouth_reference"]
-        center, tol = ref["opening_rad"], ref["opening_tolerance_rad"]
-        for opening in (center-tol, center, center+tol):
+        center = ref["opening_rad"]
+        for opening in (.20, .227169, .294309, center, .38):
             self.assertTrue(target.for_tray(cal, opening).mouth_grasp)
-        for opening in (center-tol-.001, center+tol+.001, .541886):
+        for opening in (.199999, .380001, .472839, .541886):
             selected = target.for_tray(cal, opening)
+            self.assertFalse(selected.mouth_grasp)
             self.assertEqual(references(cal, selected)["tray_down"]["goal"], cal["right_tray_grasp_reference"])
         del cal["place_mouth_above_reference"]
         del cal["place_mouth_retreat_reference"]
@@ -317,6 +318,25 @@ class PlaceTest(TestCase):
         self.place("right_near")
         down = next(m for m in self.moves if m["subtask"]["action"] == "tray_down")
         self.assertEqual(down["reference"]["goal"]["position_m"], list(near["right_tray_grasp_reference"]["position_m"]))
+
+    def test_mouth_range_validation_and_legacy_tolerance(self):
+        common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
+        raw = json.loads((DEFAULT_CALIBRATION_DIR / "right_far.json").read_text())
+        ref = raw["place_mouth_reference"]
+        with TemporaryDirectory() as td:
+            path = Path(td) / "right_far.json"
+            del ref["opening_range_rad"]
+            ref["opening_tolerance_rad"] = .02
+            path.write_text(json.dumps(raw))
+            legacy = position_calibration(path.parent, common, "right_far")
+            target = PlaceTarget("blue", "right_far")
+            self.assertTrue(target.for_tray(legacy, .294309).mouth_grasp)
+            self.assertFalse(target.for_tray(legacy, .227169).mouth_grasp)
+            for limits in ([.38, .20], [.20], [.20, .21], [.20, "0.38"]):
+                ref["opening_range_rad"] = limits
+                path.write_text(json.dumps(raw))
+                with self.subTest(limits=limits), self.assertRaisesRegex(RobotError, "开度范围"):
+                    position_calibration(path.parent, common, "right_far")
 
     def test_final_empty_close_incomplete_blocks_same_arm_home(self):
         for side in ("left", "right"):

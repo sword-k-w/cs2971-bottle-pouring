@@ -37,8 +37,8 @@ class PlaceTarget:
         ref = cal.get("place_mouth_reference")
         mouth = False
         if ref is not None:
-            center, tolerance = ref["opening_rad"], ref["opening_tolerance_rad"]
-            mouth = center-tolerance <= opening_rad <= center+tolerance
+            low, high = ref["opening_range_rad"]
+            mouth = low <= opening_rad <= high
         label = "瓶口" if mouth else "斜抓"
         print(f"右远运瓶前右爪开度 {opening_rad:.6f} rad，采用{label}放瓶参考", flush=True)
         return replace(self, mouth_grasp=mouth)
