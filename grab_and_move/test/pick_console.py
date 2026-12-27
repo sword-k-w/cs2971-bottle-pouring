@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WARNINGS, TelemetryUnavailable,
                                             finite_number, fresh_stamp, healthy, holding_opening)
-from grab_and_move.pick import LiftGripLost, ModeReadConflict, PosePlanRejected, _check_target
+from grab_and_move.pick import LiftGripLost, ModeReadConflict, PosePlanRejected, _check_target, check_receive_gap
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
@@ -930,6 +930,10 @@ class LivePick:
         if closing:
             require(abs(opening(before, arm)-grip_command(before, arm, "open")["target"]) <= .04,
                     "闭合前未确认夹爪张开")
+        if self.receiving and arm == "left" and action == "close":
+            # 确认期间右臂读数可能变化。仅检查最新相对高度，不限制右臂相对示范的漂移。
+            gap = check_receive_gap(sample, endpoint(before, "left"), endpoint(before, "right"))
+            print(f"接瓶闭爪前实测右、左指垫垂直间距 {gap*100:.2f} cm", flush=True)
         self.http._submit_job("gripper", body)
         if empty_close and not self.placing:
             # 撤离已结束，允许右爪从张开向闭限位运动，左爪仍持续监测。

@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 import zlib
 
-from grab_and_move.pick import PickConsole, pick_bottle
+from grab_and_move.pick import PickConsole, ReceiveGapTooSmall, check_receive_gap, pick_bottle
 from grab_and_move.pick_check import CheckResult
 from grab_and_move.pick_gpt import EndPose, Snapshot, VIEWS, build_request, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
@@ -17,7 +17,8 @@ from robot.fixtures import sample_feedback, sample_frames
 
 
 ZERO = (0., 0., 0.)
-CAL = {"id": "test", "tcp_offset_m": {"left": (.10, 0., 0.), "right": (.12, 0., 0.)}}
+CAL = {"id": "test", "tcp_offset_m": {"left": (.10, 0., 0.), "right": (.12, 0., 0.)},
+       "neutral_origin_m": {"left": (0., .2, .5), "right": (0., -.2, .5)}}
 
 
 def observation(seq):
@@ -79,11 +80,28 @@ class VisionTest(TestCase):
             position[0] -= .10
         else:
             position[0] += .10
-        return answer(dict(capture_seq=data["capture_seq"], frame=data["frame"],
-                           position_m=position, rpy_deg=ZERO, is_final_step=True))
+        reply = dict(capture_seq=data["capture_seq"], frame=data["frame"],
+                     position_m=position, rpy_deg=ZERO, is_final_step=True)
+        if data["subtask"]["action"] == "receive":
+            reply["blocked"] = False
+        return answer(reply)
 
     def run_pick(self):
         return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan, checker=self.checker)
+
+    def test_receive_gap_uses_rotated_offsets_and_separate_zero_origins(self):
+        left = EndPose("left_zero", (0., 0., .1), ZERO)
+        right = EndPose("right_zero", (0., 0., .22), (0., 30., 0.))
+        sample = Snapshot(observation(1), left, right, CAL)
+        # 末端相差 12 cm，但右爪指垫因俯仰低了 6 cm。
+        with self.assertRaises(ReceiveGapTooSmall):
+            check_receive_gap(sample, left, right)
+        cal = dict(CAL, neutral_origin_m={"left": (0., .2, .5), "right": (0., -.2, .53)})
+        self.assertAlmostEqual(check_receive_gap(replace(sample, calibration=cal), left, right), .09)
+        with self.assertRaises(ReceiveGapTooSmall):
+            check_receive_gap(sample, left, replace(right, position_m=ZERO))
+        with self.assertRaisesRegex(PlanError, "零位高度"):
+            check_receive_gap(replace(sample, calibration=dict(CAL, neutral_origin_m={})), left, right)
 
     def test_images_and_task_on_every_request(self):
         held = self.run_pick()

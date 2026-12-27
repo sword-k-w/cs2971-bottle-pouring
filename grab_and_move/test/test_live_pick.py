@@ -134,6 +134,8 @@ class LivePickTest(TestCase):
         else:
             p["position_m"][0] += .03
             p["rpy_deg"][1] = 12. if data["subtask"]["action"] != "regrasp" else 0.
+        if data["subtask"]["action"] == "receive":
+            p["blocked"] = False
         return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **p))
 
     def run_trial(self, checker=planner_check, *, cal=CAL, max_rounds=12, resume=None):
@@ -379,6 +381,8 @@ class LivePickTest(TestCase):
                 # 被拒绝的第一步预测结束。改为中间点后，必须继续斜抓而非直接闭爪。
                 pose["position_m"][0] += .01 if "rejected_plans" in data else .03
                 final = "rejected_plans" not in data
+            if action == "receive":
+                pose["blocked"] = False
             return answer(dict(capture_seq=data["capture_seq"], is_final_step=final, **pose))
 
         self.api.chat.completions.create.side_effect = model
@@ -766,6 +770,94 @@ class LivePickTest(TestCase):
                     self.assertNotIn("right_transfer", data)
                     if data.get("subtask_number") == 5:
                         self.assertIn("保持抬升后的高度和姿态", prompt)
+
+    def test_receive_rejects_high_final_target_before_motion_for_both_right_slots(self):
+        for self.row in ("near", "far"):
+            with self.subTest(row=self.row):
+                self.http = Console()
+                turns = []
+
+                def model(**request):
+                    data = unpack(request)
+                    if data.get("subtask_number") != 7:
+                        self.assertNotIn("receive_clearance", data)
+                        return self.model(**request)
+                    turns.append(data)
+                    clearance = data["receive_clearance"]
+                    self.assertEqual(clearance["min_gap_m"], .085)
+                    self.assertEqual(clearance["target_gap_m"], .09)
+                    self.assertIn("完全张开", request["messages"][0]["content"])
+                    # 右爪末端 Z=.25，两臂同姿态、同偏移。先拒绝 6 cm，再验证下限包含 8.5 cm。
+                    z = .19 if len(turns) == 1 else .165
+                    return answer(dict(capture_seq=data["capture_seq"], frame="left_zero", blocked=False,
+                                       position_m=[.13, 0., z], rpy_deg=[0., 12., 0.], is_final_step=True))
+
+                self.api.chat.completions.create.side_effect = model
+                self.assertEqual(self.run_trial().arm, "left")
+                self.assertEqual(len(turns), 2)
+                self.assertGreater(turns[1]["capture_seq"], turns[0]["capture_seq"])
+                rejected = turns[1]["rejected_plans"][0]
+                self.assertFalse(rejected["motion_sent"])
+                self.assertIn("6.000 cm", rejected["error"])
+                self.assertEqual([b["xyz"][2] for k,b in self.http.calls if k == "pose" and b["side"] == "left"],
+                                 [.165])
+
+    def test_receive_rechecks_actual_gap_before_and_after_close_confirmation(self):
+        for when in ("arrival", "confirmation"):
+            with self.subTest(when=when):
+                self.http = Console()
+                submit = self.http._call
+                turns = []
+                def drift():
+                    pose = self.http.positions["left"]
+                    # 两爪俯仰相同，左爪比预期高 3 mm，使间距由 8.6 降到 8.3 cm。
+                    self.http.positions["left"] = replace(pose, position_m=(.13, 0., .167))
+
+                def send(path, body=None, **kw):
+                    reply = submit(path, body, **kw)
+                    if when == "arrival" and path == "pose" and body["side"] == "left" and len(turns) == 1:
+                        drift()
+                    return reply
+
+                def respond(text):
+                    word = self.respond(text)
+                    if when == "confirmation" and word == "close" and len(turns) == 1:
+                        drift()
+                    return word
+
+                def model(**request):
+                    data = unpack(request)
+                    if data.get("subtask_number") != 7:
+                        return self.model(**request)
+                    turns.append(data)
+                    self.assertEqual(self.http.grips, {"left": 1.526, "right": .42})
+                    z = .164 if len(turns) == 1 else .16
+                    return answer(dict(capture_seq=data["capture_seq"], frame="left_zero", blocked=False,
+                                       position_m=[.13, 0., z], rpy_deg=[0., 12., 0.], is_final_step=True))
+
+                self.http._call = send
+                self.inputs.side_effect = respond
+                self.api.chat.completions.create.side_effect = model
+                self.assertEqual(self.run_trial().arm, "left")
+                self.assertEqual(len(turns), 2)
+                self.assertGreater(turns[1]["capture_seq"], turns[0]["capture_seq"])
+                self.assertNotIn("rejected_plans", turns[1])
+                self.assertAlmostEqual(turns[1]["receive_clearance"]["last_close_blocked_gap_m"], .083)
+                self.assertAlmostEqual(turns[1]["receive_clearance"]["current_gap_m"], .083)
+                self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
+
+    def test_receive_blocked_path_never_closes_left_or_releases_right(self):
+        def model(**request):
+            data = unpack(request)
+            if data.get("subtask_number") != 7:
+                return self.model(**request)
+            return answer(dict(capture_seq=data["capture_seq"], blocked=True, is_final_step=False,
+                               **data["arms"]["left"]["endpoint"]))
+
+        self.api.chat.completions.create.side_effect = model
+        with self.assertRaisesRegex(PlanError, "净空"):
+            self.run_trial()
+        self.assertEqual(self.http.grips, {"left": 1.526, "right": .42})
 
     def test_right_grip_and_pose_drift_while_receiving_do_not_stop_handoff(self):
         def respond(text):

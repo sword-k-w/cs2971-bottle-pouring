@@ -13,7 +13,7 @@ from robot.types import Arm, Vector3
 
 from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
                          completed, descent_complete, lift_complete, planner_check)
-from .pick_gpt import (TABLE_REGRASP_TASK, TASKS, VIEWS, BottleDetection, EndPose, GripFailure,
+from .pick_gpt import (RECEIVE_MIN_GAP_M, TABLE_REGRASP_TASK, TASKS, VIEWS, BottleDetection, EndPose, GripFailure,
                        GripQuality, PlannedMove, RejectedPlan, Snapshot)
 from .pick_motion import MAX_ROTATION_DEG, MAX_STEP_M, pose_error
 from .pick_plan import PlanError
@@ -42,6 +42,21 @@ class PosePlanRejected(RobotError):
 
 class ModeReadConflict(RobotError):
     """控制台场景检查读模式冲突，已核实运动未开始、任务未替换且模式已刷新。"""
+
+
+class ReceiveGapTooSmall(RobotError):
+    """左臂已经接近，左爪尚未闭合。只允许回到接瓶规划。"""
+
+    def __init__(self, gap_m: float):
+        self.gap_m = gap_m
+        super().__init__(f"接瓶实测指垫垂直间距 {gap_m*100:.3f} cm，低于 {RECEIVE_MIN_GAP_M*100:g} cm，未闭合左爪")
+
+
+def check_receive_gap(sample: Snapshot, left: EndPose, right: EndPose) -> float:
+    gap = sample.receive_gap_m(left, right)
+    if gap + 1e-12 < RECEIVE_MIN_GAP_M:
+        raise ReceiveGapTooSmall(gap)
+    return gap
 
 
 class LiftGripLost(RobotError):
@@ -137,7 +152,7 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
-                    failure=None, rejected=None, vertical_lower=False) -> Snapshot:
+                    failure=None, rejected=None, vertical_lower=False, receive_failed_gap_m=None) -> Snapshot:
     """抓放共用单个移动子任务。只有明确未下发的目标可以重规划。"""
     arm = task.arm
     descending = task.action in ("table_down", "tray_down")
@@ -163,6 +178,8 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         if turn == max_rounds:
             raise PlanError("子任务未在限定轮数内完成")
         sample = replace(current, grip_failure=failure) if failure else current
+        if receive_failed_gap_m is not None:
+            sample = replace(sample, receive_failed_gap_m=receive_failed_gap_m)
         args = detection, index, sample, start.pose(arm), previous.target if previous else None
         plan = planner(*args, rejections=tuple(rejections)) if rejections else planner(*args)
         if not isinstance(plan, PlannedMove):
@@ -171,6 +188,11 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         if not devices.confirms_observation(current.observation.observation_id):
             raise PlanError("规划期间观测已被替换")
         try:
+            if task.action == "receive" and arm == "left" and plan.is_final_step:
+                gap = current.receive_gap_m(target, current.right)
+                if gap + 1e-12 < RECEIVE_MIN_GAP_M:
+                    raise PosePlanRejected(f"接瓶目标指垫垂直间距 {gap*100:.3f} cm，"
+                                           f"低于 {RECEIVE_MIN_GAP_M*100:g} cm，未下发运动")
             _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
             if task.action == "lift":
                 check_lift_target(arm, start, current, target)
@@ -273,6 +295,8 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         retried = False
         quality = None
         handoff = None
+        receive_failed_gap_m = None
+        receive_retries = 0
 
         def inspect():
             if holding != {"left"}:
@@ -290,6 +314,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
             current = run_motion_step(
                 devices, console, planner=plan, checker=checker, detection=detection, task=tasks[index],
                 index=index, current=current, capture=capture, verify=verify, max_rounds=max_rounds, failure=failure,
+                receive_failed_gap_m=receive_failed_gap_m if tasks[index].action == "receive" else None,
                 vertical_lower=handoff is not None and tasks[index].action == "lower",
                 rejected=resume_regrasp if index == first and not retried else None)
 
@@ -312,7 +337,23 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         if (planner.table_supported(color, current) is not True
                                 or not devices.confirms_observation(current.observation.observation_id)):
                             raise PlanError("未确认交接后暂放的瓶底已受桌面支撑，禁止松爪")
-                console.grip_and_wait(arm, task.action, current)
+                receiving = (arm == "left" and task.action == "close" and index > 0
+                             and tasks[index-1].action == "receive" and holding == {"right"})
+                try:
+                    if receiving:
+                        check_receive_gap(current, current.left, current.right)
+                    console.grip_and_wait(arm, task.action, current)
+                except ReceiveGapTooSmall as exc:
+                    if not receiving:
+                        raise
+                    if receive_retries >= 3:
+                        raise PlanError(f"{exc}，已用完 3 次接瓶修正，保持右爪夹持") from exc
+                    receive_retries += 1
+                    receive_failed_gap_m = exc.gap_m
+                    print(f"{exc}。重采四图，重新规划左爪接瓶 {receive_retries}/3。", flush=True)
+                    current = capture(current)
+                    index -= 1
+                    continue
                 if task.action == "close":
                     holding.add(arm)
                     if index+1 < len(tasks) and tasks[index+1].action == "lift":
