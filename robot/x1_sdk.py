@@ -37,7 +37,7 @@ from time import monotonic, sleep
 from typing import Any, Literal
 
 from ._checks import finite, text
-from .errors import ConsoleJointConflict, RobotError, RobotTimeout
+from .errors import ConsoleJointConflict, RobotError, RobotTimeout, TransientReadError
 from .feedback import SensorFrame
 from .results import Device
 from .types import Vector3
@@ -238,12 +238,19 @@ class X1SdkConnection:
                 break
             self._sleep(_STATUS_POLL_S)
             status = self._console("status", "GET")
-        if (status.get("connected") is not True or status.get("owned") is not False
-                or status.get("estopped") is not False or status.get("fault")
-                or status.get("recovery_only")
-                or (status.get("drive") or {}).get("active")
-                or (status.get("job") or {}).get("state") in ("pending", "running")):
-            raise RobotError("console_unavailable")
+        blocked = []
+        for field, required in (("connected", True), ("owned", False), ("estopped", False)):
+            if status.get(field) is not required:
+                value = status.get(field)
+                blocked.append(f"{field}={value if type(value) is bool else 'unknown'}")
+        blocked.extend(key for key in ("fault", "recovery_only") if status.get(key))
+        if (status.get("drive") or {}).get("active"):
+            blocked.append("drive.active")
+        job = (status.get("job") or {}).get("state")
+        if job in ("pending", "running"):
+            blocked.append(f"job={job}")
+        if blocked:
+            raise RobotError("console_unavailable " + ", ".join(blocked))
         result: dict[str, Any] = {}
         for attempt in range(_ACQUIRE_TRIES):
             try:
@@ -256,8 +263,10 @@ class X1SdkConnection:
         token = result.get("token")
         if not token or not isinstance(token, str):
             raise RobotError("console_lease_denied")
-        sdk, _ = self._load_modules()
         try:
+            if result.get("recovery_only"):
+                raise RobotError("console_recovery_only")
+            sdk, _ = self._load_modules()
             mode = self._stubs["system"].set_work_mode(
                 sdk.RobotModeParam(mode=sdk.RobotWorkMode.SDK), timeout=timeout_s)
             self._check(mode, "work_mode_switch")
@@ -275,6 +284,46 @@ class X1SdkConnection:
             self._token = token
             self._stop_requested = Event()
             self._stop_sent = False
+
+    def acquire_route(self, timeout_s: float) -> None:
+        """Reclaim only the console after a stationary handoff. Never repeat a POST."""
+        if self._token is not None or self._stop_requested.is_set():
+            raise RobotError("invalid_route_acquisition")
+        result = self._console("control/acquire", "POST", timeout_s=timeout_s)
+        token = result.get("token")
+        if not isinstance(token, str) or not token:
+            raise RobotError("console_lease_denied")
+        self._token = token
+        if result.get("recovery_only") or self._stop_requested.is_set():
+            raise RobotError("route_lease_unavailable")
+
+    def release_route(self, timeout_s: float) -> None:
+        token = self._console_token()
+        try:
+            self._console("control/release", "POST", token, timeout_s=timeout_s)
+        finally:
+            # A lost acknowledgement must not trigger a duplicate release during teardown.
+            self._token = None
+
+    def route_request(self, path: str, body: dict | None, timeout_s: float) -> dict:
+        """No arbitrary RPC, direct driving, work-mode changes or access to lease tokens."""
+        key = body.get("key") if path == "rpc" and body else None
+        if path in ("status", "status?page=arms", "status?page=lift-head") and body is None:
+            pass
+        elif key in ("RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"):
+            if body != {"key": key, "data": {}}:
+                raise RobotError("invalid_route_query")
+        elif key == "Navigation/StartLocalization":
+            self._console_token()
+            data = body.get("data", {})
+            if not data.get("map_name") or data.get("use_init_pose") is not False or len(data) != 2:
+                raise RobotError("invalid_localization_request")
+        elif path in ("control/heartbeat", "stop") and body == {}:
+            self._console_token()
+        else:
+            raise RobotError("unsupported_route_request")
+        return self._console(path, "GET" if body is None else "POST", self._token,
+                             body=body, timeout_s=timeout_s)
 
     def heartbeat(self, timeout_s: float) -> None:
         self._console("control/heartbeat", "POST", self._token)
@@ -525,6 +574,12 @@ class X1SdkConnection:
                 raise ConsoleJointConflict("console_joints_conflict")
             pose_request = path in ("joints", "lift", "pose", "gripper", "status?page=arms",
                                     "status?page=lift-head", "status?page=chassis")
+            if response.status in (502, 503, 504) and (
+                (method == "GET" and path.startswith("status")) or
+                (path == "rpc" and body and body.get("key") in (
+                    "RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"))
+            ):
+                raise TransientReadError(f"控制台 {path} HTTP {response.status}")
             if response.status != 200 and not (pose_request and 200 <= response.status < 300):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())

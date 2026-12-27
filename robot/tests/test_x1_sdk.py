@@ -314,7 +314,7 @@ class SdkConnectionTests(unittest.TestCase):
             return {"connected": False, "owned": False, "estopped": True, "fault": None}
 
         self.connection._console_client = fake_console
-        with self.assertRaisesRegex(RobotError, "console_unavailable"):
+        with self.assertRaisesRegex(RobotError, "console_unavailable connected=False, estopped=True"):
             self.connection.acquire(5.0)
         self.assertEqual(console, ["status"] * (1 + _STATUS_POLL_TRIES))
 

@@ -75,6 +75,8 @@ class SupervisionPolicy:
     """
 
     measured_only: bool = False
+    # Optional in-memory site check on each fresh sample. Must not perform I/O.
+    check_load: Callable[[RobotFeedback], None] | None = None
 
     def accepts_health(self, state: RobotFeedback) -> bool:
         if state.health != "UNKNOWN" or not self.measured_only:
@@ -131,6 +133,9 @@ class SupervisedSession:
         self._closed = False
         self._attempted = False
         self._leased = False
+        # Only a reserved base action can temporarily return the console lease.
+        self._route_gap: ActionContext | None = None
+        self._heartbeat_lock = Lock()
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
         self._feedback: RobotFeedback | None = None
@@ -157,7 +162,7 @@ class SupervisedSession:
                 self._control.grant.phase, self.motion_state, self._control.active_device,
                 active.request_id if active else None,
                 self._connected and not self._closed,
-                self._leased and not self._quit.is_set() and now < self._lease_until,
+                self._leased and self._route_gap is None and not self._quit.is_set() and now < self._lease_until,
                 None if self._last_pulse is None else max(0.0, now - self._last_pulse),
             )
 
@@ -223,14 +228,43 @@ class SupervisedSession:
             raise
         return self._control
 
+    def route_handoff(self, ctx: ActionContext, *, acquire: bool, change: Callable[[], None]) -> None:
+        """Serialize lease changes with heartbeat, never with feedback, expiry or stop."""
+        with self._heartbeat_lock:
+            with self._control.lock:
+                self.check()
+                if (self._control.active is not ctx or self._control.active_device != "base"
+                        or self.motion_state != "EXECUTING" or ctx.phase not in ("grasp", "reset")
+                        or self._route_gap is not (ctx if acquire else None)):
+                    raise RobotError("invalid_route_handoff")
+                if not acquire:
+                    # Even a lost release reply invalidates local write authority.
+                    self._route_gap = ctx
+                    self._last_pulse = None
+            change()
+            self.check()
+            if acquire:
+                # Establish a fresh deadline with the new token before allowing motion.
+                self._send_pulse(resuming=ctx)
+
     def _pulse(self) -> None:
+        with self._heartbeat_lock:
+            if self._route_gap is None and not self._quit.is_set():
+                self._send_pulse()
+
+    def _send_pulse(self, *, resuming: ActionContext | None = None) -> None:
         started = self._clock()
         self._backend.heartbeat(min(self._limits.io_timeout_s, self._limits.lease_timeout_s))
         with self._control.lock:
             now = self._clock()
             until = started + self._limits.lease_timeout_s
-            if now >= until or (self._ready and now >= self._lease_until):
+            if now >= until or (self._ready and resuming is None and now >= self._lease_until):
                 raise ConnectionLost("lease_expired")
+            if resuming is not None:
+                self.check()
+                if self._control.active is not resuming:
+                    raise RobotError("action_interrupted")
+                self._route_gap = None
             self._lease_until = until
             self._last_pulse = now
 
@@ -267,6 +301,8 @@ class SupervisedSession:
             if max(stamps) > now or now >= until or (self._ready and now >= self._feedback_until):
                 raise ConnectionLost("feedback_expired")
             if self._ready:
+                if self._route_gap is not None and any(state.base.route_motion):
+                    raise RobotError("motion_during_route_handoff")
                 moving = self._control.active_device if self.motion_state == "EXECUTING" else None
                 if self._policy.measured_only:
                     if state.base.is_navigating is True or any(
@@ -281,6 +317,8 @@ class SupervisedSession:
                 if (grant.phase in ("paused", "pour") and grant.arm is not None
                         and not self._policy.accepts_contact(state, grant.arm)):
                     raise RobotError("hold_lost")
+                if self._policy.check_load is not None:
+                    self._policy.check_load(state)
             self._feedback, self._feedback_until = state, until
             return state
 
@@ -302,7 +340,7 @@ class SupervisedSession:
 
     def _fault(self) -> str | None:
         now = self._clock()
-        if now >= self._lease_until:
+        if self._route_gap is None and now >= self._lease_until:
             return "lease_expired"
         if now >= self._feedback_until:
             return "feedback_expired"
@@ -378,6 +416,10 @@ class SupervisedSession:
         self._quit.set()
         if self._step is not None:
             self._step.set()
+        if self._route_gap is not None:
+            # Never issue a stop under a different operator's lease.
+            self._stop_unavailable(reason, active)
+            return
         try:
             Thread(target=self._collect, args=(reason, active, fault), daemon=True,
                    name="robot-stop").start()
@@ -385,7 +427,9 @@ class SupervisedSession:
             self._stop_unavailable(reason, active)
 
     def _stop_unavailable(self, reason: str, active: ActionContext | None) -> None:
-        failure = Failure("stop_unavailable", "Stop worker could not collect evidence")
+        message = ("No confirmed console lease during route handoff" if self._route_gap is not None
+                   else "Stop worker could not collect evidence")
+        failure = Failure("stop_unavailable", message)
         evidence = dict.fromkeys(get_args(Device), DeviceStop(False, None, failure))
         self._result = StopResult(self.session_id, reason, evidence, active.request_id if active else None)
         self._control.stopped(confirmed=False)
