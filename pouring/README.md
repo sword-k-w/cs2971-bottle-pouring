@@ -46,10 +46,10 @@ aligner = ExecutorFlowAligner(
 
 适配器会覆盖请求中的`instruction`，设置`normalization=provided`和`return_body`，从而禁止服务端返回底盘、头部和升降动作。模型返回后，本地只保留前`execute_steps`帧；非持瓶臂保持不动，两侧夹爪和姿态保持当前反馈值，持瓶臂位置限制在`max_translation_mm`球形范围内。具体机器人动作下发仍必须由`execute_wall_oss_action_chunk()`接入官方client或本地安全执行器。
 
-安装客户端依赖：
+云端请求与 X1 观测采集复用 [WALL-OSS 公共工具](../docs/wall-oss.md)。在仓库根目录安装依赖。
 
 ```bash
-python -m pip install 'websockets>=15,<18' 'msgpack>=1,<2' 'msgpack-numpy>=0.4.8,<0.5'
+python -m pip install -r controller/models/requirements-wall-oss.txt
 ```
 
 只测试云端连接和报文时，应让`execute()`只保存/打印动作而不下发。空瓶真机测试通过后，才允许把`execute()`替换为机器人动作执行函数。

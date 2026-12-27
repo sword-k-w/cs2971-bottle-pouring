@@ -29,3 +29,9 @@ env/
 /logs/live*.jsonl
 /logs/x1-*.jsonl
 /logs/*.csv
+
+# Local X1 camera observations and VLA predictions
+/logs/wall-oss/
+
+# Course MaaS credential for this clone only
+/controller/.wall-oss-key
