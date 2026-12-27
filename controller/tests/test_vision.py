@@ -60,7 +60,7 @@ class VisionTests(unittest.TestCase):
 
     def configure_pick(self):
         from grab_and_move.test import test_live_trip
-        from grab_and_move.test.test_pick_vision import answer, unpack
+        from grab_and_move.test.test_pick_vision import checkpoint_answer, unpack
 
         self.vision.check("red")
         trip = test_live_trip.TripTests()
@@ -68,7 +68,7 @@ class VisionTests(unittest.TestCase):
         def pick(**request):
             data = unpack(request)
             if "checkpoint" in data:
-                return answer({"capture_seq": data["capture_seq"], "checkpoint": data["checkpoint"], "approved": True})
+                return checkpoint_answer(data["capture_seq"], data["checkpoint"])
             return trip.model(**request)
 
         self.client.chat.completions.create.side_effect = pick
@@ -381,6 +381,24 @@ class VisionTests(unittest.TestCase):
             self.handoff()
             self.runtime.reset()
             self.runtime.finish()
+
+    def test_move_denial_reports_reason_before_pose_submission(self):
+        from grab_and_move.test.test_pick_vision import checkpoint_answer, unpack
+
+        self.configure_pick()
+        original = self.client.chat.completions.create.side_effect
+
+        def deny_move(**request):
+            data = unpack(request)
+            if data.get("checkpoint") == "move":
+                return checkpoint_answer(data["capture_seq"], "move", False)
+            return original(**request)
+
+        self.client.chat.completions.create.side_effect = deny_move
+        with self.assertRaisesRegex(RobotError, "未通过确认 move.*路径净空"), self.runtime:
+            self.vision.pick(self.runtime.grasp(), "red")
+        self.assertEqual([key for key, _ in self.http.calls], ["gripper"])
+        self.assertEqual(self.runtime.phase, "stopped")
 
     def test_model_denial_stops_before_motion(self):
         from grab_and_move.test import test_live_trip

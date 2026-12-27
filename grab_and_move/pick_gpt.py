@@ -10,6 +10,7 @@ from typing import get_args
 import zlib
 
 from controller.types import Color
+from robot.errors import RobotError
 from robot.feedback import Observation, SensorFrame
 from robot.types import Arm, Vector3
 
@@ -795,7 +796,25 @@ parallel：瓶口边缘所在平面和由两指延伸方向与开合方向构成
                     calibration={k: calibration[k] for k in ("tcp_offset_m", "neutral_origin_m", "cameras")})
         fields = {"capture_seq": {"type": "integer"}, "checkpoint": {"type": "string"},
                   "approved": {"type": "boolean"}}
+        if checkpoint == "move":
+            reasons = ["通过", "视野遮挡", "目标或瓶位不确定", "路径净空不足或不确定",
+                       "持瓶状态不确定", "其他条件未满足或信息不足"]
+            fields["reason"] = {"type": "string", "enum": reasons}
+            instruction += "\nreason 按上述判断选择一项，只有 approved=true 时填写“通过”。"
         reply = self._reply(_request(self.model, images, instruction, data, "review_checkpoint", fields))
+        if checkpoint == "move":
+            context = f"现场中止，未通过确认 move（{arm}，帧 {images.capture_seq}）"
+            if type(reply["capture_seq"]) is not int or reply["capture_seq"] != images.capture_seq:
+                raise RobotError(f"{context}，模型回复帧号不符")
+            if reply["checkpoint"] != checkpoint:
+                raise RobotError(f"{context}，模型回复检查点不符")
+            # Log only a recognized category, never arbitrary model output.
+            reason = reply["reason"]
+            if reply["approved"] is False and reason in reasons[1:]:
+                raise RobotError(f"{context}，模型未批准，{reason}")
+            if reply["approved"] is not True or reason != "通过":
+                raise RobotError(f"{context}，模型确认结果无效或矛盾")
+            return True
         return (type(reply["capture_seq"]) is int and reply["capture_seq"] == images.capture_seq
                 and reply["checkpoint"] == checkpoint and reply["approved"] is True)
 

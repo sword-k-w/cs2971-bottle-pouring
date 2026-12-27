@@ -19,7 +19,7 @@ from grab_and_move.test.live_pick import (
     DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration, main, position_calibration,
 )
 from grab_and_move.test.pick_console import CAMERAS, MODE_READ_PENDING, LivePick, PickHTTP, SIDES, endpoint, stationary
-from grab_and_move.test.test_pick_vision import answer, observation, unpack
+from grab_and_move.test.test_pick_vision import answer, checkpoint_answer, observation, unpack
 from robot.errors import RobotError, RobotTimeout
 
 CAL = dict(id="test", lift_m=.4, neutral_origin_m={"left": [.3, .2, .5], "right": [.3, -.2, .5]},
@@ -717,8 +717,7 @@ class LivePickTest(TestCase):
                 self.assertEqual(data["target"]["frame"], data["arm"]+"_zero")
             if word == "release" and verdict == "stale":
                 seq -= 1
-            return answer(dict(approved=True if word != "release" or verdict == "stale" else verdict,
-                               capture_seq=seq, checkpoint=word))
+            return checkpoint_answer(seq, word, True if word != "release" or verdict == "stale" else verdict)
         self.api.chat.completions.create.side_effect = review
         for verdict in (True, False, "stale", "true"):
             with self.subTest(verdict=verdict):
@@ -1963,7 +1962,7 @@ class LivePickTest(TestCase):
                 held_frames.append(data["capture_seq"])
                 if len(held_frames) == 1:
                     self.http.grips["left"] -= .06
-            return answer(dict(approved=True, capture_seq=data["capture_seq"], checkpoint=data["checkpoint"]))
+            return checkpoint_answer(data["capture_seq"], data["checkpoint"])
         self.api.chat.completions.create.side_effect = model
         self.position_cli(directory, "--execute", "--confirmation-mode", "automatic")
         self.assertEqual(len(held_frames), 2)

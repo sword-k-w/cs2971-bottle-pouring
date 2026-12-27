@@ -20,7 +20,7 @@ from grab_and_move.place_gpt import references
 from grab_and_move.test.live_pick import DEFAULT_CALIBRATION_DIR, load_calibration, position_calibration
 from grab_and_move.test.live_place import main, read_target, run_place
 from grab_and_move.test.test_live_pick import Console
-from grab_and_move.test.test_pick_vision import answer, unpack
+from grab_and_move.test.test_pick_vision import answer, checkpoint_answer, unpack
 from robot.errors import RobotError, RobotTimeout
 
 
@@ -78,7 +78,7 @@ class PlaceTest(TestCase):
         if "checkpoint" in data:
             self.checks.append(data)
             name = data["checkpoint"]
-            return answer(dict(capture_seq=seq, checkpoint=name, approved=name != self.deny))
+            return checkpoint_answer(seq, name, name != self.deny)
         self.moves.append(deepcopy(data))
         p = data["arms"][data["arm"]]["endpoint"]
         action = data["subtask"]["action"]
