@@ -127,12 +127,22 @@ export class LocalHttpServer {
   private activeClients: Map<number, socket.TCPSocketConnection> = new Map<number, socket.TCPSocketConnection>();
   private controller: CameraController;
   private port: number;
+  private authToken: string = '';
   private listening: boolean = false;
   private onStatusChange: ((text: string) => void) | null = null;
 
-  constructor(controller: CameraController, port: number = 8445) {
+  constructor(controller: CameraController, port: number = 8445, authToken: string = '') {
     this.controller = controller;
     this.port = port;
+    this.authToken = authToken;
+  }
+
+  public setAuthToken(token: string): void {
+    this.authToken = token;
+  }
+
+  public getAuthToken(): string {
+    return this.authToken;
   }
 
   public setStatusListener(listener: (text: string) => void): void {
@@ -156,13 +166,13 @@ export class LocalHttpServer {
       this.handleConnection(conn);
     });
     const addr: socket.NetAddress = {
-      address: '127.0.0.1',
+      address: '0.0.0.0',
       port: this.port,
       family: 1
     };
     await this.server.listen(addr);
     this.listening = true;
-    const msg = `USB HTTP listening on 127.0.0.1:${this.port}`;
+    const msg = `HTTP listening on 0.0.0.0:${this.port}`;
     hilog.info(DOMAIN, TAG, msg);
     if (this.onStatusChange !== null) {
       this.onStatusChange(msg);
@@ -285,6 +295,15 @@ export class LocalHttpServer {
     if (req === null) {
       await this.sendJson(conn, '400 Bad Request', '{"error":"Malformed HTTP request"}');
       return;
+    }
+
+    if (this.authToken.length > 0) {
+      const provided = req.query.get('token');
+      if (provided === undefined || provided !== this.authToken) {
+        const forbiddenBody: ErrorBody = { error: 'Forbidden: invalid or missing token' };
+        await this.sendJson(conn, '403 Forbidden', JSON.stringify(forbiddenBody));
+        return;
+      }
     }
 
     try {

@@ -241,7 +241,7 @@ def fuse_focus_stack_jpeg(jpeg_a: bytes, jpeg_b: bytes, *, quality: int = 95) ->
 
 
 class HdcCameraClient:
-    """Direct USB client for the HarmonyOS CylinderCam app via hdc fport."""
+    """Direct USB (hdc fport) or Wi-Fi LAN client for the HarmonyOS CylinderCam app."""
 
     def __init__(
         self,
@@ -253,6 +253,7 @@ class HdcCameraClient:
         host: str = "127.0.0.1",
         auto_forward: bool = True,
         strip_exif: bool = True,
+        phone_token: str | None = None,
     ) -> None:
         self.hdc_path = str(hdc_path) if hdc_path is not None else None
         self.target = target
@@ -261,12 +262,20 @@ class HdcCameraClient:
         self.host = host
         self.auto_forward = auto_forward
         self.strip_exif = strip_exif
+        tok = (phone_token or "").strip()
+        self.phone_token: str | None = tok if tok else None
         self._lock = threading.Lock()
         self._forwarded = False
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.local_port}"
+
+    def _with_token(self, path_and_query: str) -> str:
+        if not self.phone_token:
+            return path_and_query
+        sep = "&" if "?" in path_and_query else "?"
+        return f"{path_and_query}{sep}{urllib.parse.urlencode({'token': self.phone_token})}"
 
     def _resolve_hdc(self) -> str:
         if self.hdc_path is None:
@@ -326,7 +335,8 @@ class HdcCameraClient:
 
     def _http_get(self, path_and_query: str, *, timeout: float = 12.0) -> tuple[bytes, dict[str, str]]:
         self.ensure_forward(force=False)
-        url = f"{self.base_url}{path_and_query}"
+        url = f"{self.base_url}{self._with_token(path_and_query)}"
+        display_url = f"{self.base_url}{path_and_query}"
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
@@ -335,6 +345,14 @@ class HdcCameraClient:
                     body = resp.read()
                     headers = {k.lower(): v for k, v in resp.headers.items()}
                     return body, headers
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    raise PermissionError(
+                        f"CylinderCam at {display_url} rejected token (HTTP 403). "
+                        "Pass the 6-character token shown on the phone screen via --phone-token."
+                    ) from None
+                last_exc = exc
+                break
             except (urllib.error.URLError, ConnectionError, OSError) as exc:
                 last_exc = exc
                 if attempt == 0 and self.auto_forward:
@@ -346,7 +364,7 @@ class HdcCameraClient:
                         pass
                 break
         raise ConnectionError(
-            f"Cannot reach CylinderCam at {url} ({last_exc}). "
+            f"Cannot reach CylinderCam at {display_url} ({last_exc}). "
             "Make sure the CylinderCam app is open in the foreground on the phone."
         )
 
@@ -472,15 +490,27 @@ class HdcCameraServer:
         control_host: str = "127.0.0.1",
         control_port: int = _DEFAULT_CONTROL_PORT,
         debug_dir: Path | None = None,
+        capture_dir: Path | None = None,
         auto_focus_stack: bool = True,
     ) -> None:
         self.client = client if client is not None else HdcCameraClient()
         self.control_host = control_host
         self.control_port = control_port
         self.debug_dir = Path(debug_dir) if debug_dir is not None else None
+        self.capture_dir = Path(capture_dir) if capture_dir is not None else None
         self.auto_focus_stack = auto_focus_stack
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._ts_lock = threading.Lock()
+        self._last_ts_ms = 0
+
+    def _next_ts_ms(self) -> int:
+        with self._ts_lock:
+            ts = int(time.time() * 1000)
+            if ts <= self._last_ts_ms:
+                ts = self._last_ts_ms + 1
+            self._last_ts_ms = ts
+            return ts
 
     @property
     def control_url(self) -> str:
@@ -548,7 +578,8 @@ class HdcCameraServer:
                 try:
                     if parsed.path == "/status":
                         phone_status = bridge.client.status()
-                        self._send_json(200, {"connected": True, "transport": "usb_hdc", **phone_status})
+                        transport = "usb_hdc" if bridge.client.host in ("127.0.0.1", "localhost", "::1") else "wifi"
+                        self._send_json(200, {"connected": True, "transport": transport, **phone_status})
                         return
 
                     if parsed.path == "/config":
@@ -597,6 +628,12 @@ class HdcCameraServer:
                                 timeout=timeout,
                             )
                         capture_ms = (time.perf_counter() - t0) * 1000.0
+                        ts_ms = bridge._next_ts_ms()
+
+                        if bridge.capture_dir is not None:
+                            bridge.capture_dir.mkdir(parents=True, exist_ok=True)
+                            suffix = "_stack" if use_stack else ""
+                            (bridge.capture_dir / f"capture_{ts_ms}{suffix}.jpg").write_bytes(photo)
 
                         if parsed.path == "/capture":
                             self._send(200, "image/jpeg", photo)
@@ -607,7 +644,7 @@ class HdcCameraServer:
                         debug_path = None
                         if bridge.debug_dir is not None:
                             bridge.debug_dir.mkdir(parents=True, exist_ok=True)
-                            debug_path = bridge.debug_dir / f"cv_{int(time.time() * 1000)}.png"
+                            debug_path = bridge.debug_dir / f"cv_{ts_ms}.png"
 
                         t1 = time.perf_counter()
                         reading = read_volume(photo, "cv", debug_image=debug_path)
@@ -633,6 +670,8 @@ class HdcCameraServer:
                                 timeout=timeout,
                             )
                             capture_ms += (time.perf_counter() - t_stack) * 1000.0
+                            if bridge.capture_dir is not None:
+                                (bridge.capture_dir / f"capture_{ts_ms}_stack.jpg").write_bytes(stacked)
                             t2 = time.perf_counter()
                             reading_stack = read_volume(stacked, "cv", debug_image=debug_path)
                             cv_ms += (time.perf_counter() - t2) * 1000.0
@@ -701,17 +740,23 @@ def fetch_hdc_photo(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Start USB (hdc fport) bridge for HarmonyOS CylinderCam."
+        description="Start USB (hdc fport) or Wi-Fi LAN bridge for HarmonyOS CylinderCam."
     )
     parser.add_argument("--hdc", type=Path, default=None, help="Explicit path to hdc / hdc.exe.")
     parser.add_argument("--target", default=None, help="Optional hdc device serial when multiple phones are attached.")
+    parser.add_argument("--phone-host", default=None,
+                        help="Phone Wi-Fi IP address for direct LAN mode (skips USB hdc forwarding).")
     parser.add_argument("--phone-port", type=int, default=_DEFAULT_PHONE_PORT,
                         help=f"Port CylinderCam listens on inside the phone (default: {_DEFAULT_PHONE_PORT}).")
+    parser.add_argument("--phone-token", default=os.environ.get("CYLINDER_CAM_TOKEN") or None,
+                        help="6-character auth token shown on CylinderCam (or set CYLINDER_CAM_TOKEN).")
     parser.add_argument("--control-host", default="127.0.0.1",
                         help="Control HTTP server bind host (use 0.0.0.0 for LAN /read microservice).")
     parser.add_argument("--control-port", type=int, default=_DEFAULT_CONTROL_PORT,
                         help=f"Control HTTP server port (default: {_DEFAULT_CONTROL_PORT}).")
     parser.add_argument("--debug-dir", type=Path, default=None, help="Optional folder to save /read debug overlays.")
+    parser.add_argument("--capture-dir", type=Path, default=None,
+                        help="Optional folder to save raw captured JPEGs on /capture and /read.")
     parser.add_argument("--no-auto-stack", action="store_true",
                         help="Disable automatic focus-stack fallback when /read returns unreadable.")
     parser.add_argument("--camera", type=int, default=None, help="Optional initial rear camera index (e.g. 0 or 1).")
@@ -722,11 +767,15 @@ def main(argv=None) -> int:
     parser.add_argument("--ev", type=float, default=None, help="Optional initial exposure compensation.")
     args = parser.parse_args(argv)
 
+    wifi_mode = args.phone_host is not None
     client = HdcCameraClient(
         hdc_path=args.hdc,
         target=args.target,
         local_port=args.phone_port,
         remote_port=args.phone_port,
+        host=args.phone_host or "127.0.0.1",
+        auto_forward=not wifi_mode,
+        phone_token=args.phone_token,
     )
     try:
         client.ensure_forward(force=True)
@@ -739,7 +788,7 @@ def main(argv=None) -> int:
                 zoom=args.zoom,
                 ev=args.ev,
             )
-    except (FileNotFoundError, ConnectionError, RuntimeError, OSError) as exc:
+    except (FileNotFoundError, ConnectionError, PermissionError, RuntimeError, OSError) as exc:
         print(f"hdc_camera: {exc}", file=sys.stderr)
         return 1
 
@@ -749,12 +798,18 @@ def main(argv=None) -> int:
             control_host=args.control_host,
             control_port=args.control_port,
             debug_dir=args.debug_dir,
+            capture_dir=args.capture_dir,
             auto_focus_stack=not args.no_auto_stack,
         ) as server:
-            print("HarmonyOS USB Camera Bridge (hdc) started.")
+            mode_label = f"Wi-Fi LAN ({client.base_url})" if wifi_mode else "USB (hdc)"
+            print(f"HarmonyOS Camera Bridge [{mode_label}] started.")
             print(f"  Phone camera : {snap.get('cameraLabel')} ({snap.get('width')}x{snap.get('height')})")
             print(f"  Macro        : supported={snap.get('macroSupported')} enabled={snap.get('macroEnabled')}")
             print(f"  Tilt / Roll  : {snap.get('pitchTiltDeg')} deg / {snap.get('rollDeg')} deg")
+            if server.capture_dir is not None:
+                print(f"  Capture dir  : {server.capture_dir}")
+            if server.debug_dir is not None:
+                print(f"  Debug dir    : {server.debug_dir}")
             print()
             print("Endpoints:")
             print(f"  curl {server.control_url}/status")

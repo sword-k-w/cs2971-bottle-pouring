@@ -10,7 +10,7 @@ from time import monotonic, sleep
 import numpy as np
 
 from grab_and_move.console_feedback import fresh_stamp, holding_opening
-from grab_and_move.pick_confirmation import HumanConfirmation
+from grab_and_move.pick_confirmation import ConfirmationFree, ConfirmationPolicy, HumanConfirmation
 from grab_and_move.pivot import J6_POUR_TILT_DEG, ArmModel, check, validate_motion, vector
 from grab_and_move.pivot_control import TiltController, align, check_pose
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
@@ -41,7 +41,7 @@ def verify_prepared(status):
     return error
 
 
-def precheck(http, cal, *, prepared):
+def precheck(http, cal, *, prepared, confirmation: ConfirmationPolicy = HumanConfirmation()):
     """Confirm only reported site warnings before taking control, then re-read the robot."""
     required = REQUIRED if prepared else BEFORE_CONTROL
     status = http.ready(required=required)
@@ -53,7 +53,9 @@ def precheck(http, cal, *, prepared):
             error = verify_prepared(status)
         if not warnings or attempt:
             break
-        confirm_site_warnings(warnings, HumanConfirmation())
+        confirm_site_warnings(warnings, confirmation)
+        if isinstance(confirmation, ConfirmationFree):
+            print("免确认模式，跳过 verified 输入，重新核对设备状态。", flush=True)
         status = http.ready(required=required)
     if prepared:
         job = status["job"]
@@ -269,16 +271,17 @@ DEFAULT_REFERENCE = DEFAULT_CALIBRATION_DIR/"pour"
 
 @contextmanager
 def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL,
-              sdk_port=50051, approach_only=False):
+              sdk_port=50051, approach_only=False, confirmation: ConfirmationPolicy = HumanConfirmation()):
     """After preparation, yield a TiltController or just the final ApproachResult. No automatic return."""
     import grpc
     from x2robot import sdk
 
+    check(approach_only or not isinstance(confirmation, ConfirmationFree), "免确认仅适用于 J6 粗调")
     cal = calibration(calibration_path)
     ref = Reference.load(directory, cal)
     planner = PivotPlanner(client, model, ref, cal)
     http = PickHTTP(server)
-    warnings = precheck(http, cal, prepared=True)
+    warnings = precheck(http, cal, prepared=True, confirmation=confirmation)
     with grpc.insecure_channel(f"{http.host}:{sdk_port}",
                                options=(("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0))) as channel:
         kind = sdk.SystemStub(channel).get_model_type(timeout=2.).model_type
@@ -300,6 +303,8 @@ def main(argv=None):
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CAL)
     parser.add_argument("--server", help="控制台 HOST:8088")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
+    parser.add_argument("--confirmation-mode", choices=("human", "free"), default="human",
+                        help="J6 粗调时，free 表示现场已核实常驻误报，跳过 verified 输入，保留状态复核")
     motion = parser.add_mutually_exclusive_group()
     motion.add_argument("--tilt", nargs=2, type=float, action="append", metavar=("DEG", "DEG_PER_S"),
                         help="瓶身绝对倾角 30–90°，角速度 5–20°/s，可重复指定")
@@ -310,6 +315,8 @@ def main(argv=None):
     mode.add_argument("--capture", action="store_true", help="只读记录参考位姿和四图")
     mode.add_argument("--execute", action="store_true", help="确认左爪持瓶、全程净空、急停值守，立即执行")
     args = parser.parse_args(argv)
+    if args.confirmation_mode == "free" and not (args.execute and args.approach_only):
+        parser.error("--confirmation-mode free 仅适用于 --approach-only --execute")
     if (args.check or args.capture or args.execute) and not args.server:
         parser.error("检查、采集或执行需要 --server")
     if (args.capture or args.check) and (args.tilt or args.approach_only):
@@ -332,9 +339,10 @@ def main(argv=None):
         print("已记录参考，请补充 reference.json 的 bottle 字段")
     elif args.execute:
         from openai import OpenAI
+        confirmation = ConfirmationFree() if args.confirmation_mode == "free" else HumanConfirmation()
         with OpenAI(timeout=40., max_retries=0) as client, open_pour(
                 args.server, args.reference, client=client, model=args.model, calibration_path=args.calibration,
-                approach_only=args.approach_only) as ctrl:
+                approach_only=args.approach_only, confirmation=confirmation) as ctrl:
             if args.approach_only:
                 p = ctrl.preview
                 error = np.subtract(p.pour_lip_m, ctrl.rim_m)*1000

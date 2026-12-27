@@ -128,6 +128,8 @@ class TripTests(TestCase):
             pose["position_m"][2] += .05
         else:
             pose["position_m"][0] += -.04 if data["subtask"]["action"] == "retreat" else .03
+        if data["subtask"]["action"] == "receive":
+            pose["blocked"] = False
         return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **pose))
 
     def cli(self, direction, *options):
