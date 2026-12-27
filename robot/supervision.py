@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from threading import TIMEOUT_MAX, Event, Thread
+from threading import TIMEOUT_MAX, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
 from typing import Protocol, TypeVar, get_args
@@ -17,7 +17,7 @@ from .errors import ConnectionLost, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import RobotFeedback
 from .results import Device, DeviceStop, Failure, StopResult
 from .stopping import collect_stop
-from .types import ActionContext, MotionState
+from .types import ActionContext, Arm, MotionState, SessionPhase
 
 _T = TypeVar("_T")
 
@@ -76,6 +76,40 @@ class SupervisionPolicy:
 
     measured_only: bool = False
 
+    def accepts_health(self, state: RobotFeedback) -> bool:
+        if state.health != "UNKNOWN" or not self.measured_only:
+            return state.health == "OK"
+        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
+        return all(d.health != "FAULT" for d in devices)
+
+    def accepts_idle(self, state: RobotFeedback) -> bool:
+        if not self.measured_only:
+            return state.strictly_stationary
+        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
+        return state.base.is_navigating is not True and not any(d.is_moving is True for d in devices)
+
+    def accepts_empty(self, state: RobotFeedback) -> bool:
+        if not self.measured_only:
+            return state.empty_grippers
+        return all(g.contact != "CANDIDATE" for g in state.grippers.values())
+
+    def accepts_contact(self, state: RobotFeedback, arm: Arm) -> bool:
+        contact = state.grippers[arm].contact
+        return contact != "NONE" if self.measured_only else contact == "CANDIDATE"
+
+
+@dataclass(frozen=True)
+class SessionStatus:
+    """Local supervision state for display. Reading it never calls the driver."""
+
+    phase: SessionPhase
+    motion: MotionState
+    device: Device | None
+    request_id: str | None
+    connected: bool
+    lease_active: bool
+    heartbeat_age_s: float | None
+
 
 class SupervisedSession:
     """Owner-side component for a staged runtime. Enter read-only, explicitly acquire once."""
@@ -92,12 +126,16 @@ class SupervisedSession:
         self._clock = clock
         self._control = ControlManager(self.session_id, clock=clock)
         self._opened = False
+        self._connected = False
+        self._last_pulse: float | None = None
         self._closed = False
         self._attempted = False
         self._leased = False
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
         self._feedback: RobotFeedback | None = None
+        # Serialize acquisition through acceptance. The watchdog and stop path never wait on this lock.
+        self._feedback_lock = Lock()
         self._quit = Event()
         self._workers: list[Thread] = []
         self._stopping = False
@@ -109,6 +147,19 @@ class SupervisedSession:
     @property
     def motion_state(self) -> MotionState:
         return self._control.motion_state
+
+    @property
+    def status(self) -> SessionStatus:
+        with self._control.lock:
+            now = self._clock()
+            active = self._control.active
+            return SessionStatus(
+                self._control.grant.phase, self.motion_state, self._control.active_device,
+                active.request_id if active else None,
+                self._connected and not self._closed,
+                self._leased and not self._quit.is_set() and now < self._lease_until,
+                None if self._last_pulse is None else max(0.0, now - self._last_pulse),
+            )
 
     @property
     def stop_result(self) -> StopResult | None:
@@ -128,6 +179,7 @@ class SupervisedSession:
         self._opened = True
         try:
             self._backend.connect(self.session_id, self._limits.io_timeout_s)
+            self._connected = True
             self.preflight()
         except BaseException:
             self._cleanup()
@@ -139,17 +191,9 @@ class SupervisedSession:
             raise RobotError("not_in_preflight")
         state = self._backend.feedback(self._limits.io_timeout_s)
         self._accept(state)
-        if self._initial_unverified(state):
+        if not self._policy.accepts_idle(state) or not self._policy.accepts_empty(state):
             raise RobotError("unverified_initial_state")
         return state
-
-    def _initial_unverified(self, state: RobotFeedback) -> bool:
-        if not self._policy.measured_only:
-            return not state.stationary or not state.empty_grippers
-        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
-        return (state.base.is_navigating is True
-                or any(d.is_moving is True for d in devices)
-                or any(g.contact == "CANDIDATE" for g in state.grippers.values()))
 
     def acquire(self) -> ControlManager:
         """Called once by the owner thread. Share this manager with all staged views."""
@@ -188,13 +232,23 @@ class SupervisedSession:
             if now >= until or (self._ready and now >= self._lease_until):
                 raise ConnectionLost("lease_expired")
             self._lease_until = until
+            self._last_pulse = now
 
     def sample(self, timeout_s: float) -> RobotFeedback:
         """Read one accepted sample synchronously, alongside the monitor threads."""
         budget(timeout_s)
         if not self._opened or self._closed:
             raise RobotError("not_in_session")
-        return self._accept(self._backend.feedback(min(timeout_s, self._limits.io_timeout_s)))
+        end = self._clock() + timeout_s
+        if not self._feedback_lock.acquire(timeout=min(timeout_s, TIMEOUT_MAX)):
+            raise RobotTimeout("feedback_timeout")
+        try:
+            remaining = end - self._clock()
+            if remaining <= 0:
+                raise RobotTimeout("feedback_timeout")
+            return self._accept(self._backend.feedback(min(remaining, self._limits.io_timeout_s)))
+        finally:
+            self._feedback_lock.release()
 
     def _accept(self, state: RobotFeedback) -> RobotFeedback:
         devices = {
@@ -206,7 +260,7 @@ class SupervisedSession:
         with self._control.lock:
             now = self._clock()
             until = min(stamps) + self._limits.feedback_timeout_s
-            if state.session_id != self.session_id or state.health != "OK":
+            if state.session_id != self.session_id or not self._policy.accepts_health(state):
                 raise RobotError("unverified_feedback")
             if self._feedback is not None and state.sample_seq <= self._feedback.sample_seq:
                 raise RobotError("replayed_feedback")
@@ -224,16 +278,15 @@ class SupervisedSession:
                 ):
                     raise RobotError("unverified_motion")
                 grant = self._control.grant
-                if grant.phase in ("paused", "pour") and grant.arm is not None:
-                    contact = state.grippers[grant.arm].contact
-                    lost = contact == "NONE" if self._policy.measured_only else contact != "CANDIDATE"
-                    if lost:
-                        raise RobotError("hold_lost")
+                if (grant.phase in ("paused", "pour") and grant.arm is not None
+                        and not self._policy.accepts_contact(state, grant.arm)):
+                    raise RobotError("hold_lost")
             self._feedback, self._feedback_until = state, until
             return state
 
     def _sample(self) -> None:
-        self._accept(self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s)))
+        with self._feedback_lock:
+            self._accept(self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s)))
 
     def _monitor(self, name: str, interval: float, check: Callable[[], None]) -> None:
         while not self._quit.wait(interval):

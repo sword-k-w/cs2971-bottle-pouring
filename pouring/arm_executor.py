@@ -11,6 +11,7 @@ from controller.validation import validate_binding
 from robot.errors import RobotError
 from robot.feedback import RobotFeedback
 from robot.interfaces import ArmRobot
+from robot.supervision import SupervisionPolicy
 from robot.trajectory import CartesianPoint, CartesianTrajectory
 from robot.types import Pose
 
@@ -24,6 +25,7 @@ class ArmRobotPourExecutor:
     complete_cycle_trajectory: bool = False
     timeout_s: float = 30.0
     upright_tolerance_deg: float = 0.5
+    measured_only: bool = False
 
     def __post_init__(self) -> None:
         validate_binding(StageSession(self.devices), self.ready, "pour")
@@ -34,9 +36,9 @@ class ArmRobotPourExecutor:
         self._cycle_already_upright = False
 
     def _check_feedback(self, feedback: RobotFeedback) -> None:
-        if (feedback.session_id != self.ready.robot.session_id or feedback.health != "OK"
-                or not feedback.stationary
-                or feedback.grippers[self.ready.arm].contact != "CANDIDATE"):
+        policy = SupervisionPolicy(measured_only=self.measured_only)
+        if (feedback.session_id != self.ready.robot.session_id or not policy.accepts_health(feedback)
+                or not policy.accepts_idle(feedback) or not policy.accepts_contact(feedback, self.ready.arm)):
             raise ValueError("unverified_hold")
 
     def _upright_pose(self, feedback: RobotFeedback) -> Pose:

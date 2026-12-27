@@ -17,7 +17,7 @@ authorization**.
   in ``AdapterLimits.benign_component_faults`` (body and both grippers on
   EX001, per the team decision) keep their raw report as a warning and do not
   block. Devices without any component report stay ``UNKNOWN``; accepting
-  ``UNKNOWN`` feedback is a supervision policy that has not been decided yet.
+  ``UNKNOWN`` feedback is controlled by SupervisionPolicy.
 - ``stop_device`` issues the raw stop and returns honest evidence: a stop
   request that was not sent is ``requested=False``, and confirmation stays
   ``None`` until a measured standstill criterion is established on site.
@@ -30,13 +30,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from ._checks import text
 from .errors import RobotError
 from .feedback import RobotFeedback, SensorFrame
 from .results import Device, DeviceStop, Failure
-from .x1_offline import AdapterLimits, PinchPose, X1OfflineAdapter
+from .types import Vector3
+from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdapter
 
 # SDK calls each live wrapper must map, for the real-machine verification pass:
 # connect      -> channel setup and read-only handshake
@@ -54,6 +55,24 @@ from .x1_offline import AdapterLimits, PinchPose, X1OfflineAdapter
 # move_base    -> relative chassis command, blocking until completion
 # release      -> lease and work-mode hand-back
 # close        -> channel teardown, safe after partial setup
+
+
+@runtime_checkable
+class ArmConsoleConnection(Protocol):
+    """Optional asynchronous console jobs under the existing X1 lease."""
+
+    def arm_status(self, timeout_s: float) -> dict[str, Any]: ...
+    def submit_joints(self, side: str, positions: tuple[float, ...], speed: float,
+                      timeout_s: float) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class MovePoseConnection(ArmConsoleConnection, Protocol):
+    """Additional console operations for the poses before and after travel."""
+
+    def lift_status(self, timeout_s: float) -> dict[str, Any]: ...
+    def submit_lift(self, height_m: float, timeout_s: float) -> dict[str, Any]: ...
+    def submit_joint_home(self, side: str, timeout_s: float) -> dict[str, Any]: ...
 
 
 class X1Connection(Protocol):
@@ -82,6 +101,9 @@ class X1Connection(Protocol):
     def set_lift(self, height_m: float, timeout_s: float) -> None: ...
     def set_head(self, yaw_rad: float, pitch_rad: float, timeout_s: float) -> None: ...
     def move_base(self, distance_m: float, angle_rad: float, timeout_s: float) -> None: ...
+    def start_route(self, points: tuple[Vector3, ...], timeout_s: float) -> None:
+        """Submit one robot-relative navigation path. The runtime monitors completion."""
+        ...
     def release(self, timeout_s: float) -> None: ...
     def close(self, timeout_s: float) -> None:
         """Also safe after partial connection. Report incomplete cleanup."""
@@ -102,6 +124,7 @@ class X1Backend:
         self._clock = clock
         self._session_id: str | None = None
         self._sample_seq = 0
+        self.latest_sample: OfflineFeedback | None = None
         self._opened = False
         self._acquired = False
         self.rollback_errors: list[Exception] = []
@@ -119,6 +142,7 @@ class X1Backend:
         round_data = self._connection.read_state(timeout_s)
         result = self._adapter.adapt(round_data, self._session_id, self._sample_seq + 1,
                                      now_s=self._clock())
+        self.latest_sample = result
         if not result.usable:
             raise RobotError("unverified_feedback: " + "; ".join(result.rejections))
         self._sample_seq += 1

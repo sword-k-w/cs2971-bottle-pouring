@@ -317,7 +317,8 @@ class X1OfflineAdapter:
             if key not in dict(_COMPONENT_DEVICES) and value != "ok":
                 suffix = " (known benign)" if key in self._limits.benign_component_faults else ""
                 warnings.add(f"component_health: {key}={value}{suffix}")
-        if safety.get("emergency_stop_active") is True:
+        emergency = safety.get("emergency_stop_active") is True
+        if emergency:
             warnings.add("emergency_stop_active")
         fault_alerts = safety.get("fault_alerts")
         if isinstance(fault_alerts, list) and fault_alerts:
@@ -327,17 +328,24 @@ class X1OfflineAdapter:
         if active_errors:
             warnings.add(f"active_error_count: {active_errors}")
 
-        # Base motion flags and odometry, only from measured reports.
+        # General supervision keeps the ambiguous vendor flags unknown (see
+        # docs/x1-device.md). Route execution also checks the raw pair alongside
+        # map pose or odometry. A partial or malformed pair cannot authorize a route.
         motion = _nested(status, "motion")
-        base_moving, base_navigating = motion.get("is_moving"), motion.get("is_navigating")
+        base_moving = base_navigating = None
+        energy = _nested(status, "energy")
+        velocity_ready = (
+            safety.get("emergency_stop_active") is False and fault_alerts == [] and active_errors == 0
+            and energy.get("has_power_fault") is False and energy.get("is_charging") is False
+            and not motion.get("is_path_blocked") and not motion.get("blocked_reason")
+            and all(execution.get(f"arm_state_{side}") == "idle" for side in ("left", "right"))
+        )
         for field in ("is_moving", "is_navigating"):
             motion_value = motion.get(field)
-            if motion_value is not None and type(motion_value) is not bool:
+            if motion_value is True:
+                warnings.add(f"base reports {field} (ignored)")
+            elif motion_value is not None and type(motion_value) is not bool:
                 warnings.add(f"unexpected motion.{field} value")
-                if field == "is_moving":
-                    base_moving = None
-                else:
-                    base_navigating = None
         odometry = None
         base_time = times.get("start")
         if odom is None:
@@ -418,8 +426,11 @@ class X1OfflineAdapter:
         assert joints is not None and status is not None and head is not None
         assert head_yaw is not None and head_pitch is not None and lift_m is not None
         joints_time = times["joints"]
-        overall: Health = "OK" if all(v == "OK" for v in health_by_device.values()) else \
-            "FAULT" if any(v == "FAULT" for v in health_by_device.values()) else "UNKNOWN"
+        overall: Health = "UNKNOWN"
+        if emergency or "FAULT" in health_by_device.values():
+            overall = "FAULT"
+        elif all(v == "OK" for v in health_by_device.values()):
+            overall = "OK"
         feedback = RobotFeedback(
             session_id=session_id,
             sample_seq=sample_seq,
@@ -447,6 +458,9 @@ class X1OfflineAdapter:
                 base_navigating, odometry,
                 sampled_at_s=base_time if base_time is not None else joints_time,
                 is_moving=base_moving, health=health_by_device["base"],
+                velocity_ready=velocity_ready,
+                route_flags=(motion["is_moving"], motion["is_navigating"])
+                if all(type(motion.get(k)) is bool for k in ("is_moving", "is_navigating")) else None,
             ),
             head=HeadState(
                 head_yaw, head_pitch,

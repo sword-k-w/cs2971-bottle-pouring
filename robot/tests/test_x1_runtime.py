@@ -1,7 +1,9 @@
 """Offline staged-runtime tests over a fake X1 connection. No SDK, hardware or sockets."""
 
 import unittest
-from unittest.mock import Mock
+from dataclasses import replace
+from math import atan2, cos, pi, sin
+from unittest.mock import Mock, patch
 
 from robot.errors import ObservationError, RobotError, StopUnconfirmed
 from robot.fixtures import sample_frames
@@ -9,6 +11,7 @@ from robot.supervision import SupervisionLimits, SupervisionPolicy
 from robot.tests.test_x1_offline import (
     LEFT_POSITIONS,
     make_round,
+    odom_msg,
     status_msg,
     synthetic_pinch,
 )
@@ -144,9 +147,13 @@ class FakeX1:
     def move_base(self, distance_m, angle_rad, timeout_s):
         self.calls.append("move_base")
         self.command_hook("base", (distance_m, angle_rad), timeout_s)
-        if self.moves:
-            position = self.round_data["odom"]["msg"]["pose"]["pose"]["position"]
-            position["x"] += distance_m
+        if self.moves and self.round_data.get("odom"):
+            pose = self.round_data["odom"]["msg"]["pose"]["pose"]
+            q = pose["orientation"]
+            yaw = 2 * atan2(q["z"], q["w"])
+            pose["position"]["x"] += distance_m * cos(yaw)
+            pose["position"]["y"] += distance_m * sin(yaw)
+            q.update(z=sin((yaw + angle_rad) / 2), w=cos((yaw + angle_rad) / 2))
 
     def release(self, timeout_s):
         self.calls.append("release")
@@ -195,6 +202,21 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(connection.calls.count("move_joint:left"), 2)
             self.assertEqual(result.state.positions_rad, shift(LEFT_POSITIONS, 0.1))
 
+    def test_stop_during_first_segment_prevents_second_command(self):
+        connection = FakeX1(make_round())
+        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=10)
+            path = JointTrajectory("left", (JointPoint(0, LEFT_POSITIONS), JointPoint(1, TARGET),
+                                            JointPoint(2, shift(LEFT_POSITIONS, 0.1))))
+            connection.command_hook.side_effect = lambda *_: runtime.stop(reason="operator_stop")
+            result = robot.arm.execute_trajectory(path, context=ctx)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertEqual(runtime.phase, "stopped")
+            # Drain the single SDK worker before closing the fake connection.
+            runtime._pool.submit(lambda: None).result(timeout=1)
+            self.assertEqual(connection.calls.count("move_joint:left"), 1)
+
     def test_cartesian_trajectory_uses_ik(self):
         connection = FakeX1(make_round())
         with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
@@ -208,16 +230,23 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result.status, "SUCCEEDED")
             self.assertEqual(connection.calls.count("move_joint:right"), 1)
 
-    def test_arrival_mismatch_stops_the_session(self):
+    def test_missing_arrival_polls_until_deadline_and_stops(self):
+        long_limits = SupervisionLimits(
+            heartbeat_s=.01, lease_timeout_s=10, sample_s=.01, feedback_timeout_s=10,
+            stop_timeout_s=.3, io_timeout_s=.5,
+        )
         connection = FakeX1(make_round())
         connection.moves = False  # the robot reports it never reached the target
-        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+        connection.command_hook.side_effect = lambda *args: connection.now.__setitem__(0, 106.1)
+        with self.assertRaises(StopUnconfirmed), build(
+            connection, clock=lambda: connection.now[0], limits=long_limits,
+        ) as runtime:
             robot, obs = observe(runtime)
-            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=10)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=5)
             path = JointTrajectory("left", (JointPoint(0, LEFT_POSITIONS), JointPoint(1, TARGET)))
             result = robot.arm.execute_trajectory(path, context=ctx)
             self.assertEqual(result.status, "UNKNOWN")
-            self.assertEqual(result.error.code, "unverified_arrival")
+            self.assertEqual(result.error.code, "deadline")
             self.assertIsNone(result.last_confirmed_index)
             runtime.wait_for_stop(2)
             self.assertEqual(runtime.motion_state, "FAULT")
@@ -264,14 +293,98 @@ class RuntimeTests(unittest.TestCase):
             closed = robot.gripper.close("right", context=fresh())
             self.assertEqual(closed.state.opening_rad, 0.2)
 
-    def test_base_move_blocks_without_odometry(self):
+    def test_relative_move_without_odometry_reports_sdk_completion_only(self):
         connection = FakeX1(make_round(odom=None))
         with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
             robot, obs = observe(runtime)
-            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=10)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
             result = robot.base.move(0.5, context=ctx)
+            self.assertEqual(result.status, "SUCCEEDED")
+            self.assertIsNone(result.state.odometry)
+            self.assertIn("odometry missing", runtime.latest_sample.warnings)
+            self.assertEqual(connection.calls.count("move_base"), 1)
+            self.assertNotIn("stop:base", connection.calls)
+
+    def test_base_uses_start_heading_and_wraps_yaw(self):
+        connection = FakeX1(make_round())
+        connection.round_data["odom"]["msg"] = odom_msg(z_quat=sin(pi / 4), w_quat=cos(pi / 4))
+        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+            move = robot.base.move(-0.3, context=ctx)
+            self.assertEqual(move.status, "SUCCEEDED")
+            self.assertAlmostEqual(move.state.odometry[0], 0.5)
+            self.assertAlmostEqual(move.state.odometry[1], -0.3)
+            obs = robot.get_observation(required=(), timeout_s=1)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+            turn = robot.base.rotate(0.75 * pi, context=ctx)
+            self.assertEqual(turn.status, "SUCCEEDED")
+            self.assertAlmostEqual(turn.state.odometry[2], -0.75 * pi)
+
+    def test_base_waits_for_measured_arrival_without_resending(self):
+        connection = FakeX1(make_round())
+        connection.moves = False
+
+        def advance(_):
+            connection.round_data["odom"]["msg"] = odom_msg(x=0.999)
+
+        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+            with patch("robot.x1_runtime.sleep", side_effect=advance) as wait:
+                result = robot.base.move(0.5, context=ctx)
+            self.assertEqual(result.status, "SUCCEEDED")
+            self.assertEqual(wait.call_count, 1)
+            self.assertEqual(connection.calls.count("move_base"), 1)
+            self.assertEqual(result.state.odometry[0], 0.999)
+
+    def test_base_misses_deadline_if_odometry_does_not_reach_target(self):
+        for cmd, amount, odom in (
+            ("move", 0.5, odom_msg()), ("rotate", 0.3, odom_msg()),
+            ("move", 0.001, odom_msg()), ("rotate", -0.001, odom_msg()),
+            ("rotate", 2 * pi, odom_msg()), ("move", 0.5, odom_msg(x=1, y=0.2)),
+            ("move", 0.5, odom_msg(x=1, z_quat=sin(0.1), w_quat=cos(0.1))),
+        ):
+            with self.subTest(cmd=cmd, amount=amount, odom=odom):
+                self.assert_base_timeout(cmd, amount, odom)
+
+    def assert_base_timeout(self, cmd, amount, odom):
+        connection = FakeX1(make_round())
+        connection.moves = False
+        connection.command_hook.side_effect = lambda *_: connection.round_data["odom"].update(msg=odom)
+
+        def advance(seconds):
+            connection.now[0] += seconds
+
+        with self.assertRaises(StopUnconfirmed), build(connection, clock=lambda: connection.now[0]) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=0.5)
+            with patch("robot.x1_runtime.sleep", side_effect=advance):
+                result = getattr(robot.base, cmd)(amount, context=ctx)
             self.assertEqual(result.status, "UNKNOWN")
-            self.assertEqual(result.error.code, "unverified_base")
+            self.assertIsNone(result.state)
+            self.assertIsNotNone(runtime.wait_for_stop(2))
+            self.assertEqual(connection.calls.count("move_base"), 1)
+            self.assertIn("stop:base", connection.calls)
+
+    def test_base_tolerates_transient_odometry_gap_without_resending(self):
+        connection = FakeX1(make_round())
+        connection.moves = False
+        odom = connection.round_data["odom"]
+        connection.command_hook.side_effect = lambda *_: connection.round_data.pop("odom")
+
+        def restore(_):
+            odom["msg"] = odom_msg(x=1.0)
+            connection.round_data["odom"] = odom
+
+        with self.assertRaises(StopUnconfirmed), build(connection) as runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+            with patch("robot.x1_runtime.sleep", side_effect=restore):
+                result = robot.base.move(0.5, context=ctx)
+            self.assertEqual(result.status, "SUCCEEDED")
+            self.assertEqual(connection.calls.count("move_base"), 1)
+            self.assertNotIn("stop:base", connection.calls)
 
     def test_observation_frames_and_warnings(self):
         connection = FakeX1(make_round())
@@ -342,6 +455,13 @@ class RuntimeTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_base_tolerances(self):
+        for value in (True, -0.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                replace(CONFIG, base_position_tolerance_m=value)
+            with self.assertRaises(ValueError):
+                replace(CONFIG, base_heading_tolerance_rad=value)
+
     def test_config_validation(self):
         with self.assertRaises(ValueError):
             X1RuntimeConfig(calibration_id="", arrival_tolerance_rad=0.01,

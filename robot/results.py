@@ -65,10 +65,10 @@ class ExecutionResult(Generic[_State]):
         if self.state is not None and not isinstance(self.state, DeviceState):
             raise ValueError("Expected measured device state")
         if self.status == "SUCCEEDED":
-            if self.state is None or self.state.health != "OK" or self.state.is_moving is True:
-                raise ValueError("Successful motion needs verified non-moving device feedback")
+            if self.state is None or self.state.health == "FAULT" or self.state.is_moving is True:
+                raise ValueError("Successful motion requires device feedback without a fault or active motion")
             if isinstance(self.state, BaseState) and self.state.is_navigating is True:
-                raise ValueError("Base navigation must be confirmed inactive")
+                raise ValueError("Base navigation is active")
         if self.status == "INTERRUPTED" and self.stop_confirmed is not True:
             raise ValueError("Interrupted motion needs a confirmed stop")
         if self.status in ("SUCCEEDED", "REJECTED") and self.stop_confirmed is not None:

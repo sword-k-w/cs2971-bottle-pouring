@@ -1,0 +1,181 @@
+"""标准路线的断流恢复、短时频率保护和已退出试验的断点校验。"""
+
+import json
+from math import isfinite, radians
+from time import monotonic, sleep
+
+from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
+from grab_and_move.route_execution import Checkpoint, point, stationary, verify_end, verify_start
+from grab_and_move.routes import BaseGoal, angle, load_standard_route
+from grab_and_move.tracking import pose_error, track_drive
+from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
+
+
+MAX_RECOVERY_ATTEMPTS = len(RETRY_DELAYS)
+INTERRUPTION_WINDOW_S = 30.
+MAX_INTERRUPTION_EVENTS = 3
+
+
+class RouteRecovery:
+    """同一次中断的续跑次数由重新接管和 SDK 原地恢复共享。"""
+
+    def __init__(self, route_log):
+        self.route_log = route_log
+        self.last_progress = None
+        self.attempts = 0
+        self.recent = []
+
+    def retry(self, error):
+        # 只认路线执行的已应答采样和已完成阶段。停稳、预检、重新接管都不算恢复成功。
+        log = self.route_log
+        progress = (len(log["samples"]), len(log["stages"]))
+        if progress != self.last_progress:
+            now = monotonic()
+            self.recent = [t for t in self.recent if now-t < INTERRUPTION_WINDOW_S]
+            if len(self.recent) >= MAX_INTERRUPTION_EVENTS:
+                raise RobotError(f"{INTERRUPTION_WINDOW_S:g} 秒内第 {len(self.recent)+1} 次断流，"
+                                 "中断过于频繁，保持停车") from error
+            self.recent.append(now)
+            self.last_progress = progress
+            self.attempts = 0
+        if self.attempts >= MAX_RECOVERY_ATTEMPTS:
+            label = "定位" if isinstance(error, MapStreamUnavailable) else "控制台反馈"
+            raise RobotError(f"{label}连续 {self.attempts} 次恢复失败，保持停车。{error}") from error
+        self.attempts += 1
+        return self.attempts
+
+
+def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, auto_localize=False):
+    """调用前已确认零速指令应答。只在原租约和原速度模式下重新读取反馈。"""
+    if auto_localize and isinstance(error, MapStreamUnavailable):
+        raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
+    events = log.setdefault("recoveries", [])
+    start = monotonic()
+    event = dict(stage=checkpoint.stage, progress_m=checkpoint.progress_m,
+                 pose=point(checkpoint.pose), error=str(error), t=start-log["start"],
+                 attempts=[], verified=False)
+    events.append(event)
+    print(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。", flush=True)
+    for delay in RETRY_DELAYS:
+        number = recovery.retry(error)
+        sleep(delay)
+        if monotonic()-start >= 6.:
+            break
+        attempt = {"attempt": number, "elapsed_s": monotonic()-start}
+        event["attempts"].append(attempt)
+        try:
+            base.verify_velocity_mode()
+            stopped = stationary(base, guard, timeout=min(3., 6.-(monotonic()-start)),
+                                 reference=checkpoint.pose)
+            console.stationary()  # Independent odometry and motion flags, not just zero ACK.
+            base.verify_velocity_mode()
+        except TransientReadError as exc:
+            if auto_localize and isinstance(exc, MapStreamUnavailable):
+                raise
+            error = exc
+            attempt["error"] = str(exc)
+            continue
+        if monotonic()-start >= 6.:
+            break
+        event.update(verified=True, stopped_pose=point(stopped), pause_s=monotonic()-start)
+        print(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。", flush=True)
+        return stopped
+    raise RobotError("只读重连超限，保持停车并退出") from error
+
+
+def _pose(row):
+    if (not isinstance(row, list) or len(row) != 3
+            or not all(type(v) in (float, int) and isfinite(v) for v in row)):
+        raise ValueError("无效的断点位姿")
+    return BaseGoal(*row)
+
+
+def read_checkpoint(path, server, trial):
+    """只接受已停稳并释放的同机同向只读故障。目标和速度永远从当前路线重新计算。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data["trial_error"] not in ("RobotError 控制台 rpc HTTP 502", "RobotError 只读重连超限，保持停车并退出"):
+        raise ValueError("仅允许从已识别的只读通信故障续跑")
+    return _route_checkpoint(data, server, trial)
+
+
+def read_drive_checkpoint(path, server):
+    """只解析原始持瓶去程的看门狗故障记录，不能作为自动恢复授权。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    route = load_standard_route("to_tray_2")
+    steps = data["steps"]
+    expected = {"outbound": ["pick", "prepare", "to_tray_2"], "carry": ["to_tray_2"]}
+    if (data["server"] != server or data["backend"] != "sdk" or data["ok"] is not False
+            or data["map_name"] != route.map_name or data.get("resume_drive")
+            or [s["trial"] for s in steps] != expected.get(data["direction"])
+            or not all(s["ok"] is True for s in steps[:-1])):
+        raise ValueError("需要同机、同地图、在底盘移动中断的原始持瓶去程日志")
+    drive = steps[-1]
+    if (drive["map_name"] != route.map_name or drive["trial_error"] != data["error"]
+            or drive["trial_error"] != "StopUnconfirmed 独立停车请求失败，立即现场急停"):
+        raise ValueError("该入口仅用于独立停车请求失败后已复核停稳的去程")
+    opening = data["left_opening_rad"]
+    if not holding_opening(opening, "left"):
+        raise ValueError("缺少有效的原始持瓶开度")
+    checkpoint = _route_checkpoint(drive, server, route.name)
+    last = drive["samples"][-1]
+    if (not all(finite_number(last[k]) for k in ("v", "w", "write_ms"))
+            or not 0 <= last["v"] <= .05 or abs(last["w"]) > .12 + 1e-12 or last["write_ms"] < 0):
+        raise ValueError("断点指令或应答无效")
+    return checkpoint, opening, data.get("color")
+
+
+def manual_drive_position(checkpoint, samples):
+    """冷启动只允许在原阶段内核对小幅停车位移，绝不向下一阶段跳转。"""
+    stage = load_standard_route("to_tray_2").stages[checkpoint.stage-1]
+    if len(samples) != 3:
+        raise RobotError("需要三帧有效的地图位姿")
+    for row in samples:
+        pose = _pose(row["pose"])
+        progress = checkpoint.progress_m
+        if stage.kind == "DRIVE":
+            _, progress = track_drive(pose, stage, progress)
+            advance = progress - checkpoint.progress_m
+            delta = pose.relative_to(checkpoint.pose)
+            # 只抵消沿原路线前行的部分。横向、后退及航向仍按断点容差检查。
+            if advance > .05 or pose.distance(checkpoint.pose) > .05:
+                raise RobotError("停车位移超过 5 cm，不能从原断点恢复")
+            verify_start(delta, BaseGoal(advance, 0., 0.))
+        else:
+            verify_start(pose, checkpoint.pose)
+    return Checkpoint(checkpoint.stage, pose, progress)
+
+
+def _route_checkpoint(data, server, trial):
+    route = load_standard_route(trial)
+    if (data["server"] != server or data["backend"] != "sdk" or data["trial"] != trial
+            or data["ok"] is not False or data["stopped"] is not True or data["released"] is not True
+            or data.get("release_error") or data.get("recheck_error")
+            or data.get("resume_from") or data.get("map_name", route.map_name) != route.map_name):
+        raise ValueError("日志与本次路线、机器人或停稳释放条件不匹配")
+    if not data["samples"]:
+        raise ValueError("没有运动记录")
+    last = data["samples"][-1]
+    index = last["stage"]
+    if (type(index) is not int or not 1 <= index <= len(route.stages)
+            or len(data["stages"]) != index-1 or "write_ms" not in last
+            or not (last["v"] or last["w"])):
+        raise ValueError("中断阶段或最后一条指令的应答不明确")
+    verify_start(_pose(data["origin"]), route.start, stage_index=1)
+    for i, completed in enumerate(data["stages"], 1):
+        stage = route.stages[i-1]
+        if completed["stage"] != i or _pose(completed["goal"]) != stage.goal:
+            raise ValueError("已完成阶段与标准路线不一致")
+        verify_end(i, stage, *pose_error(_pose(completed["actual"]), stage.goal))
+    p = _pose(last["pose"])
+    stage = route.stages[index-1]
+    progress = last["progress_m"]
+    if type(progress) not in (int, float) or not 0. <= progress <= stage.length_m:
+        raise ValueError("断点进度超出行驶段")
+    if stage.kind == "ROTATE":
+        turned = angle(p.yaw_rad-stage.start.yaw_rad)
+        low, high = sorted((0., stage.delta_yaw_rad))
+        if not low-radians(3) <= turned <= high+radians(3):
+            raise ValueError("断点不在计划转角内")
+    else:
+        track_drive(p, stage, progress)
+    return Checkpoint(index, p, progress)

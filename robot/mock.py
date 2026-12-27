@@ -35,7 +35,7 @@ from .results import (
     ValidationResult,
 )
 from .trajectory import JointTrajectory, Trajectory
-from .types import ActionContext, Arm, MotionState, SessionPhase
+from .types import ActionContext, Arm, MotionState, SessionPhase, Vector3
 
 _T = TypeVar("_T", bound=DeviceState)
 
@@ -90,7 +90,7 @@ class MockRobot:
         s = self._state
         if (arm not in ("left", "right") or s.health != "OK"
                 or s.grippers[arm].contact != "CANDIDATE"
-                or not s.stationary
+                or not s.strictly_stationary
                 or s.arms[arm].tcp_pose.quaternion_xyzw[:2] != (0, 0)):
             raise RobotError("unverified_mock_hold")
 
@@ -236,7 +236,7 @@ class MockRobot:
             try:
                 if self._state.health != "OK":
                     raise ValueError("unhealthy_robot")
-                if not self._state.stationary:
+                if not self._state.strictly_stationary:
                     raise ValueError("unverified_start")
                 candidate, feedback = plan(self._state)
                 if feedback.is_moving is not False:
@@ -377,7 +377,7 @@ class _Arm(_Sides[ArmState]):
     @staticmethod
     def _target(state: RobotFeedback, path: Trajectory) -> ArmState:
         current = state.arms[path.arm]
-        if state.health != "OK" or not state.stationary:
+        if state.health != "OK" or not state.strictly_stationary:
             raise ValueError("unverified_start")
         if isinstance(path, JointTrajectory):
             if path.points[0].positions_rad != current.positions_rad:
@@ -470,6 +470,26 @@ class _Head(_Reader[HeadState]):
 
 
 class _Base(_Reader[BaseState]):
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        def plan(state: RobotFeedback) -> tuple[RobotFeedback, BaseState]:
+            if not points or state.base.odometry is None:
+                raise ValueError("missing_route_or_odometry")
+            x, y, yaw = state.base.odometry
+            c, s = cos(yaw), sin(yaw)
+            for dx, dy, turn in points:
+                pose = (x + c*dx - s*dy, y + s*dx + c*dy, yaw + turn)
+                base = replace(state.base, odometry=pose)
+                state = replace(state, base=base)
+                reached = arrived(state)
+            if not reached:
+                raise ValueError("route_goal_unconfirmed")
+            return state, base
+
+        return self._view._runtime._execute(self._view._grant, context, "base", plan)
+
     def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
         def plan(s: RobotFeedback) -> tuple[RobotFeedback, BaseState]:
             finite(distance, "distance_m")

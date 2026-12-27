@@ -6,10 +6,12 @@ business modules drive the real robot through the same interfaces they use
 against the mock. Everything here is offline-verified with a fake connection;
 no SDK is imported or executed.
 
-- One action is one blocking SDK command under ``SupervisedSession.run_step``.
+- SDK actions run blocking commands under ``SupervisedSession.run_step``.
   Trajectories move point by point: each joint target is commanded, then the
   measured arrival is verified against the commanded joints before the next
   point. Cartesian paths use an injected inverse-kinematics callable.
+- Optional asynchronous arm and lift jobs use ``X1ArmConsole`` in x1_console.py.
+  The same manager reserves the sequence through the last progress report.
 - Results follow the measured-only policy: a command that returned successfully
   and whose arrival was verified succeeds even when standstill stays unknown.
   Failures already start the session stop; they surface as ``UNKNOWN`` results
@@ -24,12 +26,13 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from math import isfinite
-from time import monotonic
+from math import cos, hypot, isfinite, pi, remainder, sin, tau
+from time import monotonic, sleep
 from types import TracebackType
 from typing import Generic, Literal, TypeVar, cast
 
 from ._checks import finite, text
+from .base_velocity import VelocityBase, VelocityGuard
 from .control import ControlManager, Grant, budget
 from .errors import ObservationError, RobotError, RobotTimeout, StopUnconfirmed
 from .feedback import (
@@ -52,11 +55,24 @@ from .results import (
     ValidationResult,
 )
 from .stopping import collect_stop
-from .supervision import SupervisedSession, SupervisionLimits, SupervisionPolicy
+from .supervision import (
+    SessionStatus,
+    SupervisedSession,
+    SupervisionLimits,
+    SupervisionPolicy,
+)
 from .trajectory import CartesianPoint, JointPoint, JointTrajectory, Trajectory
-from .types import ActionContext, Arm, JointPositions, MotionState, Pose, SessionPhase
+from .types import (
+    ActionContext,
+    Arm,
+    JointPositions,
+    MotionState,
+    Pose,
+    SessionPhase,
+    Vector3,
+)
 from .x1_backend import X1Backend, X1Connection
-from .x1_offline import AdapterLimits, PinchPose
+from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose
 
 _T = TypeVar("_T", bound=DeviceState)
 InverseKinematics = Callable[[Arm, Pose, JointPositions], JointPositions]
@@ -69,11 +85,15 @@ class X1RuntimeConfig:
     calibration_id: str
     arrival_tolerance_rad: float
     closed_opening_rad: float
+    base_position_tolerance_m: float = 0.01
+    base_heading_tolerance_rad: float = 0.01
 
     def __post_init__(self) -> None:
         text(self.calibration_id, "calibration_id")
         for name, value in (("arrival_tolerance_rad", self.arrival_tolerance_rad),
-                            ("closed_opening_rad", self.closed_opening_rad)):
+                            ("closed_opening_rad", self.closed_opening_rad),
+                            ("base_position_tolerance_m", self.base_position_tolerance_m),
+                            ("base_heading_tolerance_rad", self.base_heading_tolerance_rad)):
             if type(value) not in (float, int) or not isfinite(value) or value < 0:
                 raise ValueError(f"Expected nonnegative {name}")
 
@@ -87,11 +107,14 @@ class X1Runtime:
         self, connection: X1Connection, *, pinch_pose: PinchPose, ik: InverseKinematics,
         adapter_limits: AdapterLimits, supervision_limits: SupervisionLimits,
         policy: SupervisionPolicy, config: X1RuntimeConfig,
+        diagnostic: bool = False,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._connection = connection
         self._clock = clock
         self._config = config
+        self._policy = policy
+        self._diagnostic = diagnostic
         self._ik = ik
         self._limits = supervision_limits
         self._adapter_limits = adapter_limits
@@ -124,8 +147,21 @@ class X1Runtime:
         return self._session.motion_state
 
     @property
+    def status(self) -> SessionStatus:
+        return self._session.status
+
+    @property
+    def stop_result(self) -> StopResult | None:
+        return self._session.stop_result
+
+    @property
+    def latest_sample(self) -> OfflineFeedback | None:
+        """Last adapter report for display, including warnings and rejected rounds."""
+        return self._backend.latest_sample
+
+    @property
     def session_id(self) -> str:
-        return self._control_manager.grant.session_id
+        return self._session.session_id
 
     @property
     def handoff_id(self) -> str | None:
@@ -150,9 +186,8 @@ class X1Runtime:
 
     def _verify_hold(self, arm: Arm) -> None:
         state = self._session.sample(self._limits.io_timeout_s)
-        devices = (*state.arms.values(), *state.grippers.values(), state.base, state.lift, state.head)
-        if (arm not in ("left", "right") or state.grippers[arm].contact == "NONE"
-                or state.base.is_navigating is True or any(d.is_moving is True for d in devices)):
+        if (arm not in ("left", "right") or not self._policy.accepts_contact(state, arm)
+                or not self._policy.accepts_idle(state)):
             raise RobotError("unverified_hold")
 
     def handoff(self, *, arm: Arm, handoff_id: str, observation_id: str) -> ArmRobot:
@@ -191,6 +226,17 @@ class X1Runtime:
             if state.grippers[grant.arm].contact == "CANDIDATE":
                 raise RobotError("release_unconfirmed")
             self._control_manager.transfer(grant, "finished")
+
+    def finish_diagnostic(self) -> None:
+        """Release a successful unloaded device check without simulating a task."""
+        if not self._diagnostic:
+            raise RobotError("not_a_diagnostic_session")
+        state = self._session.sample(self._limits.io_timeout_s)
+        with self._control_manager.lock:
+            self._session.check()
+            if not self._policy.accepts_idle(state) or not self._policy.accepts_empty(state):
+                raise RobotError("diagnostic_not_idle")
+            self._control_manager.finish_diagnostic()
 
     def _sample(self, grant: Grant, timeout_s: float) -> RobotFeedback:
         budget(timeout_s)
@@ -259,24 +305,42 @@ class X1Runtime:
             control.complete(context)
         return ExecutionResult[_T](rid, "SUCCEEDED", device_state, self._clock() - started)
 
+    def _action_remaining(self, context: ActionContext) -> float:
+        """Recheck the worker's authority after IK, blocking calls and polling waits.
+
+        A stop wakes the run_step caller immediately. Its worker can still be
+        computing a target or waiting for a response from an earlier segment.
+        """
+        control = self._control_manager
+        with control.lock:
+            if control.active is not context or control.motion_state != "EXECUTING":
+                raise RobotError("action_interrupted")
+            remaining = context.deadline - self._clock()
+            if remaining <= 0:
+                raise RobotTimeout("deadline")
+            self._session.check()
+            return remaining
+
     def _run_joint_segment(
         self, side: Arm, target: JointPositions, context: ActionContext,
     ) -> RobotFeedback:
-        remaining = context.deadline - self._clock()
-        if remaining <= 0:
-            raise RobotTimeout("deadline")
+        remaining = self._action_remaining(context)
         self._connection.move_joint(side, target, min(remaining, self._limits.io_timeout_s))
-        state = self._session.sample(min(remaining, self._limits.io_timeout_s))
-        reached = state.arms[side].positions_rad
-        if any(abs(a - b) > self._config.arrival_tolerance_rad
-               for a, b in zip(reached, target)):
-            raise RobotError("unverified_arrival")
-        return state
+        # Real arms settle after the command; poll measured joints until the
+        # target is reached or the request deadline expires.
+        while True:
+            remaining = self._action_remaining(context)
+            state = self._session.sample(min(remaining, self._limits.io_timeout_s))
+            reached = state.arms[side].positions_rad
+            if all(abs(a - b) <= self._config.arrival_tolerance_rad
+                   for a, b in zip(reached, target)):
+                return state
+            sleep(0.2)
 
     def _run_trajectory(
         self, grant: Grant, context: ActionContext, trajectory: Trajectory,
     ) -> tuple[RobotFeedback, int]:
-        state = self._session.sample(self._limits.io_timeout_s)
+        state = self._session.sample(min(self._action_remaining(context), self._limits.io_timeout_s))
         current = state.arms[trajectory.arm].positions_rad
         last = 0
         points = cast(tuple[JointPoint | CartesianPoint, ...], trajectory.points)
@@ -438,9 +502,7 @@ class _Arm(_Sides[ArmState]):
 class _Gripper(_Sides[GripperState]):
     def _move(self, arm: Arm, opening: float, ctx: ActionContext) -> ExecutionResult[GripperState]:
         def run() -> tuple[RobotFeedback, GripperState]:
-            remaining = ctx.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(ctx)
             self._view._runtime._connection.set_gripper(arm, opening, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))
@@ -466,9 +528,7 @@ class _Lift(_Reader[LiftState]):
         finite(height_m, "height_m")
 
         def run() -> tuple[RobotFeedback, LiftState]:
-            remaining = context.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(context)
             self._view._runtime._connection.set_lift(height_m, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))
@@ -485,9 +545,7 @@ class _Head(_Reader[HeadState]):
         finite(pitch_rad, "pitch_rad")
 
         def run() -> tuple[RobotFeedback, HeadState]:
-            remaining = context.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
+            remaining = self._view._runtime._action_remaining(context)
             self._view._runtime._connection.set_head(yaw_rad, pitch_rad, remaining)
             state = self._view._runtime._session.sample(min(remaining,
                                                             self._view._runtime._limits.io_timeout_s))
@@ -501,21 +559,138 @@ class _Head(_Reader[HeadState]):
 
 
 class _Base(_Reader[BaseState]):
-    def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
-        def run() -> tuple[RobotFeedback, BaseState]:
-            remaining = ctx.deadline - self._view._runtime._clock()
-            if remaining <= 0:
-                raise RobotTimeout("deadline")
-            state = self._view._runtime._session.sample(min(remaining,
-                                                            self._view._runtime._limits.io_timeout_s))
-            if state.base.odometry is None or state.base.is_navigating is True \
-                    or state.base.is_moving is True:
-                raise RobotError("unverified_base")
-            self._view._runtime._connection.move_base(distance, angle, remaining)
-            return state, self._view._runtime._session.sample(
-                min(remaining, self._view._runtime._limits.io_timeout_s)).base
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]:
+        """Run one map route with SDK feedback and writes on the current supervised lease."""
+        runtime = self._view._runtime
+        session = runtime._session
 
-        return self._view._runtime._execute(self._view._grant, ctx, "base", run)
+        def sample() -> RobotFeedback:
+            remaining = runtime._action_remaining(context)
+            state = session.sample(min(remaining, runtime._limits.io_timeout_s))
+            moving, navigating = state.base.route_motion
+            if not state.base.velocity_ready or navigating is not False or moving is None:
+                raise RobotError("unverified_velocity_feedback")
+            validate(state)
+            return state
+
+        def motion():
+            return sample().base.route_motion
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            factory = getattr(runtime._connection, "velocity_base", None)
+            if factory is None:
+                raise RobotError("sdk_velocity_unavailable")
+            if sample().base.route_motion[0]:
+                raise RobotError("base_not_stopped")
+            with VelocityGuard(stop=lambda: session.stop(reason="velocity_timeout"),
+                               read_motion=motion, clock=runtime._clock) as guard:
+                def check():
+                    runtime._action_remaining(context)
+                    guard.check()
+
+                base = factory("sdk", check=check)
+                follow(base, guard)
+            state = sample()
+            if state.base.route_motion[0]:
+                raise RobotError("route_stop_unconfirmed")
+            return state, state.base
+
+        return runtime._execute(self._view._grant, context, "base", run)
+
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        runtime = self._view._runtime
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            def budget_s() -> float:
+                return min(runtime._action_remaining(context), runtime._limits.io_timeout_s)
+
+            before = runtime._session.sample(budget_s())
+            if before.base.odometry is None or before.base.route_motion != (False, False):
+                raise RobotError("unverified_base")
+            # Recheck the caller's grip and route constraints on the dispatch sample.
+            if arrived(before):
+                raise RobotError("route_start_at_goal")
+            runtime._connection.start_route(points, budget_s())
+            consecutive = 0
+            while True:
+                state = runtime._session.sample(budget_s())
+                base = state.base
+                if None in base.route_motion or base.odometry is None:
+                    raise RobotError("missing_route_feedback")
+                if arrived(state) and base.route_motion == (False, False):
+                    consecutive += 1
+                    if consecutive == 2:
+                        return state, base
+                else:
+                    consecutive = 0
+                sleep(0.1)
+
+        return runtime._execute(self._view._grant, context, "base", run)
+
+    def _move(self, distance: float, angle: float, ctx: ActionContext) -> ExecutionResult[BaseState]:
+        finite(distance, "distance_m")
+        finite(angle, "angle_rad")
+        runtime = self._view._runtime
+
+        def remaining() -> float:
+            seconds = ctx.deadline - runtime._clock()
+            if seconds <= 0:
+                raise RobotTimeout("deadline")
+            runtime._session.check()
+            return seconds
+
+        def run() -> tuple[RobotFeedback, BaseState]:
+            start = runtime._session.sample(remaining()).base
+            if start.odometry is None and not runtime._policy.measured_only:
+                raise RobotError("unverified_base")
+            runtime._connection.move_base(distance, angle, remaining())
+            if start.odometry is None:
+                # Relative commands do not need a world pose. The blocking SDK
+                # reports completion, but no displacement can be inferred here.
+                state = runtime._session.sample(remaining())
+                return state, state.base
+
+            x, y, yaw = start.odometry
+            target_x, target_y = x + distance * cos(yaw), y + distance * sin(yaw)
+            pos_tol = runtime._config.base_position_tolerance_m
+            yaw_tol = runtime._config.base_heading_tolerance_rad
+            # A small correction must still show progress from its starting pose.
+            if distance:
+                pos_tol = min(pos_tol, abs(distance) / 2)
+            if angle:
+                yaw_tol = min(yaw_tol, abs(angle) / 2)
+
+            turned = 0.0
+            while True:
+                state = runtime._session.sample(remaining())
+                base = state.base
+                if base.odometry is None:
+                    # A gap cannot contradict a previously measured miss.
+                    if not runtime._policy.measured_only:
+                        raise RobotError("unverified_base")
+                    sleep(min(0.2, remaining()))
+                    continue
+                px, py, heading = base.odometry
+                # Unwrap successive samples so a full turn needs observed motion.
+                turned += remainder(heading - yaw, tau)
+                yaw = heading
+                error = angle - turned
+                if abs(angle) <= pi:
+                    error = remainder(error, tau)
+                # Arrival is measured odometry only; the vendor motion flags
+                # are not trusted (see docs/x1-device.md).
+                if (hypot(px - target_x, py - target_y) <= pos_tol
+                        and abs(error) <= yaw_tol):
+                    return state, base
+                sleep(min(0.2, remaining()))
+
+        return runtime._execute(self._view._grant, ctx, "base", run)
 
     def move(self, distance_m: float, *, context: ActionContext) -> ExecutionResult[BaseState]:
         return self._move(distance_m, 0, context)

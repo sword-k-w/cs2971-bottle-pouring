@@ -121,6 +121,15 @@ class ControlManager:
             self.require(grant)
             return self._capture_epoch == grant.epoch and self._latest == observation_id
 
+    def finish_diagnostic(self) -> None:
+        """Close an idle equipment check before any task handoff."""
+        with self.lock:
+            grant = self._grant
+            if grant.phase != "grasp" or self._state != "IDLE" or self._active is not None:
+                raise RobotError("diagnostic_not_idle")
+            self._invalidate()
+            self._grant = Grant(grant.session_id, "finished", None, None, grant.epoch + 1)
+
     def publish(self, grant: Grant) -> tuple[str, int]:
         """Publish a uniquely identified mock capture only after all data is ready."""
         with self.lock:
@@ -153,10 +162,13 @@ class ControlManager:
             return ctx
 
     def check(
-        self, grant: Grant, ctx: ActionContext, device: Device, *, duration_s: float = 0,
+        self, grant: Grant, ctx: ActionContext, device: Device | None, *, duration_s: float = 0,
         submit: bool = False,
     ) -> Failure | None:
-        """Preflight by default. Submission consumes the request even on rejection."""
+        """Preflight by default. Submission consumes the request.
+
+        A console sequence reserves with no device selected until the first POST.
+        """
         with self.lock:
             if grant is not self._grant or grant.phase not in ("grasp", "pour", "reset"):
                 return Failure("inactive_grant", "Phase no longer controls this robot")
@@ -182,6 +194,16 @@ class ControlManager:
                 raise RobotError("inactive_request")
             self._invalidate()
             self._state = "EXECUTING"
+
+    def select_console_device(self, ctx: ActionContext, device: Device) -> None:
+        """Keep the same reservation across lift and single-arm console jobs."""
+        allowed = ("lift", "left_arm", "right_arm")
+        with self.lock:
+            if (self._active is not ctx or self._state != "EXECUTING"
+                    or (self._device is not None and self._device not in allowed)
+                    or ctx.phase not in ("grasp", "reset") or device not in allowed):
+                raise RobotError("inactive_console_sequence")
+            self._device = device
 
     def complete(self, ctx: ActionContext) -> None:
         with self.lock:

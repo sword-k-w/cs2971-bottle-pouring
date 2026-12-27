@@ -1,9 +1,8 @@
-"""Run a simulated robot task with scripted readings or a phone camera bridge."""
+"""Run one bottle-pouring task. The default mode uses simulated devices."""
 
 import argparse
 import json
 import sys
-from dataclasses import asdict
 from math import isfinite
 from pathlib import Path
 from time import sleep
@@ -14,6 +13,7 @@ from robot.results import StopResult
 from .adapters.mock import build_adaptive_controller
 from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
 from .monitor import monitor_progress
+from .records import result_record
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
 from .types import Color, PourResult, ReadingStatus, Scenario, Task
 
@@ -61,15 +61,7 @@ def _prompt(pour: PourResult) -> OperatorAction:
 
 
 def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult | None) -> None:
-    record = dict(asdict(result), success=result.success, completed=result.completed,
-                  goal_reached=result.goal_reached, mode="mock", initial_volume_ml=0.0,
-                  volume_source=volume_source, stop=None)
-    if stop is not None:
-        record["stop"] = {
-            "session_id": stop.session_id, "reason": stop.reason, "scope": stop.scope,
-            "request_id": stop.request_id, "confirmed": stop.confirmed,
-            "devices": {name: asdict(device) for name, device in stop.devices.items()},
-        }
+    record = result_record(result, volume_source, stop, mode="mock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
@@ -77,7 +69,10 @@ def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult |
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["mock"], default="mock")
+    parser.add_argument("--mode", choices=["mock", "live"], default="mock")
+    parser.add_argument("--config", type=Path, help="Local X1 site JSON for --mode live")
+    parser.add_argument("--check-config", action="store_true",
+                        help="Validate live settings offline without importing the site module")
     parser.add_argument("--gpt", action="store_true",
                         help="Use paid Astra planning for staged mock grasp, transfer and reset")
     parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
@@ -94,22 +89,49 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--volume-url", help=f"Use a phone bridge, e.g. {DEFAULT_URL}")
     parser.add_argument("--read-timeout-s", type=float,
                         help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
-    parser.add_argument("--log", type=Path, default=Path("logs/controller.jsonl"),
-                        help="Append one JSON record per task (default: %(default)s)")
+    parser.add_argument("--log", type=Path, help="JSONL output (logs/controller.jsonl or logs/live.jsonl)")
     args = parser.parse_args(argv)
     if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
         parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
-    if args.volume_url is None and args.read_timeout_s is not None:
+    if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
         parser.error("--read-timeout-s requires --volume-url")
     reader = None
     try:
         task = Task(args.color, args.target_ml)
-        if args.volume_url is not None:
+        if args.mode == "mock" and args.volume_url is not None:
             timeout = DEFAULT_TIMEOUT_S if args.read_timeout_s is None else args.read_timeout_s
             reader = HttpVolumeReader(args.volume_url, timeout_s=timeout)
     except ValueError as exc:
         parser.error(str(exc))
 
+    if args.mode == "live":
+        from .live_runner import LiveConfig, run_live
+        from .validation import validate_initial_conditions
+
+        if args.config is None or args.gpt or args.readings is not None:
+            parser.error("--mode live requires --config and does not accept --gpt or --readings")
+        try:
+            validate_initial_conditions(task, 0.0)
+            config = LiveConfig.load(args.config)
+            reader = HttpVolumeReader(
+                config.volume_url if args.volume_url is None else args.volume_url,
+                timeout_s=config.read_timeout_s if args.read_timeout_s is None else args.read_timeout_s,
+            )
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
+            parser.error(str(exc))
+        if args.check_config:
+            print(f"配置格式有效，未加载现场模块或连接设备。现场模块 {config.site_module or '尚未配置'}")
+            return 0
+        if not config.site_module:
+            parser.error("Missing site_module for FK, IK, grasp, hold and reset")
+        return run_live(config, task, reader, scenario=args.scenario,
+                        operator=_prompt if args.interactive else None,
+                        path=args.log or Path("logs/live.jsonl"),
+                        warn_s=args.warn_s, check_s=args.check_s)
+
+    if args.config is not None or args.check_config:
+        parser.error("--config and --check-config require --mode live")
+    args.log = args.log or Path("logs/controller.jsonl")
     planner = None
     if args.gpt:
         from exp.staged.demo import mock_transfer

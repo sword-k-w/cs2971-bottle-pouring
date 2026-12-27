@@ -66,7 +66,7 @@ class MockSession:
                 raise ValueError("stale_observation")
             self._ready = ready
             self.state = PourState(0.0, ready.robot.upright, ready.robot.grip_verified,
-                                   ready.robot.base_stopped)
+                                   ready.robot.base_stopped is True)
         else:
             self.check_control(ready, "pour", "paused", "reset")
             if (self.phase, phase) not in (

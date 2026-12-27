@@ -1,0 +1,21 @@
+{
+  "position": "left_far",
+  "calibration_id": "ex001-400-site-common",
+  "tray_grasp_reference": {
+    "frame": "left_zero",
+    "position_m": [
+      0.23102393818210232,
+      -0.09848388891657583,
+      0.01675166622328661
+    ],
+    "rpy_deg": [
+      -0.22212833282801778,
+      33.69613625837731,
+      -15.22232265717771
+    ]
+  },
+  "grip_range_rad": {
+    "left": null,
+    "right": null
+  }
+}
