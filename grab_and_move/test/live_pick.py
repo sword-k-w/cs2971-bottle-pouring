@@ -267,6 +267,10 @@ class ReportPlanner:
         print("核对交接后暂放的瓶底支撑与盘沿间距。", flush=True)
         return self.planner.table_supported(color, sample)
 
+    def review_open(self, color, sample, arm, requirement):
+        print(f"重新观测后请求 GPT 核对 {arm} 张爪条件，帧 {sample.observation.capture_seq}", flush=True)
+        return self.planner.review_open(color, sample, arm, requirement)
+
     def __call__(self, detection, index, sample, start, previous, *, rejections=(), **context):
         tasks = TABLE_REGRASP_TASK if context.get("handoff") is not None else self.tasks[detection.side]
         task = tasks[index]

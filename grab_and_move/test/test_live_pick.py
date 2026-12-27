@@ -1779,6 +1779,162 @@ class LivePickTest(TestCase):
         self.assertEqual(sum(k == "pose" for k, _ in self.http.calls), 1)
         self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
+    def test_observation_change_replans_from_new_four_views_without_sending_old_pose(self):
+        directory = self.confirmation_directory()
+        for change in ("position", "angle", "opening"):
+            with self.subTest(change=change):
+                self.http = Console()
+                def plan(**request):
+                    data = unpack(request)
+                    if data.get("capture_seq") == 2:
+                        pose = self.http.positions["right"]
+                        if change == "position":
+                            self.http.positions["right"] = replace(pose, position_m=(.107, 0., .1))
+                        elif change == "angle":
+                            self.http.positions["right"] = replace(pose, rpy_deg=(0., 0., 1.2))
+                        else:
+                            self.http.grips["left"] -= .06
+                        return answer(dict(capture_seq=2, frame="right_zero", position_m=[.18, 0., .1],
+                                           rpy_deg=[0., 0., 0.], is_final_step=True))
+                    return self.model(**request)
+
+                self.api.chat.completions.create.side_effect = plan
+                requests = self.position_cli(directory, "--execute", "--confirmation-mode", "free")
+                first, retry = requests[1:3]
+                self.assertEqual([first["subtask_number"], retry["subtask_number"]], [2, 2])
+                self.assertGreater(retry["capture_seq"], first["capture_seq"])
+                self.assertIn("观测后机械臂或夹爪发生变化", retry["observation_change"])
+                self.assertNotEqual(first["arms"], retry["arms"])
+                self.assertIsNone(retry["previous_target"])
+                self.assertNotIn("rejected_plans", retry)
+                self.assertNotIn([.18, 0., .1], [b["xyz"] for k,b in self.http.calls if k == "pose"])
+                self.assertEqual(self.http.pose_count, 7)
+                self.assertEqual(sum(k == "gripper" for k,_ in self.http.calls), 6)
+
+    def test_automatic_held_check_reobserves_without_reclosing(self):
+        directory = self.confirmation_directory()
+        held_frames = []
+        def model(**request):
+            data = unpack(request)
+            if "checkpoint" not in data:
+                return self.model(**request)
+            if data["checkpoint"] == "held" and data["arm"] == "right":
+                held_frames.append(data["capture_seq"])
+                if len(held_frames) == 1:
+                    self.http.grips["left"] -= .06
+            return answer(dict(approved=True, capture_seq=data["capture_seq"], checkpoint=data["checkpoint"]))
+        self.api.chat.completions.create.side_effect = model
+        self.position_cli(directory, "--execute", "--confirmation-mode", "automatic")
+        self.assertEqual(len(held_frames), 2)
+        self.assertGreater(held_frames[1], held_frames[0])
+        self.assertEqual(sum(k == "gripper" for k,_ in self.http.calls), 6)
+
+    def test_observation_change_during_lift_keeps_progress_and_previous_success(self):
+        changed = False
+        def respond(text):
+            nonlocal changed
+            if "输入 move" in text and self.http.pose_count == 2 and not changed:
+                changed = True
+                self.http.grips["left"] -= .08
+            return self.respond(text)
+        self.inputs.side_effect = respond
+        self.assertEqual(self.run_trial().arm, "left")
+        lifts = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list
+                 if unpack(c.kwargs).get("subtask_number") == 4]
+        self.assertEqual(len(lifts), 4)
+        self.assertEqual(lifts[2]["subtask_start"], lifts[0]["subtask_start"])
+        self.assertEqual(lifts[2]["previous_target"], lifts[1]["previous_target"])
+        self.assertIn("空爪开度变化", lifts[2]["observation_change"])
+        self.assertAlmostEqual(self.http.positions["right"].position_m[2], .25)
+        self.assertEqual(self.http.pose_count, 7)
+
+    def test_observation_change_during_camera_capture_discards_group_and_final_prediction(self):
+        capture = self.http.capture
+        dropped = []
+        def unstable(seq, timeout_s=6., *, guard=None):
+            if self.http.pose_count == 1 and not dropped:
+                dropped.append(seq)
+                before = self.http.status()
+                self.http.positions["right"] = replace(self.http.positions["right"], position_m=(.14, 0., .1))
+                guard(before, self.http.status())
+                self.fail("未丢弃变化期间的图像")
+            return capture(seq, timeout_s, guard=guard)
+        self.http.capture = unstable
+        self.assertEqual(self.run_trial().arm, "left")
+        requests = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+        self.assertEqual([d["subtask_number"] for d in requests[1:3]], [2, 2])
+        self.assertGreater(requests[2]["capture_seq"], dropped[0])
+        self.assertEqual(requests[2]["arms"]["right"]["endpoint"]["position_m"][0], .14)
+        self.assertAlmostEqual(requests[2]["previous_target"]["position_m"][0], .13)
+        self.assertEqual(sum(k == "gripper" for k,_ in self.http.calls), 6)
+
+    def test_observation_change_before_closing_replans_approach_only(self):
+        changed = False
+        def respond(text):
+            nonlocal changed
+            if "输入 close " in text and not changed:
+                changed = True
+                self.http.positions["right"] = replace(self.http.positions["right"], position_m=(.14, 0., .1))
+            return self.respond(text)
+        self.inputs.side_effect = respond
+        self.assertEqual(self.run_trial().arm, "left")
+        requests = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+        self.assertEqual([d["subtask_number"] for d in requests[1:3]], [2, 2])
+        self.assertIn("observation_change", requests[2])
+        self.assertEqual([k for k,_ in self.http.calls if k in ("pose", "gripper")][:4],
+                         ["gripper", "pose", "pose", "gripper"])
+
+    def test_observation_change_before_release_only_rechecks_support(self):
+        self.side = "left"
+        changed = False
+        def respond(text):
+            nonlocal changed
+            if "输入 release" in text and not changed:
+                changed = True
+                self.http.grips["right"] -= .08
+            return self.respond(text)
+        def model(**request):
+            data = unpack(request)
+            if data.get("checkpoint") == "reobserve_open":
+                self.assertEqual(self.http.grips["left"], .42)
+                return answer(dict(approved=True, capture_seq=data["capture_seq"], checkpoint=data["checkpoint"]))
+            return self.model(**request)
+        self.inputs.side_effect = respond
+        self.api.chat.completions.create.side_effect = model
+        self.assertEqual(self.run_trial().arm, "left")
+        requests = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+        self.assertEqual(sum(d.get("checkpoint") == "reobserve_open" for d in requests), 1)
+        self.assertEqual(sum(d.get("subtask_number") == 6 for d in requests), 1)
+        self.assertEqual(sum(k == "gripper" for k,_ in self.http.calls), 4)
+
+    def test_observation_replanning_bounded_and_never_masks_fault_or_replaced_job(self):
+        for case in ("persistent", "base", "job", "estop"):
+            with self.subTest(case=case):
+                self.http = Console()
+                original = self.http.readings
+                attempts = []
+                def readings():
+                    status = original()
+                    if attempts and case == "base":
+                        status["readings"]["odom"]["pose"]["pose"]["position"]["x"] = .01
+                    if attempts and case == "estop":
+                        status["estopped"] = True
+                    return status
+                def respond(text):
+                    if "输入 move" in text:
+                        attempts.append(text)
+                        self.http.grips["left"] -= .06
+                        if case == "job":
+                            self.http.job = dict(id="other", state="succeeded")
+                    return self.respond(text)
+                self.http.readings = readings
+                self.inputs.side_effect = respond
+                with self.assertRaises((PlanError, RobotError)):
+                    self.run_trial()
+                self.assertEqual(len(attempts), 4 if case == "persistent" else 1)
+                self.assertEqual(self.http.pose_count, 0)
+                self.assertEqual([k for k,_ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_step_rechecked_after_move_confirmation_replans_from_updated_pose(self):
         def plan(**request):
             data = unpack(request)
