@@ -472,15 +472,27 @@ class HdcCameraServer:
         control_host: str = "127.0.0.1",
         control_port: int = _DEFAULT_CONTROL_PORT,
         debug_dir: Path | None = None,
+        capture_dir: Path | None = None,
         auto_focus_stack: bool = True,
     ) -> None:
         self.client = client if client is not None else HdcCameraClient()
         self.control_host = control_host
         self.control_port = control_port
         self.debug_dir = Path(debug_dir) if debug_dir is not None else None
+        self.capture_dir = Path(capture_dir) if capture_dir is not None else None
         self.auto_focus_stack = auto_focus_stack
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._ts_lock = threading.Lock()
+        self._last_ts_ms = 0
+
+    def _next_ts_ms(self) -> int:
+        with self._ts_lock:
+            ts = int(time.time() * 1000)
+            if ts <= self._last_ts_ms:
+                ts = self._last_ts_ms + 1
+            self._last_ts_ms = ts
+            return ts
 
     @property
     def control_url(self) -> str:
@@ -597,6 +609,12 @@ class HdcCameraServer:
                                 timeout=timeout,
                             )
                         capture_ms = (time.perf_counter() - t0) * 1000.0
+                        ts_ms = bridge._next_ts_ms()
+
+                        if bridge.capture_dir is not None:
+                            bridge.capture_dir.mkdir(parents=True, exist_ok=True)
+                            suffix = "_stack" if use_stack else ""
+                            (bridge.capture_dir / f"capture_{ts_ms}{suffix}.jpg").write_bytes(photo)
 
                         if parsed.path == "/capture":
                             self._send(200, "image/jpeg", photo)
@@ -607,7 +625,7 @@ class HdcCameraServer:
                         debug_path = None
                         if bridge.debug_dir is not None:
                             bridge.debug_dir.mkdir(parents=True, exist_ok=True)
-                            debug_path = bridge.debug_dir / f"cv_{int(time.time() * 1000)}.png"
+                            debug_path = bridge.debug_dir / f"cv_{ts_ms}.png"
 
                         t1 = time.perf_counter()
                         reading = read_volume(photo, "cv", debug_image=debug_path)
@@ -633,6 +651,8 @@ class HdcCameraServer:
                                 timeout=timeout,
                             )
                             capture_ms += (time.perf_counter() - t_stack) * 1000.0
+                            if bridge.capture_dir is not None:
+                                (bridge.capture_dir / f"capture_{ts_ms}_stack.jpg").write_bytes(stacked)
                             t2 = time.perf_counter()
                             reading_stack = read_volume(stacked, "cv", debug_image=debug_path)
                             cv_ms += (time.perf_counter() - t2) * 1000.0
@@ -712,6 +732,8 @@ def main(argv=None) -> int:
     parser.add_argument("--control-port", type=int, default=_DEFAULT_CONTROL_PORT,
                         help=f"Control HTTP server port (default: {_DEFAULT_CONTROL_PORT}).")
     parser.add_argument("--debug-dir", type=Path, default=None, help="Optional folder to save /read debug overlays.")
+    parser.add_argument("--capture-dir", type=Path, default=None,
+                        help="Optional folder to save raw captured JPEGs on /capture and /read.")
     parser.add_argument("--no-auto-stack", action="store_true",
                         help="Disable automatic focus-stack fallback when /read returns unreadable.")
     parser.add_argument("--camera", type=int, default=None, help="Optional initial rear camera index (e.g. 0 or 1).")
@@ -749,12 +771,17 @@ def main(argv=None) -> int:
             control_host=args.control_host,
             control_port=args.control_port,
             debug_dir=args.debug_dir,
+            capture_dir=args.capture_dir,
             auto_focus_stack=not args.no_auto_stack,
         ) as server:
             print("HarmonyOS USB Camera Bridge (hdc) started.")
             print(f"  Phone camera : {snap.get('cameraLabel')} ({snap.get('width')}x{snap.get('height')})")
             print(f"  Macro        : supported={snap.get('macroSupported')} enabled={snap.get('macroEnabled')}")
             print(f"  Tilt / Roll  : {snap.get('pitchTiltDeg')} deg / {snap.get('rollDeg')} deg")
+            if server.capture_dir is not None:
+                print(f"  Capture dir  : {server.capture_dir}")
+            if server.debug_dir is not None:
+                print(f"  Debug dir    : {server.debug_dir}")
             print()
             print("Endpoints:")
             print(f"  curl {server.control_url}/status")
