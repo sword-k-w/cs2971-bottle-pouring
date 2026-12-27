@@ -128,7 +128,7 @@ def start_localization(console, *, read_pose=None):
     raise RobotError(f"未确认位姿流持续更新，{reason}。请稍后运行 --check")
 
 
-def probe(console, read_pose, log, count=30):
+def probe(console, read_pose, log, count=30, *, retry_slow_feedback=False):
     """仅采样，无租约、无模式切换。坏帧单独计数，不将其复用于运动。"""
     console.ready()
     last = 0
@@ -144,6 +144,8 @@ def probe(console, read_pose, log, count=30):
             phase = "地图位姿校验"
             p = _parse_pose(raw, now, last)
             if monotonic()-t >= .2:
+                if retry_slow_feedback:
+                    raise TransientReadError("slow_map_feedback")
                 raise RobotError("slow_map_feedback")
             last = p.stamp_ns
             row.update(pose=point(p), stamp_ns=last, age_ms=1000*now-last/1e6)
@@ -181,7 +183,7 @@ def route_probe(console, base, log, *, auto_localize=False, recovering=False):
     missing_map = 0
     while True:
         try:
-            probe(console, base._read, log, count=3)
+            probe(console, base._read, log, count=3, retry_slow_feedback=auto_localize and recovering)
             return
         except (MapStreamUnavailable, TransientReadError) as exc:
             if not auto_localize:

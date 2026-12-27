@@ -130,6 +130,43 @@ class LiveCompareTests(TestCase):
         self.assertEqual(self.cli("--summary"), 0)
         self.assertIn("check console 1/2 30/60", self.output.getvalue())
 
+    def test_recovery_discards_entire_probe_after_one_slow_frame(self):
+        r = self.rig
+        delays = iter([0., .204, 0., 0., 0., 0.])
+
+        def read():
+            r.sleep(next(delays))
+            return r.pose()
+
+        log = dict(start=r.now, samples=[])
+        live.route_probe(r, NS(_read=read), log, auto_localize=True, recovering=True)
+        failed, = log["failed_probes"]
+        self.assertEqual(len(failed), 3)
+        self.assertTrue(failed[1]["transient_read"])
+        self.assertFalse(failed[1]["map_unavailable"])
+        self.assertNotIn("pose", failed[1])
+        self.assertEqual(len(log["samples"]), 3)
+        self.assertGreater(log["samples"][0]["stamp_ns"], failed[-1]["stamp_ns"])
+        self.assertNotIn("control/acquire", r.calls)
+
+    def test_slow_map_retries_only_during_recovery_and_stops_after_three_groups(self):
+        r = self.rig
+
+        def slow():
+            r.sleep(.204)
+            return r.pose()
+
+        for recovering, groups in ((False, 1), (True, 3)):
+            with self.subTest(recovering=recovering):
+                log = dict(start=r.now, samples=[])
+                read = Mock(side_effect=slow)
+                with self.assertRaisesRegex(RobotError, "slow_map_feedback"):
+                    live.route_probe(r, NS(_read=read), log, auto_localize=True, recovering=recovering)
+                self.assertEqual(read.call_count, groups * 3)
+                self.assertNotIn("localization_restart", log)
+                self.assertNotIn("control/acquire", r.calls)
+                self.assertFalse(r.commands)
+
     def localization_rpc(self, key, *, timeout_s=1., **data):
         r = self.rig
         r.calls.append(key)
