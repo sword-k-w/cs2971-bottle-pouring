@@ -16,7 +16,7 @@ from typing import get_args
 
 from controller.types import Color
 from grab_and_move import ConfirmationFree, load_standard_route
-from grab_and_move.console_feedback import RETRY_DELAYS, TelemetryUnavailable, fresh_stamp, holding_opening
+from grab_and_move.console_feedback import RETRY_DELAYS, TelemetryUnavailable, check_contact, fresh_stamp, holding_opening
 from grab_and_move.pick_gpt import gpt_pose_planner
 from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_compare, live_pick, live_round_trip as trip
@@ -115,9 +115,7 @@ class TripConsole(ChassisConsole):
             print("整机持物标志未知，无法通过开度识别开度不变的滑脱。", flush=True)
 
     def _contact(self, value):
-        if value is False or (self.contact_seen and value is not True):
-            raise RobotError("持物反馈丢失")
-        self.contact_seen = self.contact_seen or value is True
+        self.contact_seen = check_contact(self.contact_seen, value)
 
     def _check_carry(self, status):
         fresh_stamp(status, "health")

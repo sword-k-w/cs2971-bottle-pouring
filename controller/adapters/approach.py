@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from time import sleep
 from typing import TYPE_CHECKING
 
+from grab_and_move.console_feedback import CarryMonitor
 from pouring.arm_executor import ArmRobotPourExecutor
 from pouring.controller import PourProfile
 from pouring.integration import (
@@ -35,6 +36,7 @@ class J6Setup:
     approach: Callable[[ArmRobot, PourReady], ApproachResult]
     bind: Callable[[ArmRobot, PourReady, ApproachResult, J6Controller], PourExecutor]
     verified_warnings: frozenset[str] = frozenset()
+    carry: CarryMonitor | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.approach) or not callable(self.bind):
@@ -49,7 +51,7 @@ class J6Setup:
         if result is None or result.preview.problem:
             raise ValueError("invalid_j6_approach")
         wrist = J6Controller(RuntimeJ6Adapter(devices), arm=ready.arm, approach=result,
-                             verified_warnings=self.verified_warnings)
+                             verified_warnings=self.verified_warnings, carry=self.carry)
         return self.bind(devices, ready, result, wrist)
 
 

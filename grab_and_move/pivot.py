@@ -21,7 +21,7 @@ LIP_HEIGHT_M = (.005, .15)
 MOUTH_TOL_M = .005
 LIP_TOL_M = .003
 AXIS_PRIOR_TOL_DEG = 15.
-J6_POUR_TILT_DEG = 42.5  # Expected onset of flow, not a joint angle.
+J6_POUR_TILT_DEG = 65  # Expected onset of flow, not a joint angle.
 
 
 @dataclass(frozen=True)

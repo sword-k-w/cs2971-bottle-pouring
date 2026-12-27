@@ -116,6 +116,21 @@ class J6ExecutorTests(TestCase):
             self.bind()
         self.wrist.rotate_j6_to.assert_not_called()
 
+    def test_trip_pulses_use_live_opening_and_preserve_signal_history(self):
+        from grab_and_move.console_feedback import CarryMonitor
+
+        self.wrist.carry_monitor = CarryMonitor("left")
+        grip = self.feedback.grippers["left"]
+        grip.contact = "UNKNOWN"
+        executor = self.bind()
+        grip.opening_rad = .543
+        self.assertTrue(executor.tilt_to(35., 10.).success)
+        grip.contact = "CANDIDATE"
+        self.assertTrue(executor.return_upright().success)
+        grip.contact = "UNKNOWN"
+        self.assertFalse(executor.tilt_to(35., 10.).success)
+        self.wrist.rotate_j6_to.assert_called_once()
+
     def test_paused_or_changed_hold_blocks_motion(self):
         executor = self.bind()
         self.devices.phase = "paused"

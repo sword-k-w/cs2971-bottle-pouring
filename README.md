@@ -45,6 +45,27 @@ python -m unittest discover -s controller/tests -v
 
 [WALL-OSS 公共工具](docs/wall-oss.md)支持只读采集、从本地观测请求云端预测和离线预览。运行 `python -m controller.wall_oss --help` 查看用法。左爪持瓶联调可参考[单步微调与试倒交接](docs/wall-oss-pour-handoff.md)。
 
+## 五步真机联调脚本
+
+在仓库根目录用 Bash 运行 [live-round-trip](scripts/live-round-trip)。默认只打印命令，不连接设备、请求模型或导入 SDK。
+
+```bash
+COLOR=red POSITION=right_far ./scripts/live-round-trip
+```
+
+脚本依次执行抓瓶去程、视觉粗调、左臂倾倒 40 mL、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出，后续返程和放瓶也会跳过。请勿与真机总控同时运行。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。
+
+| 环境变量 | 用途与默认值 |
+| --- | --- |
+| `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于最后放瓶 |
+| `COLOR` | 默认 `red`，也可用 `green`、`blue`、`yellow`，抓、倒、放使用相同颜色 |
+| `ROBOT_IP` | 默认 `192.168.31.125`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
+| `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |
+
+执行前检查 [抓放环境](grab_and_move/README.md#python-环境) `.venv` 和倾倒环境 `exp/.venv`，导出 `OPENAI_MODEL` 和 `OPENAI_API_KEY`。核对机器人、读数地址、瓶位与量筒空筒状态，确认路径净空、现场有人值守急停后，才可在预览命令末尾添加 `--execute`。抓放与粗调使用免确认模式。倾倒入口仍要求空瓶或封盖测试条件及 `MOVE` 确认。
+
+粗调按瓶身相对竖直方向的 **65°** 预测瓶口位置。独立倾倒程序从粗调结束时的 J6 关节角出发，试流相对转角从 36° 开始，每次加 1°，最多 8 次。每次保持 0.5 秒、返回后静置 2 秒，量筒读数比初始值增加至少 0.5 mL 才判定起流。`volume` 模式不使用 8446 液流服务，无法区分未出液与液体落在筒外。倾倒结果写入 `pouring/data/pour-result.json`，下一次写入会覆盖该文件。
+
 ## 目录结构
 
 ```

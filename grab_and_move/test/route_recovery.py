@@ -60,9 +60,9 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
     if watchdog:
         event.update(watchdog=True, zero_ack=False)
         guard.begin_watchdog_recheck(base, event)
-        print(f"阶段 {checkpoint.stage} 看门狗超时，独立停车与零速均已应答。保留控制权，复核通过后自动续跑。", flush=True)
+        console.report(f"阶段 {checkpoint.stage} 看门狗超时，独立停车与零速均已应答。保留控制权，复核通过后自动续跑。")
     else:
-        print(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。", flush=True)
+        console.report(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。")
     for delay in RETRY_DELAYS:
         number = recovery.retry(error)
         sleep(delay)
@@ -94,7 +94,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
         if watchdog:
             guard.finish_watchdog_recheck()
         event.update(verified=True, stopped_pose=point(stopped), pause_s=monotonic()-start)
-        print(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。", flush=True)
+        console.report(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。")
         return stopped
     if watchdog:
         raise RobotError("看门狗停车复核超限，保持停车并退出") from error

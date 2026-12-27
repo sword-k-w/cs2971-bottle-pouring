@@ -5,6 +5,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from grab_and_move import HeldBottle, load_standard_route, move_base
+from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.test.test_live_compare import Rig
 from grab_and_move.tracking import pose_error
 from robot.errors import RobotError, StopUnconfirmed
@@ -82,6 +83,30 @@ class SdkMoveTests(TestCase):
         self.assertEqual(self.rig.mode, 1)
         self.conn.start_route.assert_not_called()
         self.conn.velocity_base.assert_called_once()
+
+    def test_carry_with_unknown_contact_drives_both_ways(self):
+        completed, warnings = [], []
+        carry = CarryMonitor("left", warnings.append)
+        with self.assertRaises(StopUnconfirmed), build(self.conn) as runtime:
+            robot = runtime.grasp()
+            held = HeldBottle(robot.session_id, "red", "left", None, .543)
+            for route in ("to_tray_2", "return_home"):
+                move_base(robot, route, held=held, carry=carry)
+                completed.append(route)
+        self.assertEqual(len(completed), 2)
+        self.assertEqual(len(warnings), 1)
+
+    def test_disappearing_contact_stops_velocity(self):
+        def drop(state):
+            if any(v or w for v, w in self.rig.commands):
+                self.status["execution"]["is_holding_object"] = None
+
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"), build(self.conn) as runtime:
+            robot = runtime.grasp()
+            self.status["execution"]["is_holding_object"] = True
+            held = HeldBottle(robot.session_id, "red", "left", None, .543)
+            move_base(robot, "to_tray_2", held=held, on_sample=drop)
+        self.assertEqual(self.rig.commands[-1], (0., 0.))
 
     def test_lost_bottle_aborts_velocity_loop(self):
         def release(state):

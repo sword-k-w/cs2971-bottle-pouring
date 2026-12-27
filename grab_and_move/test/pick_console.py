@@ -528,8 +528,12 @@ class LivePick:
             images, color=color, checkpoint=point.word, requirement=point.prompt,
             arm=point.arm, target=point.target, poses={a: endpoint(status, a) for a in SIDES},
             openings={a: opening(status, a) for a in SIDES}, calibration=self.cal)
-        if approved is not True or monotonic() - captured >= OBSERVATION_TTL_S:
+        if approved is not True:
             return False
+        age = monotonic() - captured
+        if age >= OBSERVATION_TTL_S:
+            raise RobotError(f"现场中止，未通过确认 {point.word}，帧 {images.capture_seq} "
+                             f"观测超时（{age:.1f} 秒，上限 {OBSERVATION_TTL_S:g} 秒）")
         if post_action:
             guard(status, self.http.ready(required=REQUIRED))
         # move 和开闭爪会在下发前统一执行 _fresh。

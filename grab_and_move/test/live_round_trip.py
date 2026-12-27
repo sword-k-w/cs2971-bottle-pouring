@@ -59,7 +59,8 @@ def joint_arrival(status, angles, targets, *, allow_left_pose=False):
     return fresh and error <= JOINT_TOL_DEG, error
 
 
-def check_pose(console, *, height=None, targets=None, held=None, for_drive=False):
+def check_pose(console, *, height=None, targets=None, held=None, for_drive=False,
+               verified_warnings=None):
     """每次交接都在释放控制权后读取反馈，等待动作结束后的关节采样。"""
     observe = pose_observer(held, logging.getLogger(__name__))
     required = ("health", "lift", "mode", "left_joints", "right_joints")
@@ -89,7 +90,10 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
                 warnings = site_warnings(status)
             healthy(status, warnings=warnings)
             if first and warnings:
-                confirm_site_warnings(warnings, HumanConfirmation())
+                if verified_warnings is None:
+                    confirm_site_warnings(warnings, HumanConfirmation())
+                elif not warnings <= verified_warnings:
+                    raise RobotError("未经核实的组件告警")
                 deadline = monotonic() + 5.
                 continue  # Discard the snapshot taken before the operator's response.
         if arrived:

@@ -35,6 +35,13 @@ def answer(payload):
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=msg)])
 
 
+def checkpoint_answer(seq, word, approved=True):
+    reply = dict(capture_seq=seq, checkpoint=word, approved=approved)
+    if word == "move":
+        reply["reason"] = "通过" if approved else "路径净空不足或不确定"
+    return answer(reply)
+
+
 def unpack(request):
     return json.loads(request["messages"][1]["content"][0]["text"])
 
@@ -59,6 +66,23 @@ class VisionTest(TestCase):
         self.api = self.client.chat.completions.create
         self.api.side_effect = self.respond
         self.plan = gpt_pose_planner(self.client, "mock-model")
+
+    def test_move_review_rejects_stale_mismatched_or_inconsistent_approval(self):
+        from robot.errors import RobotError
+
+        planner = gpt_pose_planner(self.client, "offline")
+        review = dict(capture_seq=7, checkpoint="move", approved=True, reason="通过")
+        for change, expected in ((dict(capture_seq=6), "帧号不符"),
+                                 (dict(checkpoint="open"), "检查点不符"),
+                                 (dict(reason="视野遮挡"), "无效或矛盾"),
+                                 (dict(approved=False), "无效或矛盾"),
+                                 (dict(approved=1), "无效或矛盾")):
+            self.api.side_effect = None
+            self.api.return_value = answer(review | change)
+            with self.subTest(change=change), self.assertRaisesRegex(RobotError, expected):
+                planner.review_checkpoint(observation(7), color="red", checkpoint="move",
+                                          requirement="确认路径净空", arm="left", target=self.poses["left"],
+                                          poses=self.poses, openings={}, calibration=CAL | {"cameras": {}})
 
     def snapshot(self, obs):
         return Snapshot(obs, self.poses["left"], self.poses["right"], CAL)

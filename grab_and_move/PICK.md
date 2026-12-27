@@ -14,7 +14,7 @@
 
 `automatic` 和 `free` 都由本次 `--execute` 授权启动或恢复、必要时切换关节模式。普通移动默认使用规划预测，不能同时选择 `--completion-mode human`。三种策略都保留设备健康、急停、控制权、标定、四图有效期、单步 15 cm / 20°、托盘高度、夹爪反馈、抬升进度和重试次数等程序检查。
 
-- `automatic` 复用首帧或恢复识别。移动、开闭爪、夹稳、松爪和滑脱重抓时，向同一模型发送四图、双臂位姿、开度、空间标定和当前检查要求，按次产生费用。闭爪和滑脱后重新采图。只有帧号和检查点匹配且明确返回 `approved=true` 才继续。遇到需要 `verified` 的组件报错会停止。
+- `automatic` 复用首帧或恢复识别。移动、开闭爪、夹稳、松爪和滑脱重抓时，向同一模型发送四图、双臂位姿、开度、空间标定和当前检查要求，按次产生费用。闭爪和滑脱后重新采图。只有帧号和检查点匹配且明确返回 `approved=true` 才继续。`move` 还要求回复中的 `reason` 为“通过”。拒绝时报告操作臂、帧号和模型给出的原因类别。帧号不符、检查点不符、结论矛盾或观测超时分别报错，均不发送该步位姿指令。遇到需要 `verified` 的组件报错会停止。
 - **`free` 会跳过 `verified`、`start`、`resume`、`joint`、瓶位及恢复识别确认、`move`、`open`、`close`、`held`、`release`、`close_empty` 和 `retry`。** 这会直接接受原先需人工核实的机身和双爪常驻误报，且不会等人确认路径、桌面支撑或交接。夹爪开度和运动完成反馈无法证明这些条件成立。现场需有人监护并能急停。
 - Python 调用可将同一策略传给 `LivePick(..., confirmation=policy)` 和 `ReportPlanner(..., confirmation=policy)`，也可直接使用 `main(argv, confirmation=policy)`。自定义 `AutomaticConfirmation(evaluate)` 接收一个 `Checkpoint`，提供确认词、提示和适用时的操作臂、目标位姿。判断器仅在返回布尔值 `True` 时放行。传入策略时无需再指定命令行模式。
 

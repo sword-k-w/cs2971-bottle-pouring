@@ -9,6 +9,7 @@ from importlib import import_module
 from time import sleep
 from typing import TYPE_CHECKING
 
+from grab_and_move.console_feedback import CarryMonitor
 from pouring.controller import PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowHttpClient, read_probe
 from pouring.integration import VolumeAngleSearchConfig
@@ -21,7 +22,7 @@ from .adapters.round_trip import Progress, RoundTrip
 from .adapters.vision import PausedHold, Vision
 from .interfaces import PourExecutor
 from .live_runner import LiveBindings, LiveConfig
-from .types import Color, PourReady, Task
+from .types import Color, PourReady, Scenario, Task
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
@@ -62,7 +63,8 @@ def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
 
 
 def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
-                          build_pulses: Callable[[Task], Pulses]) -> LiveBindings:
+                          build_pulses: Callable[[Task], Pulses], *,
+                          scenario: Scenario = "experiment") -> LiveBindings:
     model = os.environ.get("OPENAI_MODEL", "").strip()
     if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
         raise ValueError("Missing OPENAI_MODEL or OPENAI_API_KEY")
@@ -73,7 +75,11 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         raise TypeError("Expected build_pulses(task) to return Pulses with a callable bind")
     if not plan.verified_warnings <= set(config.adapter.benign_component_faults):
         raise ValueError("unverified_component_warnings")
-    vision = Vision(None, model, verified_warnings=plan.verified_warnings)
+    # Adapter exceptions alone never authorize a visual motion.
+    verified = plan.verified_warnings.union(config.verified_warnings)
+    carry = CarryMonitor("left", progress)
+    vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test", carry=carry)
+    progress(f"scenario={scenario} 抓放确认模式={'free' if vision.confirmation_free else 'automatic'}")
     calibration = check_preparation(vision, task.color, progress)
     if config.runtime.calibration_id != calibration:
         raise ValueError(f"calibration_id mismatch, expected {calibration}")
@@ -85,9 +91,12 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                 return method(replace(vision, client=client), devices, arg)
         return run
 
+    from .adapters.live_trip import VisualTravel
+
+    travel = VisualTravel(config.server, config.console_port, vision, carry, progress)
     trip = RoundTrip(with_client(Vision.pick), with_client(Vision.observe_hold),
-                     with_client(Vision.place), progress)
-    setup = J6Setup(with_client(Vision.approach), plan.bind, plan.verified_warnings)
+                     with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
+    setup = J6Setup(with_client(Vision.approach), plan.bind, verified, carry=carry)
 
     def make_pour(settings, report):
         return volume_pour(settings, report, prepare=setup, planner=plan.planner,
@@ -104,7 +113,8 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         return read_probe(flow, limits).outcome == "no_flow"
 
     return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
-                                   trip=trip, hold_factory=PausedHold, pour_factory=make_pour, confirm_no_flow=confirm_no_flow)
+                                   trip=trip, hold_factory=PausedHold, pour_factory=make_pour,
+                                   confirm_no_flow=confirm_no_flow, check_load=carry.supervise)
 
 
 if __name__ == "__main__":

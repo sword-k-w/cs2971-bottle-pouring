@@ -2,13 +2,46 @@
 
 from math import radians
 
-from grab_and_move import finish_move, prepare_move
+from grab_and_move import HeldBottle, finish_move, prepare_move, prepare_pour_pose
+from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.pour_console import PourConsole
 from grab_and_move.test.test_prepare import ConsoleCase
 from robot.errors import RobotError, RobotTimeout
 
 
 class MovePoseTests(ConsoleCase):
+    def test_unknown_contact_from_pick_through_pour_pose_warns_once(self):
+        held = HeldBottle("session", "red", "left", None, .543)
+        warnings = []
+        monitor = CarryMonitor("left", warnings.append)
+        self.grip = .543
+        self.hook = lambda s: s["readings"]["health"]["motion"].update(is_moving=False)
+        prepare_move("offline", held, carry=monitor)
+        self.grip = .43  # Normal transport drift, still in the live_trip holding range.
+        finish_move("offline", held, carry=monitor)
+        prepare_pour_pose("offline", held, wait_for_success=True, carry=monitor)
+        self.assertEqual(len(self.jobs), 6)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("UNKNOWN", warnings[0])
+
+    def test_positive_contact_cannot_disappear_between_pose_steps(self):
+        held = HeldBottle("session", "red", "left", None, .543)
+        monitor = CarryMonitor("left")
+        self.contact = True
+        prepare_move("offline", held, carry=monitor)
+        self.contact = None
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"):
+            finish_move("offline", held, carry=monitor)
+        self.assertEqual(len(self.jobs), 3)
+
+    def test_hold_range_and_explicit_no_contact(self):
+        for flag, value in ((False, .543), (None, .099), (None, 1.426), (True, .01)):
+            with self.subTest(flag=flag, opening=value):
+                self.grip, self.contact = value, flag
+                with self.assertRaisesRegex(RobotError, "夹持未确认"):
+                    prepare_move("offline", HeldBottle("session", "red", "left", None, .543))
+                self.assertFalse(self.jobs)
+
     def test_lift_then_right_then_left_waits_for_success(self):
         self.ack_only = True
         self.contact = True

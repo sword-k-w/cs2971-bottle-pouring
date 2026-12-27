@@ -7,7 +7,7 @@ from time import monotonic, sleep
 from robot.errors import RobotError, RobotTimeout
 from robot.types import Arm, JointPositions
 
-from .console_feedback import finite_number, fresh_stamp, pose_observer
+from .console_feedback import CarryMonitor, finite_number, fresh_stamp, pose_observer
 from .pick import HeldBottle
 from .pour_console import JointJobConflict, PourConsole
 
@@ -46,13 +46,14 @@ def _errors(status, side):
 
 
 def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None = None, *,
-                      empty_grippers_confirmed: bool = False, wait_for_success: bool = False) -> None:
+                      empty_grippers_confirmed: bool = False, wait_for_success: bool = False,
+                      carry: CarryMonitor | None = None) -> None:
     """默认按进度切换手臂。连续动作可要求每臂成功后才切换或释放控制权。"""
     if isinstance(console, str):
         console = PourConsole(console)
     if (held is None) != empty_grippers_confirmed:
         raise RobotError("请明确指定持瓶侧或确认双爪空载")
-    observe = pose_observer(held, _TRACE)
+    observe = pose_observer(held, _TRACE, carry=carry)
     observe(console.ready())
     with console.control():
         status = console.ready(required=("left_joints", "right_joints", "health"))

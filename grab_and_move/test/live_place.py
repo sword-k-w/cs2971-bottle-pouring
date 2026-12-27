@@ -11,7 +11,7 @@ from typing import get_args
 from controller.types import Color
 from grab_and_move import (AutomaticConfirmation, ConfirmationFree, GPTPlacePlanner,
                            HumanConfirmation, PlaceTarget, place_bottle)
-from grab_and_move.console_feedback import finite_number, holding_opening
+from grab_and_move.console_feedback import CarryMonitor, finite_number, holding_opening
 from grab_and_move.pick_check import human_check, planner_check
 from grab_and_move.pick_confirmation import confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, tray_side
@@ -39,8 +39,9 @@ def check_start(status):
 class LivePlace(LivePick):
     placing = True
 
-    def __init__(self, http, cal, *, confirmation):
+    def __init__(self, http, cal, *, confirmation, carry: CarryMonitor | None = None):
         super().__init__(http, cal, confirmation=confirmation)
+        self.carry = carry
         self.opened = set()
         self.closed_empty = set()
         self.placed = False
@@ -52,6 +53,8 @@ class LivePlace(LivePick):
         check_start(status)
         confirm(self.confirmation, "确认已在托盘 1 前完成移动，左爪持瓶，右爪空载，现场有人值守急停", "start")
         self.held["left"] = opening(status, "left")
+        if self.carry is not None:
+            self.carry.hand_to_place(status)
 
     def _require_empty(self, status, arm):
         # 放瓶交接的整机持物信号来自左爪，不能套用抓瓶滑脱后的双爪空载检查。
@@ -61,6 +64,8 @@ class LivePlace(LivePick):
 
     def _check_held(self, status):
         super()._check_held(status)
+        if self.carry is not None and "left" in self.held:
+            self.carry.console(status)
         if self.placed:
             require(not self.held and status["readings"]["health"]["execution"].get("is_holding_object") is not True,
                     "撤离后仍有持物反馈")
@@ -88,6 +93,8 @@ class LivePlace(LivePick):
         require(arm == release_arm and arm in self.held and set(self.held) == expected[site],
                 "持瓶状态不允许松爪")
         super().grip_and_wait(arm, "open", sample, release_requirement=requirement, release_site=site)
+        if arm == "left":
+            self.carry = None  # Deliberate release ends this continuous hold.
         self.opened.add(arm)
 
     def _retraction_context(self, arm):

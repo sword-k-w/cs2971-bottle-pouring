@@ -11,6 +11,8 @@ from grab_and_move import (
     prepare_move,
     prepare_pour_pose,
 )
+from grab_and_move.console_feedback import CarryMonitor, holding_opening
+from robot.errors import RobotError
 from robot.interfaces import Robot
 
 from ..interfaces import GraspFailure, HoldReport, RobotSession
@@ -24,18 +26,22 @@ Progress = Callable[[str], None]
 Travel = Callable[[Robot, HeldBottle, Route, Progress], None]
 
 
-def travel(devices: Robot, held: HeldBottle, route: Route, progress: Progress) -> None:
+def travel(devices: Robot, held: HeldBottle, route: Route, progress: Progress, *,
+           carry: CarryMonitor | None = None) -> None:
     """Reuse the X1 lease. Every call must finish before the next step starts."""
+    if not holding_opening(held.opening_rad, held.arm):
+        raise RobotError("抓取记录的开度不满足持瓶条件")
+    carry = carry or CarryMonitor(held.arm, progress)
     console = RuntimeConsoleAdapter(devices)
     progress("prepare_move")
-    prepare_move(console, held)
+    prepare_move(console, held, carry=carry)
     progress(route)
-    move_base(devices, route, held=held)
+    move_base(devices, route, held=held, carry=carry)
     progress("finish_move")
-    finish_move(console, held)
+    finish_move(console, held, carry=carry)
     if route == "to_tray_2":
         progress("prepare_pour_pose")
-        prepare_pour_pose(console, held, wait_for_success=True)
+        prepare_pour_pose(console, held, wait_for_success=True, carry=carry)
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,7 @@ class RoundTrip:
     place: Callable[[Robot, HeldBottle], None]
     progress: Progress
     transport: Travel = travel
+    before_pick: Callable[[Robot], None] = lambda devices: None
 
     def __post_init__(self) -> None:
         for name, step in vars(self).items():
@@ -67,6 +74,7 @@ class _Outbound:
     held: HeldBottle | None = None
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
+        self.trip.before_pick(self.devices)
         self.trip.progress(f"pick color={color}")
         held = self.trip.pick(self.devices, color)
         validate_grasp_session(robot, self.devices.session_id)
