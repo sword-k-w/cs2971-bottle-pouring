@@ -96,14 +96,14 @@ class TripTests(TestCase):
         self.enterContext(patch("grab_and_move.test.pick_console.sleep"))
         for module in ("move_pose", "prepare_pour", "pour_console", "route_execution",
                        "test.live_round_trip", "test.live_compare", "test.live_trip", "test.route_recovery"):
-            self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: r.now))
+            self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: self.rig.now))
             if module != "test.live_compare":
-                self.enterContext(patch(f"grab_and_move.{module}.sleep", r.sleep))
+                self.enterContext(patch(f"grab_and_move.{module}.sleep", lambda seconds: self.rig.sleep(seconds)))
         self.enterContext(patch.dict(os.environ, OPENAI_API_KEY="", OPENAI_MODEL=""))
         self.client = Mock()
         self.client.chat.completions.create.side_effect = self.model
         self.openai = Mock(return_value=nullcontext(self.client))
-        sdk = NS(ChassisControllerStub=lambda ch: r, ChassisControlMode=NS(VELOCITY=2),
+        sdk = NS(ChassisControllerStub=lambda ch: self.rig, ChassisControlMode=NS(VELOCITY=2),
                  ChassisVelocity=NS, ChassisControlModeParam=NS)
         self.enterContext(patch.dict("sys.modules", {
             "openai": NS(OpenAI=self.openai), "grpc": NS(insecure_channel=lambda *a, **kw: nullcontext()),
@@ -533,6 +533,145 @@ class TripTests(TestCase):
         self.assertGreater(event["progress_m"], 0.)
         self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
         self.assertEqual(len(r.jobs), 6)
+
+    def watchdog_trial(self, *, failure=None, outages=1, returning=False):
+        """让真实监测线程观察模拟时钟越过截止时间，模拟控制台停车应答。"""
+        r = self.rig
+        r.p = load_standard_route("return_home" if returning else "to_tray_2").start
+        r.height = .40 if returning else .50
+        self.pick.grips["left"] = .52
+        send, command = r._request_once, r.set_velocity
+        expired, stops = [], []
+
+        def delayed(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            if path == "stop":
+                stops.append(len(r.commands))
+                if failure == "missing_ack":
+                    return {}
+                if failure == "stop_timeout":
+                    raise TimeoutError("stop")
+                if failure == "rejected":
+                    return {"ok": True, "success": False}
+                if failure == "late_ack":
+                    r.sleep(.26)
+                if failure == "mode":
+                    r.mode = 1
+                if failure == "grip":
+                    r.contact = False
+                if failure == "jump":
+                    r.p = BaseGoal(r.p.x_m+.1, r.p.y_m, r.p.yaw_rad)
+                if failure == "map":
+                    r.drop_map = lambda: True
+                return {"ok": True}
+            if path == "status?page=arms" and len(expired) < outages and r.commands and r.commands[-1][0] > 0:
+                expired.append(len(r.commands))
+                # 在读反馈时超时，或先触发普通读故障，等 SDK 零速应答时才越过期限。
+                if failure == "slow_zero":
+                    r.sleep(timeout_s)
+                    raise TimeoutError("status")
+                r.sleep(.26)
+            if stops and path == "status":
+                if failure == "lease":
+                    reply["mine"] = False
+                if failure == "estop":
+                    reply["estopped"] = True
+                if failure == "interrupt" and r.mode == 2:
+                    raise KeyboardInterrupt
+                if failure == "expired" and r.mode == 2:
+                    r.sleep(6.)
+            return reply
+
+        def velocity(msg, timeout):
+            reply = command(msg, timeout)
+            if expired and not stops and failure == "slow_zero" and not (msg.vel_x or msg.vel_yaw):
+                r.sleep(.1)
+            if stops and failure == "zero_ack" and not (msg.vel_x or msg.vel_yaw):
+                raise TimeoutError("zero")
+            return reply
+
+        with patch.object(r, "_request_once", delayed), patch.object(r, "set_velocity", velocity):
+            result = self.cli("return" if returning else "carry", "--execute")
+        self.assertEqual(len(expired), outages)
+        self.assertTrue(stops)
+        self.assertIsNone(r._token)
+        self.assertFalse(r.restarts)
+        return result, self.log()["steps"][int(returning)], expired
+
+    def test_watchdog_resumes_return_on_original_lease_and_monitors_again(self):
+        result, drive, expired = self.watchdog_trial(returning=True, outages=2)
+        self.assertEqual(result, 0, self.output.getvalue())
+        r = self.rig
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+        self.assertEqual(r.calls.count("stop"), 2)
+        segment = r.calls[r.calls.index("sdk_mode"):len(r.calls)-r.calls[::-1].index("sdk_mode")]
+        self.assertEqual(segment.count("sdk_mode"), 2)
+        self.assertNotIn("control/release", segment)
+        self.assertNotIn("control/acquire", segment)
+        self.assertEqual(len(drive["recoveries"]), 2)
+        for i, event in zip(expired, drive["recoveries"]):
+            self.assertEqual(r.commands[i], (0., 0.))
+            self.assertTrue(event["watchdog"] and event["stop_ack"] and event["zero_ack"] and event["verified"])
+            self.assertEqual(event["stage"], 2)
+            self.assertGreaterEqual(event["pause_s"], .7)
+        self.assertTrue(drive["stopped"] and drive["released"])
+
+    def test_watchdog_during_sdk_zero_ack_rechecks_before_resuming(self):
+        result, drive, expired = self.watchdog_trial(failure="slow_zero")
+        self.assertEqual(result, 0, self.output.getvalue())
+        self.assertEqual(self.rig.commands[expired[0]:expired[0]+2], [(0., 0.)]*2)
+        event, = drive["recoveries"]
+        self.assertTrue(event["watchdog"] and event["verified"])
+        self.assertEqual(self.rig.calls.count("control/acquire"), 1)
+
+    def test_watchdog_rejects_unconfirmed_stop_or_failed_recheck(self):
+        for failure in ("missing_ack", "stop_timeout", "rejected", "late_ack", "zero_ack", "mode",
+                        "grip", "jump", "map", "lease", "estop", "expired", "interrupt"):
+            with self.subTest(failure=failure):
+                self.rig = TripRig(self.pick)
+                self.connect.return_value = self.rig
+                with TemporaryDirectory() as logs, patch.object(self, "directory", Path(logs)):
+                    result, drive, expired = self.watchdog_trial(failure=failure)
+                self.assertEqual(result, 130 if failure == "interrupt" else 1)
+                self.assertEqual(self.rig.calls.count("control/acquire"), 1)
+                self.assertFalse(any(v or w for v, w in self.rig.commands[expired[0]:]))
+                event, = drive["recoveries"]
+                self.assertFalse(event["verified"])
+
+    def test_watchdog_does_not_resume_an_unacknowledged_velocity_write(self):
+        r = self.rig
+        r.height = .50
+        self.pick.grips["left"] = .52
+        command, send = r.set_velocity, r._request_once
+        stops = []
+
+        def lost_ack(msg, timeout):
+            reply = command(msg, timeout)
+            if msg.vel_x or msg.vel_yaw:
+                r.sleep(.26)
+                r._guard.worker.join(timeout=.35)
+                stops.append(r._guard.stop_ack)
+                raise TimeoutError("set_velocity")
+            return reply
+
+        def stop_ok(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            return {"ok": True} if path == "stop" else reply
+
+        with patch.object(r, "set_velocity", lost_ack), patch.object(r, "_request_once", stop_ok):
+            self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertEqual(stops, [True])
+        self.assertEqual(sum(bool(v or w) for v, w in r.commands), 1)
+        self.assertNotIn("recoveries", self.log()["steps"][0])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+
+    def test_watchdog_respects_rolling_interruption_limit(self):
+        result, drive, expired = self.watchdog_trial(outages=4)
+        self.assertEqual(result, 1)
+        self.assertIn("中断过于频繁", self.log()["error"])
+        self.assertFalse(any(v or w for v, w in self.rig.commands[expired[-1]:]))
+        self.assertEqual([e["verified"] for e in drive["recoveries"]], [True, True, True, False])
 
     def test_stationary_and_precheck_gateway_failures_do_not_restart_map(self):
         r = self.rig

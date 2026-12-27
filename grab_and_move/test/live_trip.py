@@ -95,10 +95,11 @@ class TripConsole(ChassisConsole):
             return retry_feedback(read)
         return read()
 
-    def stationary(self, *, for_drive=True):
+    def stationary(self, *, for_drive=True, retry=True):
         self._checking_stop = True
         try:
-            return retry_feedback(partial(super().stationary, for_drive=for_drive))
+            read = partial(super().stationary, for_drive=for_drive)
+            return retry_feedback(read) if retry else read()
         finally:
             self._checking_stop = False
 
@@ -277,6 +278,8 @@ def run(args):
     if args.check:
         print("只读检查通过，未申请控制权，未调用 GPT。")
         return
+    if not drive_resume:
+        print("行驶中看门狗超时会请求停车，原控制权下复核通过后将自动续跑。全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
     if drive_resume:
         print("先前独立停车请求失败。请确认通信故障已排除、停稳后未被移车、左爪仍夹稳原瓶、"
               "当前定位地图为 tray_map_01、内置规划已关闭、余程和转身范围净空，现场有人值守实体急停。")

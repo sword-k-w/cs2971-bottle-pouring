@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import degrees, radians
 from time import monotonic, sleep
 
-from robot.base_velocity import VelocityBase, VelocityGuard
+from robot.base_velocity import VelocityBase, VelocityGuard, VelocityUpdateTimeout
 from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
 from .routes import BaseGoal, angle
@@ -109,11 +109,13 @@ def stationary(base, guard, timeout=3., *, reference=None):
     return wait_stationary(read, timeout, min_samples=4 if reference is not None else 2)
 
 
-def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None):
-    start = changed = monotonic()
+def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None,
+              started=None, stopped_pose=None):
+    changed = monotonic()
+    start = changed if started is None else started
     progress = resume.progress_m if resume else 0.
     resume_pose = resume.pose if resume else None
-    anchor = resume_pose or (stage.start if stage else None)
+    anchor = stopped_pose or resume_pose or (stage.start if stage else None)
     last = None
     while True:
         t = monotonic()
@@ -211,7 +213,7 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
 
 
 def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=None,
-                  resume: Checkpoint | None = None, recover=None):
+                  resume: Checkpoint | None = None, recover=None, recover_watchdog=None):
     """先校验起点，再切速度模式。只有零速试验允许空计划。"""
     origin = stationary(base, guard, reference=resume.pose if resume else None)
     if log is not None:
@@ -233,5 +235,19 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
             if resume and i < resume.stage:
                 continue
             sleep(PERIOD)
-            run_stage(base, guard, log, i, stage, standard_route=standard_route,
-                      resume=resume if resume and i == resume.stage else None, recover=recover)
+            checkpoint = resume if resume and i == resume.stage else None
+            started, stopped_pose = monotonic(), None
+            while True:
+                try:
+                    run_stage(base, guard, log, i, stage, standard_route=standard_route,
+                              resume=checkpoint, recover=recover, started=started, stopped_pose=stopped_pose)
+                    break
+                except VelocityUpdateTimeout as exc:
+                    # 只恢复当前阶段已收到 SDK 应答的运动。写入异常、退出模式失败等不走此分支。
+                    if not (recover_watchdog and standard_route and log and log["samples"]):
+                        raise
+                    last = log["samples"][-1]
+                    if last["stage"] != i or "write_ms" not in last or not (last["v"] or last["w"]):
+                        raise
+                    checkpoint = Checkpoint(i, BaseGoal(*last["pose"]), last["progress_m"])
+                    stopped_pose = recover_watchdog(base, guard, checkpoint, exc)
