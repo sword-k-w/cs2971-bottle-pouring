@@ -78,7 +78,7 @@ class StripExifTests(unittest.TestCase):
 
 
 class HdcCameraBridgeTests(unittest.TestCase):
-    def _start_mock_phone_server(self):
+    def _start_mock_phone_server(self, *, required_token: str | None = None):
         state = {
             "ready": True,
             "cameraIndex": 0,
@@ -111,6 +111,9 @@ class HdcCameraBridgeTests(unittest.TestCase):
                 parsed = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 state["requests"].append((parsed.path, {k: v[0] for k, v in qs.items()}))
+                if required_token is not None and (qs.get("token") or [None])[0] != required_token:
+                    self._reply(403, "application/json", b'{"error":"Forbidden: invalid or missing token"}')
+                    return
                 if parsed.path == "/status":
                     self._reply(200, "application/json", json.dumps(state).encode("utf-8"))
                     return
@@ -241,6 +244,47 @@ class HdcCameraBridgeTests(unittest.TestCase):
                 self.assertTrue(stack_path.is_file())
                 self.assertEqual(initial_path.read_bytes(), jpg)
                 self.assertEqual(stack_path.read_bytes(), stacked_jpeg)
+
+    def test_phone_token_authentication_for_wifi_and_usb(self):
+        phone_port, phone_state = self._start_mock_phone_server(required_token="k7m3x9")
+
+        bad_client = HdcCameraClient(
+            host="127.0.0.1",
+            local_port=phone_port,
+            remote_port=phone_port,
+            auto_forward=False,
+            phone_token="wrong1",
+        )
+        with self.assertRaises(PermissionError):
+            bad_client.status()
+
+        good_client = HdcCameraClient(
+            host="127.0.0.1",
+            local_port=phone_port,
+            remote_port=phone_port,
+            auto_forward=False,
+            phone_token="k7m3x9",
+        )
+        with HdcCameraServer(good_client, control_host="127.0.0.1", control_port=0) as srv:
+            with urllib.request.urlopen(f"{srv.control_url}/status", timeout=5) as r:
+                status = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(status["connected"])
+
+            with urllib.request.urlopen(f"{srv.control_url}/config?zoom=1.5", timeout=5) as r:
+                cfg = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(cfg["cameraIndex"], 0)
+
+            jpg = fetch_hdc_photo(control_url=f"{srv.control_url}/capture", timeout=5)
+            self.assertTrue(jpg.startswith(b"\xff\xd8\xff"))
+
+            with patch("perception.volume.read_volume", return_value=Reading("cv", "ok", 31.2)):
+                with urllib.request.urlopen(f"{srv.control_url}/read", timeout=5) as r:
+                    rec = json.loads(r.read().decode("utf-8"))
+            self.assertEqual((rec["status"], rec["volume_ml"]), ("ok", 31.2))
+            self.assertNotIn("token", rec)
+
+        authed_requests = [q.get("token") for _, q in phone_state["requests"][1:]]
+        self.assertEqual(authed_requests, ["k7m3x9", "k7m3x9", "k7m3x9", "k7m3x9"])
 
     def test_hdc_forward_command_invocation(self):
         calls = []
