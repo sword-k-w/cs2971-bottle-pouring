@@ -160,7 +160,9 @@ held = pick_bottle(devices, "blue", console=console,
 
 右侧瓶位还可在对应文件中保存 `tray_lift_reference`，使用相同的 `right_zero` 位姿格式。仅第 4 步向 GPT 提供该瓶位的抬升示范和已有的闭爪示范。示范可只覆盖部分行程，实际仍从本次闭爪位置竖直累计抬升 15 cm。
 
-`transfer_reference` 记录该右侧瓶位持瓶到达交接点时的 `right_zero` 末端位姿。仅第 5 步各轮向 GPT 发送示范位置和三个角度，供分步规划使用。第 4 步的抬升目标不变。
+右远抓瓶优先使用 `pick_handoff_reference`。第 5 步参考右臂送瓶位姿，第 7 步参考同一时刻的双爪闭合位姿，结合四图规划张开的左爪接近。此时不再提供旧交接点的张爪示范。右近不会继承这组专用示范。放瓶仍独立使用 `place_handoff_reference`。
+
+右近及缺少专用示范的右远标定用 `transfer_reference` 记录持瓶到达交接点时的 `right_zero` 末端位姿。仅第 5 步各轮向 GPT 发送示范位置和三个角度，供分步规划使用。第 4 步的抬升目标不变。
 
 右侧瓶位可用 `receive_pregrasp_reference` 和 `receive_closed_reference` 分别保存左爪闭合前、闭合后的交接示范。每组包含同一时刻的 `left`（`left_zero`）和 `right`（`right_zero`）末端位姿。仅第 7 步各轮向 GPT 提供这些示范，开度和关节角留在本地。GPT 结合四图和当前瓶位只规划张开的左爪，闭合后示范只用于对齐，不用于判断夹稳或授权松爪。
 

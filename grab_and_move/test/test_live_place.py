@@ -272,12 +272,17 @@ class PlaceTest(TestCase):
                     tray = next(m for m in self.moves if m["subtask"]["action"] == "above_tray")
                     self.assertEqual(tray["arms"]["left"]["opening_rad"], 0.)
                     self.assertEqual(tray["arms"]["left"]["endpoint"]["position_m"], [0.]*3)
-                    self.assertEqual(actions["receive"]["goal"]["position_m"],
-                                     list(cal["place_receive_pregrasp_reference"]["right"]["position_m"]))
-                    self.assertEqual(actions["receive"]["left_held"]["position_m"],
-                                     list(cal["place_receive_pregrasp_reference"]["left"]["position_m"]))
-                    self.assertEqual(actions["handoff"]["goal"]["position_m"],
-                                     list(cal["receive_closed_reference"]["left"]["position_m"]))
+                    if slot == "right_far":
+                        pair = cal["place_handoff_reference"]
+                        handoff = pair["left"]
+                    else:
+                        self.assertNotIn("place_handoff_reference", cal)
+                        pair = cal["place_receive_pregrasp_reference"]
+                        handoff = cal["receive_closed_reference"]["left"]
+                    for field in ("position_m", "rpy_deg"):
+                        self.assertEqual(actions["receive"]["goal"][field], list(pair["right"][field]))
+                        self.assertEqual(actions["receive"]["left_held"][field], list(pair["left"][field]))
+                        self.assertEqual(actions["handoff"]["goal"][field], list(handoff[field]))
                     above_key = "place_above_tray_reference" if slot == "right_near" else "right_tray_lift_reference"
                     self.assertEqual(actions["above_tray"]["goal"]["position_m"],
                                      list(cal[above_key]["position_m"]))
@@ -630,6 +635,10 @@ class PlaceTest(TestCase):
 
     def test_old_calibration_falls_back_to_closed_pair(self):
         cal = calibration("right_far")
+        del cal["place_handoff_reference"]
+        legacy = references(cal, PlaceTarget("blue", "right_far"))
+        self.assertEqual(legacy["handoff"]["goal"], cal["receive_closed_reference"]["left"])
+        self.assertEqual(legacy["receive"]["goal"], cal["place_receive_pregrasp_reference"]["right"])
         del cal["place_receive_pregrasp_reference"]
         ref = references(cal, PlaceTarget("blue", "right_far"))
         self.assertEqual(ref["receive"]["goal"], cal["receive_closed_reference"]["right"])

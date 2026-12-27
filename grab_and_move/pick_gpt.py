@@ -424,6 +424,7 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     transfer_ref = calibration.pop("right_transfer_reference", None)
     calibration.pop("place_receive_pregrasp_reference", None)
     calibration.pop("place_receive_closed_reference", None)
+    calibration.pop("place_handoff_reference", None)
     calibration.pop("place_above_tray_reference", None)
     calibration.pop("place_tray_down_reference", None)
     calibration.pop("place_mouth_reference", None)
@@ -431,6 +432,12 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     calibration.pop("place_mouth_retreat_reference", None)
     receive_ref = calibration.pop("receive_pregrasp_reference", None)
     receive_closed = calibration.pop("receive_closed_reference", None)
+    pick_handoff = calibration.pop("pick_handoff_reference", None)
+    if detection.position == "right_far" and pick_handoff is not None:
+        # 同帧双爪闭合示范用于送瓶和接瓶，不混入旧交接点的张爪示范。
+        transfer_ref = pick_handoff["right"]
+        receive_ref = None
+        receive_closed = pick_handoff
     retreat_ref = calibration.pop("right_retreat_reference", None)
     ref = calibration.pop("left_tray_grasp_reference", None)
     above_ref = calibration.pop("left_table_above_reference", None)
