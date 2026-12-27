@@ -117,6 +117,7 @@ class ApproachResult:
     moves: int
     preview: J6Preview
     rim_m: tuple[float, float, float]
+    joints_deg: tuple[float, ...]
 
 
 def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:
@@ -177,7 +178,8 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                     result = preview_j6(model, bottle, view.joints_deg, observed)
                     if result.problem:
                         raise PosePlanRejected(f"J6 起点未通过，{result.problem}")
-                    return ApproachResult(view.left, bottle.angle(view.left), moves, result, tuple(observed.tolist()))
+                    return ApproachResult(view.left, bottle.angle(view.left), moves, result,
+                                          tuple(observed.tolist()), tuple(view.joints_deg))
                 planned = check_move(model, bottle, view, target, observed, limits, approach_only=approach_only)
                 if (distance+planned.pinch_m > limits.total_m+.00001
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):

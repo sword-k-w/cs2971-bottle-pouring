@@ -9,8 +9,8 @@ from threading import Event, Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
-from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, TelemetryUnavailable,
-                                            finite_number, fresh_stamp, holding_opening)
+from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WARNINGS, TelemetryUnavailable,
+                                            finite_number, fresh_stamp, healthy, holding_opening)
 from grab_and_move.pick import LiftGripLost, ModeReadConflict, PosePlanRejected, _check_target
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
@@ -37,7 +37,6 @@ REQUIRED = ("health", "lift", "head", "mode", "odom") + tuple(
 
 # 释放控制权时 SDK 可能完全不提供模式。运动前必须重新读到模式 1。
 BEFORE_CONTROL = tuple(k for k in REQUIRED if k != "mode")
-SITE_WARNINGS = frozenset(("body", "left_gripper", "right_gripper"))
 POSE_TIMEOUT_S = 25.
 POSE_SETTLE_S = 3.
 JOINT_SPEED_LIMIT = .05
@@ -297,27 +296,6 @@ def confirm_site_warnings(warnings, confirmation):
     if warnings:
         print("组件报告 error", sorted(warnings), flush=True)
         confirm(confirmation, "仅在现场已核实上述各项均为已知常驻误报时继续", "verified")
-
-
-def healthy(status, *, warnings=frozenset(), before_control=False):
-    fresh_stamp(status, "health")
-    r = status["readings"]
-    health = r["health"]
-    require(status.get("connected") is True and not status.get("telemetry_paused")
-            and status["drive"].get("enabled") is False
-            and health["motion"].get("is_navigating") is False, "设备未就绪或底盘正在导航")
-    safety = health["safety"]
-    require(status.get("estopped") is False and safety["emergency_stop_active"] is False and not safety["fault_alerts"]
-            and health["health"]["active_error_count"] == 0
-            and health["energy"]["has_power_fault"] is False, "急停、机器人健康或供电异常")
-    components = safety["component_health"]
-    for key in ("body", "chassis", "head", "left_arm", "right_arm", "left_gripper", "right_gripper"):
-        if key in SITE_WARNINGS and key in warnings and components.get(key) == "error":
-            continue
-        require(components.get(key) == "ok", f"{key} 健康状态未确认，请现场排查")
-    if not before_control:
-        fresh_stamp(status, "mode")
-        require(r["mode"]["mode"] == 1, "请在控制台切换到关节模式")
 
 
 class JointSpeedHigh(RobotError):
