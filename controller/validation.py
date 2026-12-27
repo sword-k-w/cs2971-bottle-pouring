@@ -1,4 +1,8 @@
-"""Checks for the offline, empty-cylinder task. No live motion authorization."""
+"""Structural session checks shared by the mock and live assemblies.
+
+Motion authorization stays with the runtime backend and its supervision
+policy; these checks only verify session identity, phase and handoff binding.
+"""
 
 from math import hypot
 
@@ -14,8 +18,8 @@ def validate_initial_conditions(task: Task, initial_volume_ml: float | None) -> 
 
 
 def validate_session(robot: RobotSession, session_id: str) -> None:
-    if robot.mode != "mock":
-        raise ValueError("mock_session_required")
+    if robot.mode not in ("mock", "live"):
+        raise ValueError("unknown_session_mode")
     if not isinstance(session_id, str) or not session_id.strip() or robot.session_id != session_id:
         raise ValueError("session_mismatch")
 

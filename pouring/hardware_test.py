@@ -23,6 +23,7 @@ from .robot import (
     connect_x2robot,
     describe_x2robot,
 )
+from .standalone_motion import guard_motion
 from .volume_client import VolumeHttpClient, VolumeReading
 
 
@@ -180,9 +181,8 @@ def _run_joint(args) -> int:
         motion_s=args.motion,
     )
     print(f"Executing {args.direction * abs(args.delta_deg):.2f} degree offset")
-    try:
+    with guard_motion(pourer):
         pourer.pour_pulse(profile)
-    finally:
         pourer.return_upright()
     print("Joint-direction test complete; verify observed direction before proceeding.")
     return 0
@@ -193,9 +193,8 @@ def _run_empty(args) -> int:
     _require_motion_confirmation(args, f"empty-bottle {level.value} pulse")
     _, pourer = _connect_pourer(args)
     profile = DEFAULT_PROFILES[level]
-    try:
+    with guard_motion(pourer):
         pourer.pour_pulse(profile)
-    finally:
         pourer.return_upright()
     print(f"Empty-bottle {level.value} pulse complete.")
     return 0
@@ -212,9 +211,8 @@ def _run_one_water_pulse(
 ) -> dict:
     before = _read_required(volume)
     profile = DEFAULT_PROFILES[level]
-    try:
+    with guard_motion(pourer):
         pourer.pour_pulse(profile)
-    finally:
         pourer.return_upright()
     time.sleep(settle_s)
     after = _read_required(volume)

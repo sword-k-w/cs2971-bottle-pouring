@@ -1,8 +1,9 @@
 """Bridge a scoped device view to the existing task-level RobotSession protocol."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from robot.interfaces import RobotView
+from robot.supervision import SupervisionPolicy
 
 from ..types import Mode, SessionPhase
 
@@ -10,6 +11,7 @@ from ..types import Mode, SessionPhase
 @dataclass(frozen=True)
 class StageSession:
     view: RobotView
+    policy: SupervisionPolicy = field(default_factory=SupervisionPolicy)
 
     @property
     def session_id(self) -> str:
@@ -36,7 +38,7 @@ class StageSession:
     ) -> None:
         """The runtime has already published this frame. Only confirm its source."""
         if (not observation_id or phase != self.phase or handoff_id != self.handoff_id
-                or observation_id != self.observation_id):
+                or not self.view.confirms_observation(observation_id)):
             raise ValueError("observation_source_mismatch")
 
     def stop(self) -> None:

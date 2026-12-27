@@ -3,26 +3,34 @@
 from dataclasses import dataclass, replace
 from math import atan2, cos, degrees, isfinite, radians, sin
 
-from robot.feedback import RobotFeedback
-from robot.interfaces import ArmRobot
-from robot.trajectory import CartesianPoint, CartesianTrajectory
-
 from controller.adapters.stage import StageSession
 from controller.types import MotionResult, PourReady, PourState
 from controller.validation import validate_binding
+from robot.feedback import RobotFeedback
+from robot.interfaces import ArmRobot, RobotView
+from robot.trajectory import CartesianPoint, CartesianTrajectory
 
 
 @dataclass(frozen=True)
-class TrajectoryExecutor:
-    devices: ArmRobot
+class MockHoldMonitor:
+    """Read the fixed left-arm fixture through the current read-only view."""
+
+    devices: RobotView
     ready: PourReady
 
     def __post_init__(self) -> None:
-        validate_binding(StageSession(self.devices), self.ready, "pour")
+        validate_binding(StageSession(self.devices), self.ready, "paused")
+        self._check_geometry()
+
+    def _check_geometry(self) -> None:
         if self.ready.arm != "left" or self.ready.bottle.axis_local != (0, 0, 1):
             raise ValueError("unsupported_mock_geometry")
 
     def _state(self, state: RobotFeedback) -> PourState:
+        if state.session_id != self.ready.robot.session_id or state.health != "OK":
+            raise ValueError("unverified_mock_feedback")
+        if state.arms["left"].is_moving is not False or state.grippers["left"].is_moving is not False:
+            raise ValueError("mock_hold_not_stationary")
         # Only the mock's +X rotation about the pinch center is modeled.
         pose = state.arms["left"].tcp_pose
         x, y, z, w = pose.quaternion_xyzw
@@ -34,6 +42,15 @@ class TrajectoryExecutor:
 
     def get_state(self) -> PourState:
         return self._state(self.devices.get_state(timeout_s=1))
+
+
+@dataclass(frozen=True)
+class TrajectoryExecutor(MockHoldMonitor):
+    devices: ArmRobot
+
+    def __post_init__(self) -> None:
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        self._check_geometry()
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         if (not isfinite(angle_deg) or not 0 <= angle_deg <= 180

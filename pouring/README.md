@@ -2,6 +2,8 @@
 
 真机分阶段测试和验收流程见 [`docs/real-robot-pouring-test.md`](../docs/real-robot-pouring-test.md)。
 
+需要按关节角控制持瓶腕部时，参见 [J6 旋转接口与控制台接入示例](../pouring_api/README.md)。默认执行器仍按瓶身倾角控制。
+
 本模块采用混合闭环：VLA可用于回正状态下的小范围预倾倒姿态修正；机械臂随后执行受限短试流，由顶部相机验证液流是否进入量筒。正式定量倾倒仍由确定性的J6脉冲、回正、静置和量筒读数闭环完成。
 
 VLA不能自行宣布对准成功，也不负责决定最终液量。每次VLA修正后必须更新经实测反馈确认的直立参考姿态，并由`ExecutorFlowAligner`重新短试流验证。VLA后端需要实现`VlaMotionBackend.adjust_pour_pose()`；Wall-X或Dream的网络协议和动作播放仍由机器人侧适配器负责。
@@ -46,10 +48,10 @@ aligner = ExecutorFlowAligner(
 
 适配器会覆盖请求中的`instruction`，设置`normalization=provided`和`return_body`，从而禁止服务端返回底盘、头部和升降动作。模型返回后，本地只保留前`execute_steps`帧；非持瓶臂保持不动，两侧夹爪和姿态保持当前反馈值，持瓶臂位置限制在`max_translation_mm`球形范围内。具体机器人动作下发仍必须由`execute_wall_oss_action_chunk()`接入官方client或本地安全执行器。
 
-安装客户端依赖：
+云端请求与 X1 观测采集复用 [WALL-OSS 公共工具](../docs/wall-oss.md)。在仓库根目录安装依赖。
 
 ```bash
-python -m pip install 'websockets>=15,<18' 'msgpack>=1,<2' 'msgpack-numpy>=0.4.8,<0.5'
+python -m pip install -r controller/models/requirements-wall-oss.txt
 ```
 
 只测试云端连接和报文时，应让`execute()`只保存/打印动作而不下发。空瓶真机测试通过后，才允许把`execute()`替换为机器人动作执行函数。
@@ -82,7 +84,7 @@ backend = WallOssVlaBackend(
 ```bash
 export WALL_OSS_API_KEY='...'
 export WALL_OSS_MODEL='wall-oss-1.0'  # 可省略，当前默认值即为wall-oss-1.0
-export WALL_OSS_EMBODIMENT='quanta_x1/gripper-g'  # 当前真机为quanta_x1
+export WALL_OSS_EMBODIMENT='quanta_x1_pro/gripper-g'  # 仅限确认匹配 X1 Pro G 型夹爪的设备
 ```
 
 只采集真实观测，不调用模型、不运动：
@@ -146,8 +148,8 @@ exp/.venv/bin/python -m pouring.live_cli --arm left pour \
 `--no-change-delta-ml`，下一次脉冲角度增加`--no-change-angle-step`；只有有效
 读数没有可检测变化时才加角。有增长时清除连续无变化的角度偏移。角度不会
 超过`--max-angle`；到上限仍无变化就回正并以`goal_unreached`结束，不会在上限
-重复倾倒。读数不可用会有限重读/暂停，不触发加角。读数下降按波动处理并保留
-历史最大有效值。
+重复倾倒。读数不可用会有限重读/暂停，不触发加角。仅独立 CLI 的 `volume` 模式在正式脉冲后将读数下降按波动处理并保留
+历史最大有效值；统一总控默认有限补读，持续倒退返回 `reading_unavailable`。
 
 正式倾倒默认累计上限为40次，可用`--max-pour-attempts`调整。相邻读数不变或
 下降时，下一次正式脉冲默认增加`0.1°`，可用`--no-change-angle-step`调整。
@@ -182,7 +184,8 @@ J6每次目标之间按时间线性采样，并带有起步/收尾减速段；�
 后，试流角不再固定：程序先根据源容器 `fill_ratio` 估算起流角，从估计值
 下方开始，每次无液流增加 `search_step_deg`；首次可靠检测到液流后记录并
 固定该起流角，后续落点修正复验使用同一角度。达到 `max_angle_deg` 仍未
-检测到液流时停止。
+检测到液流时停止。观测不可用或置信度不足时，仅补读同一轮试流结果，
+不增加角度或重复试流。补读次数耗尽后停止任务。
 
 任务级调用必须注入已有会话和 `PourReady`，不能在倾倒模块中建立第二套
 控制会话。`X2PourExecutor` 还要求传入实时 `hold_probe`，每次动作前后重新
@@ -372,7 +375,22 @@ exp/.venv/bin/python -m pouring \
 1. 启动时读取当前六轴关节角，记录为“回正姿态”；
 2. 每个脉冲只将指定关节移动到相对回正姿态的绝对偏移；
 3. 保持短时间后恢复回正姿态；
-4. 所有目标值经过官方关节限位裁剪。
+4. 拒绝超过关节限位的目标。运动等待时间结束后核对六轴关节反馈，任一关节与目标相差超过 0.5° 时判定动作未确认。
+
+`X2PourExecutor` 使用指定关节相对初始姿态的角度估计倾角。该估计依赖人工确认的初始直立姿态，无法独立验证瓶身方向或夹持稳定性。任务级 `ArmRobotPourExecutor` 使用末端姿态和瓶身轴向验证直立状态。两种执行器的离线测试均不能替代真机验证。
+
+独立运行时，关节到位检查的耗时计入脉冲的保持时间。通过 `X2PourExecutor` 运行时，
+执行器复用已校验的六轴反馈，并根据上一次检查耗时安排回正前的夹持和底盘检查。
+反馈耗时超出预留时间时，回正指令可能延后，需在真机上测量实际延迟。
+
+独立倾倒、试流和硬件测试入口在动作失败后尝试清空动作队列并保持当前姿态，
+停止后续动作并报告故障。动作结果无法确认时不自动回正。清空队列失败后仍会尝试保持。
+液量或液流观测失败时，异常信息同时保留原始原因及后续回正、保持或清空队列的失败原因。
+
+`pouring.live_cli pour` 中的关节读写、夹爪位置和底盘里程计查询均设置 5 秒的单次 RPC 超时。
+倾倒期间遇到通信异常或人工中断时，执行器请求保持并终止会话。结果文件的 `error`
+记录原始故障，`stop_error` 记录停止异常。`stop_status=hold_requested` 仅表示已请求保持，
+不能据此确认机械臂已经静止。`stop_status=unconfirmed` 表示停止流程出现异常。
 
 首次真机测试必须：
 
@@ -409,7 +427,7 @@ fine = 4 degrees, hold 0.2 s
 | `above_range` | 回正、保持并以 `goal_unreached` 结束 |
 | `unreadable` | 回正、静置并有限补读；仍不可读时以 `reading_unavailable` 暂停 |
 
-首次读数不可用时不会被解释为空筒，也不会触发新的倾倒动作。恢复任务必须先补读成功，并沿用已经累计的倾倒次数。
+读数回退与不可读共用同一轮补读次数。补读达标时立即停止加液，超量或超出量程时按未达标处理。首次读数不可用时不会被解释为空筒，也不会触发新的倾倒动作。恢复任务必须先补读成功，并沿用已经累计的倾倒次数。
 
 ## 7. 参数标定
 

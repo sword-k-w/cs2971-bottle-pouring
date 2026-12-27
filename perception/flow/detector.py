@@ -29,6 +29,7 @@ class FlowDetectorConfig:
     landing_band_scale: float = 1.8
     safe_radius_scale: float = 0.72
     color_or_motion: bool = False
+    min_rim_contrast: int = 12
 
     def __post_init__(self) -> None:
         values = (
@@ -51,6 +52,8 @@ class FlowDetectorConfig:
             raise ValueError("landing_band_scale must be at least 1")
         if self.min_stream_pixels <= 0 or not 0 <= self.motion_threshold <= 255:
             raise ValueError("invalid stream detector thresholds")
+        if not 1 <= self.min_rim_contrast <= 255:
+            raise ValueError("invalid rim contrast threshold")
         for bound in (*self.hsv_lower, *self.hsv_upper):
             if not 0 <= bound <= 255:
                 raise ValueError("HSV bounds must be in 0..255")
@@ -93,26 +96,35 @@ class FlowDetector:
     def process(self, frame: np.ndarray) -> tuple[FlowDetection, np.ndarray]:
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("expected a BGR image with shape HxWx3")
-        height, width = frame.shape[:2]
         cfg = self.config
-        if not (0 <= cfg.cylinder_cx < width and 0 <= cfg.cylinder_cy < height):
-            raise ValueError("cylinder center is outside the image")
 
         blurred = cv2.GaussianBlur(frame, (5, 5), 0)
         gray = cv2.cvtColor(blurred, cv2.COLOR_BGR2GRAY)
+        yy, xx = np.indices(gray.shape)
+        local_x, local_y = _rotate_to_ellipse(
+            xx - cfg.cylinder_cx, yy - cfg.cylinder_cy, cfg.cylinder_angle_deg,
+        )
+        radius_sq = (local_x / cfg.cylinder_rx) ** 2 + (local_y / cfg.cylinder_ry) ** 2
+        # A missing or obscured rim cannot establish that the stream is absent.
+        if not self._rim_visible(gray, local_x, local_y, radius_sq):
+            self.reset()
+            return FlowDetection("unreadable", False, False, None, None, 0.0,
+                                 reason="rim_not_visible"), frame.copy()
+        if self._previous_gray is None or self._previous_gray.shape != gray.shape:
+            self._previous_gray = gray
+            return FlowDetection("unreadable", False, False, None, None, 0.0,
+                                 reason="missing_motion_baseline"), frame.copy()
+
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
         color_mask = cv2.inRange(
             hsv,
             np.array(cfg.hsv_lower, dtype=np.uint8),
             np.array(cfg.hsv_upper, dtype=np.uint8),
         )
-        if self._previous_gray is None:
-            motion_mask = np.zeros_like(gray)
-        else:
-            difference = cv2.absdiff(gray, self._previous_gray)
-            _, motion_mask = cv2.threshold(
-                difference, cfg.motion_threshold, 255, cv2.THRESH_BINARY
-            )
+        difference = cv2.absdiff(gray, self._previous_gray)
+        _, motion_mask = cv2.threshold(
+            difference, cfg.motion_threshold, 255, cv2.THRESH_BINARY
+        )
         self._previous_gray = gray
 
         if cfg.color_or_motion:
@@ -123,17 +135,7 @@ class FlowDetector:
         stream_mask = cv2.morphologyEx(stream_mask, cv2.MORPH_OPEN, kernel)
         stream_mask = cv2.morphologyEx(stream_mask, cv2.MORPH_CLOSE, kernel)
 
-        yy, xx = np.indices(stream_mask.shape)
-        local_x, local_y = _rotate_to_ellipse(
-            xx - cfg.cylinder_cx,
-            yy - cfg.cylinder_cy,
-            cfg.cylinder_angle_deg,
-        )
-        normalized = (
-            (local_x / (cfg.cylinder_rx * cfg.landing_band_scale)) ** 2
-            + (local_y / (cfg.cylinder_ry * cfg.landing_band_scale)) ** 2
-        )
-        nearby = (stream_mask > 0) & (normalized <= 1.0)
+        nearby = (stream_mask > 0) & (radius_sq <= cfg.landing_band_scale ** 2)
         nearby_count = int(np.count_nonzero(nearby))
 
         debug = frame.copy()
@@ -173,7 +175,7 @@ class FlowDetector:
         distance = (points_local_x / cfg.cylinder_rx) ** 2 + (
             points_local_y / cfg.cylinder_ry
         ) ** 2
-        sample_count = max(10, min(len(distance), cfg.min_stream_pixels * 2))
+        sample_count = min(len(distance), max(10, cfg.min_stream_pixels * 2))
         nearest_indices = np.argpartition(distance, sample_count - 1)[:sample_count]
         impact_x = float(np.median(points_x[nearest_indices]))
         impact_y = float(np.median(points_y[nearest_indices]))
@@ -209,6 +211,23 @@ class FlowDetector:
             ),
             debug,
         )
+
+    def _rim_visible(self, gray, local_x, local_y, radius_sq) -> bool:
+        # Reject clipped ellipses and require local contrast around most of the rim.
+        if min(radius_sq[0].min(), radius_sq[-1].min(),
+               radius_sq[:, 0].min(), radius_sq[:, -1].min()) <= 1.0:
+            return False
+        band = (radius_sq >= 0.8 ** 2) & (radius_sq <= 1.2 ** 2)
+        x, y, values = local_x[band], local_y[band], gray[band]
+        visible = 0
+        for right in (False, True):
+            for bottom in (False, True):
+                pixels = values[((x >= 0) == right) & ((y >= 0) == bottom)]
+                if pixels.size:
+                    low, high = np.percentile(pixels, (5, 95))
+                    if high - low >= self.config.min_rim_contrast:
+                        visible += 1
+        return visible >= 3
 
 
 def _rotate_to_ellipse(x, y, angle_deg):

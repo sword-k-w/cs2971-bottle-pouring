@@ -4,14 +4,22 @@ Backends must enforce ownership, phase, timeouts and single-use requests at disp
 Protocol conformance alone does not authorize a motion.
 """
 
-from typing import Collection, Protocol
+from collections.abc import Callable, Collection
+from typing import Protocol, runtime_checkable
 
+from .base_velocity import VelocityBase, VelocityGuard
 from .feedback import (
-    ArmState, BaseState, GripperState, HeadState, LiftState, Observation, RobotFeedback,
+    ArmState,
+    BaseState,
+    GripperState,
+    HeadState,
+    LiftState,
+    Observation,
+    RobotFeedback,
 )
 from .results import ExecutionResult, StopResult, TrajectoryResult, ValidationResult
 from .trajectory import Trajectory
-from .types import ActionContext, Arm, Mode, MotionState, SessionPhase
+from .types import ActionContext, Arm, Mode, MotionState, SessionPhase, Vector3
 
 
 class ArmReader(Protocol):
@@ -56,7 +64,24 @@ class BaseReader(Protocol):
     def get_state(self) -> BaseState: ...
 
 
+@runtime_checkable
+class VelocityControl(Protocol):
+    """Optional X1 capability. The runtime owns authorization and the stop path."""
+
+    def follow_velocity(
+        self, *, context: ActionContext, validate: Callable[[RobotFeedback], None],
+        follow: Callable[[VelocityBase, VelocityGuard], None],
+    ) -> ExecutionResult[BaseState]: ...
+
+
 class BaseControl(BaseReader, Protocol):
+    def follow_route(
+        self, points: tuple[Vector3, ...], *, context: ActionContext,
+        arrived: Callable[[RobotFeedback], bool],
+    ) -> ExecutionResult[BaseState]:
+        """Follow (x_m, y_m, yaw_rad) in the starting base frame. Check feedback until arrival."""
+        ...
+
     def move(self, distance_m: float, *, context: ActionContext) -> ExecutionResult[BaseState]:
         """Travel along the initial forward axis, positive forward."""
         ...
@@ -97,6 +122,10 @@ class RobotView(Protocol):
 
     @property
     def observation_id(self) -> str | None: ...
+
+    def confirms_observation(self, observation_id: str) -> bool:
+        """True only for the latest capture made under this active grant."""
+        ...
 
     @property
     def arm(self) -> ArmReader: ...
@@ -166,3 +195,31 @@ class RobotRuntime(Protocol):
     def stop(self, *, reason: str) -> StopResult:
         """Revoke motion authority and collect whole-robot stop evidence independently."""
         ...
+
+
+class StagedRuntime(RobotRuntime, Protocol):
+    """Session owner only. Each transition revokes the previous device view."""
+
+    @property
+    def session_id(self) -> str: ...
+
+    @property
+    def mode(self) -> Mode: ...
+
+    @property
+    def phase(self) -> SessionPhase: ...
+
+    @property
+    def handoff_id(self) -> str | None: ...
+
+    def grasp(self) -> Robot: ...
+
+    def handoff(self, *, arm: Arm, handoff_id: str, observation_id: str) -> ArmRobot: ...
+
+    def pause(self) -> RobotView: ...
+
+    def resume(self) -> ArmRobot: ...
+
+    def reset(self) -> Robot: ...
+
+    def finish(self) -> None: ...

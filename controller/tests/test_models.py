@@ -1,15 +1,15 @@
 """No model account, robot, or external service needed."""
 
+import json
+import socket
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from io import StringIO
-import json
 from pathlib import Path
-import socket
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
-import unittest
 from unittest.mock import patch
 
 from controller.adapters.mock import build_mock_controller
@@ -18,8 +18,14 @@ from controller.examples.model_check import ARENA, RECALL, SCENE, check
 from controller.examples.model_example import main as run_example
 from controller.interfaces import ModelProvider, RobotSession
 from controller.models import (
-    CodexProvider, InvalidModelOutput, MockProvider, ModelConnectionError,
-    ModelError, ModelSessionError, ModelTimeout, model_session,
+    CodexProvider,
+    InvalidModelOutput,
+    MockProvider,
+    ModelConnectionError,
+    ModelError,
+    ModelSessionError,
+    ModelTimeout,
+    model_session,
 )
 from controller.state_machine import TaskState
 from controller.types import GraspResult, Task
@@ -77,7 +83,7 @@ class MockModelTests(unittest.TestCase):
 
         provider = MockProvider([ModelTimeout("model_timeout")])
         controller = build_mock_controller([])
-        controller.grasp = GraspModule(provider)
+        controller.grasp_factory = lambda devices: GraspModule(provider)
         with patch.object(controller.robot, "stop") as stop, patch.object(controller.pour, "run") as pour:
             result = controller.run(Task("blue", 40), initial_volume_ml=0)
         self.assertEqual(result.failed_at, TaskState.GRASPING)
@@ -86,6 +92,14 @@ class MockModelTests(unittest.TestCase):
         self.assertNotEqual(provider.requests[0].session_id, result.session_id)
         stop.assert_called_once()
         pour.assert_not_called()
+
+    def test_dynamic_reply_uses_current_request_and_validates_output(self) -> None:
+        model = MockProvider([{"first": True}, lambda req: {"echo": req.prompt}, lambda req: {"bad": float("nan")}])
+        with model_session(model) as sid:
+            self.assertEqual(model.request(sid, "one"), {"first": True})
+            self.assertEqual(model.request(sid, "two"), {"echo": "two"})
+            with self.assertRaises(InvalidModelOutput):
+                model.request(sid, "three")
 
     def test_context_detaches_and_resumes_with_same_id(self) -> None:
         model = MockProvider([{"label": "blue"}, '{"label":"red"}'])
@@ -208,7 +222,7 @@ class CodexProtocolTests(unittest.TestCase):
                 text = '{"summary":"blue bottle"}'
             elif prompt == "bad":
                 text = "{}"
-            for sid, turn, phase, text in [
+            for sid, turn, phase, response_text in [
                 ("abc", tid, "final_answer", text),
                 ("abc", tid, "commentary", "ignore"),
                 ("other", tid, "final_answer", "wrong thread"),
@@ -216,7 +230,7 @@ class CodexProtocolTests(unittest.TestCase):
             ]:
                 socket.send(json.dumps({"method": "item/completed", "params": {
                     "threadId": sid, "turnId": turn,
-                    "item": {"type": "agentMessage", "phase": phase, "text": text},
+                    "item": {"type": "agentMessage", "phase": phase, "text": response_text},
                 }}))
             for turn in ("old", tid):
                 status = "failed" if prompt == "failed" or turn == "old" else "completed"

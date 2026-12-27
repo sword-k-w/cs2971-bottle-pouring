@@ -1,0 +1,155 @@
+{
+  "calibration_id": "ex001-400-site-common",
+  "left": {
+    "frame": "left_zero",
+    "position_m": [
+      0.3925379487577585,
+      -0.03534736837159666,
+      -0.037432303175955695
+    ],
+    "rpy_deg": [
+      39.6914268710605,
+      -5.557958542971692,
+      -3.845211177667919
+    ]
+  },
+  "right": {
+    "frame": "right_zero",
+    "position_m": [
+      0.3231938869363661,
+      0.22147441770270734,
+      0.164966392243856
+    ],
+    "rpy_deg": [
+      0.9960951692691677,
+      23.4871591756012,
+      43.448894713181275
+    ]
+  },
+  "head_rad": [
+    -0.00018310546875,
+    -0.000274658203125
+  ],
+  "lift_m": 0.3999824523925781,
+  "left_joints_deg": [
+    -3.965990322702924,
+    134.34993025717753,
+    -75.22229400869779,
+    -64.68560706292924,
+    0.12021132939222441,
+    39.70312466409708
+  ],
+  "frame_ids": {
+    "head_rgb": "camera_head_front_color_optical_frame",
+    "left_wrist_rgb": "camera_frame",
+    "right_wrist_rgb": "camera_frame",
+    "head_depth": "camera_head_front_depth_optical_frame"
+  },
+  "bottle": {
+    "upright_rpy_deg": [
+      1.2689457693563384,
+      -0.12612528169443915,
+      -0.3307344418671727
+    ],
+    "grip_to_mouth_m": 0.085,
+    "lip_radius_m": 0.0185,
+    "height_m": 0.13,
+    "body_radius_m": 0.03,
+    "upper_sections_m": [[0.020, 0.0185]],
+    "cylinder_outer_radius_m": 0.014
+  },
+  "right_joints_deg": [
+    25.323117593119033,
+    119.60644783932808,
+    -116.68416506331647,
+    21.649295442352575,
+    16.57850836102175,
+    -6.436879556846737
+  ],
+  "capture": {
+    "time_s": 1798219264.3011265,
+    "frame_times_s": {
+      "head_rgb": 1798219263.6692731,
+      "head_depth": 1798219263.7332711,
+      "left_wrist_rgb": 1798219263.78386,
+      "right_wrist_rgb": 1798219263.8177276
+    },
+    "opening_rad": {
+      "left": 0.5113677978515625,
+      "right": -0.00972747802734375
+    },
+    "bottle_state": "uncapped_empty",
+    "owned": true,
+    "component_health": {
+      "body": "error",
+      "chassis": "ok",
+      "head": "ok",
+      "left_arm": "ok",
+      "left_gripper": "error",
+      "right_arm": "ok",
+      "right_gripper": "error"
+    },
+    "pose_times_s": {
+      "left_joints": 1798219264.278491,
+      "right_joints": 1798219264.278491,
+      "left_pose": 1798219264.278491,
+      "right_pose": 1798219264.278491
+    }
+  },
+  "bottle_measurements": {
+    "source": "user_estimates",
+    "grip_to_mouth_range_m": [
+      0.08,
+      0.09
+    ],
+    "grip_to_mouth_selection": "midpoint",
+    "mouth_outer_diameter_m": 0.037,
+    "mouth_height_m": 0.020,
+    "cylinder_spout_included": false
+  },
+  "upright_capture": {
+    "basis": "approximate_zero_rpy",
+    "verticality_verified": false,
+    "pose_times_s": [
+      1798221624.8504806,
+      1798221625.4352264
+    ],
+    "frame_times_s": {
+      "head_rgb": 1798221625.077178,
+      "head_depth": 1798221625.130985,
+      "left_wrist_rgb": 1798221625.1873975,
+      "right_wrist_rgb": 1798221625.249414
+    },
+    "left": {
+      "frame": "left_zero",
+      "position_m": [
+        0.39221364837460493,
+        -0.03907693045303226,
+        -0.037303828855252075
+      ],
+      "rpy_deg": [
+        1.2689457693563384,
+        -0.12612528169443915,
+        -0.3307344418671727
+      ]
+    },
+    "left_joints_deg": [
+      -4.713049093362239,
+      132.74592863249174,
+      -75.68374158902385,
+      -57.188682146896525,
+      4.382304012993541,
+      1.278611412626387
+    ],
+    "left_opening_rad": 0.5106048583984375,
+    "component_health": {
+      "body": "error",
+      "chassis": "ok",
+      "head": "ok",
+      "left_arm": "ok",
+      "left_gripper": "error",
+      "right_arm": "ok",
+      "right_gripper": "error"
+    }
+  }
+}

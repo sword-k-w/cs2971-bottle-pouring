@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 from math import asin, atan2, copysign, cos, isfinite, pi, sin, sqrt
 from time import sleep
 from typing import Any
+
+from controller.adapters.x1_observation import capture_observation
+from controller.models.vla import WallOssError
 
 
 class X2WallOssRuntime:
@@ -30,30 +32,15 @@ class X2WallOssRuntime:
         self.gripper_tolerance = gripper_tolerance
 
     def observe(self) -> dict[str, Any]:
-        return {
-            "observation": {
-                "images": {
-                    "front": self._jpeg(self.robot.head_camera.get_rgb_image(timeout=5)),
-                    "left_wrist": self._jpeg(
-                        self.robot.left_arm_camera.get_raw_image(timeout=5)
-                    ),
-                    "right_wrist": self._jpeg(
-                        self.robot.right_arm_camera.get_raw_image(timeout=5)
-                    ),
-                },
-                "state": {
-                    "left_ee": self._arm_state("left"),
-                    "right_ee": self._arm_state("right"),
-                },
-            }
-        }
+        observation = capture_observation(self.robot)
+        return {"observation": {"images": observation["images"], "state": observation["state"]}}
 
     def execute(self, chunk: dict[str, Any]) -> bool:
         actions = chunk.get("actions", {})
         key = f"{self.holding_arm}_ee"
         block = actions.get(key)
         if not isinstance(block, dict):
-            raise RuntimeError(f"missing {key} action")
+            raise WallOssError(f"missing {key} action")
         other = "right" if self.holding_arm == "left" else "left"
         other_before = self._arm_state(other)
         grip_before = self._arm_state(self.holding_arm)["gripper"]
@@ -106,13 +93,6 @@ class X2WallOssRuntime:
         )
         if not result.is_success:
             raise RuntimeError(result.error_message or "failed to switch manipulator mode")
-
-    @staticmethod
-    def _jpeg(image: Any) -> str:
-        data = bytes(getattr(image, "data", b""))
-        if len(data) < 4 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-            raise RuntimeError("camera did not return a valid JPEG")
-        return base64.b64encode(data).decode("ascii")
 
     @staticmethod
     def _pose(position: list[float], rpy: list[float]) -> Any:

@@ -1,0 +1,3597 @@
+{
+  "joints": [
+    {
+      "name": "chassis_base_joint",
+      "parent": "base_link",
+      "child": "chassis_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "a_d_laser_link_connector",
+      "parent": "chassis_base_link",
+      "child": "a_d_laser_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.23499999940395355,
+        0.0,
+        0.21899999678134918
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "a_d_laser_connector",
+      "parent": "a_d_laser_link",
+      "child": "a_d_laser_base",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "a_d_laser_joint",
+      "parent": "a_d_laser_base",
+      "child": "a_d_laser",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0297200009226799
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "base_front_camera_connector",
+      "parent": "chassis_base_link",
+      "child": "base_front_camera_frame_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.27300000190734863,
+        0.0,
+        0.15800000727176666
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.8191532492637634,
+        0.0,
+        0.5735747218132019,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "chassis_front_camera_connector",
+      "parent": "base_front_camera_frame_link",
+      "child": "camera_chassis_front_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_bottom_screw_frame_joint",
+      "parent": "camera_chassis_front_link",
+      "child": "camera_chassis_front_bottom_screw_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_color_frame_joint",
+      "parent": "camera_chassis_front_bottom_screw_frame",
+      "child": "camera_chassis_front_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.024000000208616257,
+        -0.013500132597982883,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_color_optical_frame_joint",
+      "parent": "camera_chassis_front_color_frame",
+      "child": "camera_chassis_front_color_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_depth_frame_joint",
+      "parent": "camera_chassis_front_bottom_screw_frame",
+      "child": "camera_chassis_front_depth_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_depth_optical_frame_joint",
+      "parent": "camera_chassis_front_depth_frame",
+      "child": "camera_chassis_front_depth_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_infra1_frame_joint",
+      "parent": "camera_chassis_front_bottom_screw_frame",
+      "child": "camera_chassis_front_infra1_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_infra1_optical_frame_joint",
+      "parent": "camera_chassis_front_infra1_frame",
+      "child": "camera_chassis_front_infra1_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_infra2_frame_joint",
+      "parent": "camera_chassis_front_bottom_screw_frame",
+      "child": "camera_chassis_front_infra2_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        -0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chassis_front_infra2_optical_frame_joint",
+      "parent": "camera_chassis_front_infra2_frame",
+      "child": "camera_chassis_front_infra2_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "imu_joint",
+      "parent": "chassis_base_link",
+      "child": "imu_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.16798000037670135,
+        9.000000136438757e-05,
+        0.20759999752044678
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_front_ultrasonic_joint",
+      "parent": "chassis_base_link",
+      "child": "left_front_ultrasonic_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.2612000107765198,
+        0.1720000058412552,
+        0.1781100034713745
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7865661978721619,
+        0.07945946604013443,
+        0.6035531163215637,
+        -0.1035536602139473
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_rear_ultrasonic_joint",
+      "parent": "chassis_base_link",
+      "child": "left_rear_ultrasonic_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        -0.2610200047492981,
+        0.17141999304294586,
+        0.21810999512672424
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.12412092834711075,
+        0.6012647151947021,
+        0.09524127095937729,
+        -0.7835838794708252
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_tof_joint",
+      "parent": "chassis_base_link",
+      "child": "left_tof_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.2843799889087677,
+        0.10199999809265137,
+        0.17463000118732452
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.608761191368103,
+        0.0,
+        0.7933535575866699,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_wheel_joint",
+      "parent": "chassis_base_link",
+      "child": "left_wheel_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.23999999463558197,
+        0.08600100129842758
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -Infinity,
+      "high": Infinity
+    },
+    {
+      "name": "lift_joint",
+      "parent": "chassis_base_link",
+      "child": "lift_link",
+      "type": "PhysicsPrismaticJoint",
+      "p0": [
+        -0.03849999979138374,
+        0.0,
+        0.36000001430511475
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": 0.0,
+      "high": 0.7799999713897705
+    },
+    {
+      "name": "chest_camera_connector",
+      "parent": "lift_link",
+      "child": "chest_camera_frame_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.22544816136360168,
+        0.0,
+        0.21355776488780975
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.34202009439468384,
+        0.0,
+        0.9396925568580627,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "chest_front_camera_connector",
+      "parent": "chest_camera_frame_link",
+      "child": "camera_chest_front_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_bottom_screw_frame_joint",
+      "parent": "camera_chest_front_link",
+      "child": "camera_chest_front_bottom_screw_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_color_frame_joint",
+      "parent": "camera_chest_front_bottom_screw_frame",
+      "child": "camera_chest_front_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.024000000208616257,
+        -0.013500132597982883,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_color_optical_frame_joint",
+      "parent": "camera_chest_front_color_frame",
+      "child": "camera_chest_front_color_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_depth_frame_joint",
+      "parent": "camera_chest_front_bottom_screw_frame",
+      "child": "camera_chest_front_depth_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_depth_optical_frame_joint",
+      "parent": "camera_chest_front_depth_frame",
+      "child": "camera_chest_front_depth_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_infra1_frame_joint",
+      "parent": "camera_chest_front_bottom_screw_frame",
+      "child": "camera_chest_front_infra1_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_infra1_optical_frame_joint",
+      "parent": "camera_chest_front_infra1_frame",
+      "child": "camera_chest_front_infra1_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_infra2_frame_joint",
+      "parent": "camera_chest_front_bottom_screw_frame",
+      "child": "camera_chest_front_infra2_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.027310000732541084,
+        -0.03150000050663948,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_chest_front_infra2_optical_frame_joint",
+      "parent": "camera_chest_front_infra2_frame",
+      "child": "camera_chest_front_infra2_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "front_chest_tof_joint",
+      "parent": "lift_link",
+      "child": "front_chest_tof_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.1635199934244156,
+        0.0,
+        -0.05350999906659126
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.4999999403953552,
+        0.4999999403953552,
+        -0.5,
+        0.5
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "head_yaw_joint",
+      "parent": "lift_link",
+      "child": "head_yaw_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.15950000286102295,
+        0.0,
+        0.37450000643730164
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -90.00020599365234,
+      "high": 90.00020599365234
+    },
+    {
+      "name": "head_pitch_joint",
+      "parent": "head_yaw_link",
+      "child": "head_pitch_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.06199999898672104
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -44.375579833984375,
+      "high": 35.60932540893555
+    },
+    {
+      "name": "head_camera_connector",
+      "parent": "head_pitch_link",
+      "child": "head_camera_frame_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.02383499965071678,
+        -0.007670000195503235,
+        0.07282699644565582
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.4671574831008911,
+        0.0,
+        0.884174108505249,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "head_front_camera_connector",
+      "parent": "head_camera_frame_link",
+      "child": "camera_head_front_bottom_screw_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_joint",
+      "parent": "camera_head_front_bottom_screw_frame",
+      "child": "camera_head_front_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_RGB_IR_ROS_frame_joint",
+      "parent": "camera_head_front_link",
+      "child": "camera_head_front_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.014480000361800194,
+        0.007670000195503235,
+        0.012299999594688416
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_color_optical_frame_joint",
+      "parent": "camera_head_front_color_frame",
+      "child": "camera_head_front_color_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_USB_frame_joint",
+      "parent": "camera_head_front_link",
+      "child": "camera_head_front_USB_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        -0.001970000099390745,
+        -0.029725000262260437,
+        0.012299999594688416
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_depth_frame_joint",
+      "parent": "camera_head_front_link",
+      "child": "camera_head_front_depth_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.01257999986410141,
+        0.019999999552965164,
+        0.012299999594688416
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_depth_optical_frame_joint",
+      "parent": "camera_head_front_depth_frame",
+      "child": "camera_head_front_depth_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_left_IR_ROS_frame_joint",
+      "parent": "camera_head_front_link",
+      "child": "camera_head_front_infra1_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.01257999986410141,
+        0.019999999552965164,
+        0.012299999594688416
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_infra1_optical_frame_joint",
+      "parent": "camera_head_front_infra1_frame",
+      "child": "camera_head_front_infra1_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_right_IR_frame_joint",
+      "parent": "camera_head_front_link",
+      "child": "camera_head_front_infra2_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.01257999986410141,
+        -0.019999999552965164,
+        0.012299999594688416
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "camera_head_front_infra2_optical_frame_joint",
+      "parent": "camera_head_front_infra2_frame",
+      "child": "camera_head_front_infra2_optical_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_frame_joint",
+      "parent": "lift_link",
+      "child": "left_arm_frame_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.23051999509334564,
+        0.26600000262260437,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_connector",
+      "parent": "left_arm_frame_link",
+      "child": "left_arm_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_joint1",
+      "parent": "left_arm_base_link",
+      "child": "left_arm_link1",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.06129999831318855
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -159.9984588623047,
+      "high": 159.9984588623047
+    },
+    {
+      "name": "left_arm_joint2",
+      "parent": "left_arm_link1",
+      "child": "left_arm_link2",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.02500000037252903,
+        0.0,
+        0.05420000106096268
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": 0.0,
+      "high": 210.00047302246094
+    },
+    {
+      "name": "left_arm_joint3",
+      "parent": "left_arm_link2",
+      "child": "left_arm_link3",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        -0.25999999046325684,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -159.9984588623047,
+      "high": 0.0
+    },
+    {
+      "name": "left_arm_joint4",
+      "parent": "left_arm_link3",
+      "child": "left_arm_link4",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.23149999976158142,
+        0.0,
+        0.07500000298023224
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -90.00020599365234,
+      "high": 90.00020599365234
+    },
+    {
+      "name": "left_arm_joint5",
+      "parent": "left_arm_link4",
+      "child": "left_arm_link5",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.08250000327825546,
+        0.0,
+        0.08500000089406967
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -90.00020599365234,
+      "high": 90.00020599365234
+    },
+    {
+      "name": "left_arm_joint6",
+      "parent": "left_arm_link5",
+      "child": "left_arm_link6",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.039500001817941666,
+        0.0,
+        -0.09449999779462814
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "X",
+      "low": -110.00215911865234,
+      "high": 110.00215911865234
+    },
+    {
+      "name": "left_gripper_connector",
+      "parent": "left_arm_link6",
+      "child": "left_arm_gripper_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_gripper",
+      "parent": "left_arm_gripper_base_link",
+      "child": "left_arm_gripper_motor_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "X",
+      "low": 0.0,
+      "high": 108.28901672363281
+    },
+    {
+      "name": "left_arm_gripper_camera_base_joint",
+      "parent": "left_arm_gripper_base_link",
+      "child": "left_arm_gripper_camera_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.08900000154972076,
+        0.0,
+        0.03200000151991844
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.6293203830718994,
+        0.0,
+        0.7771459817886353,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_gripper_camera_color_joint",
+      "parent": "left_arm_gripper_camera_base_link",
+      "child": "left_arm_gripper_camera_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.014800000004470348,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        -2.562999725341797e-06,
+        0.0,
+        0.7071068286895752,
+        -0.7071067690849304
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_gripper_left_joint",
+      "parent": "left_arm_gripper_base_link",
+      "child": "left_arm_gripper_left_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.07699999958276749,
+        0.02500000037252903,
+        -0.009999999776482582
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -4.182700157165527,
+      "high": 49.959999084472656
+    },
+    {
+      "name": "left_arm_gripper_left_tip_joint",
+      "parent": "left_arm_gripper_left_link",
+      "child": "left_arm_gripper_left_tip_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.14000000059604645,
+        -0.014999999664723873,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_arm_gripper_right_joint",
+      "parent": "left_arm_gripper_base_link",
+      "child": "left_arm_gripper_right_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.07699999958276749,
+        -0.02500000037252903,
+        -0.009999999776482582
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -49.959999084472656,
+      "high": 4.182700157165527
+    },
+    {
+      "name": "left_arm_gripper_right_tip_joint",
+      "parent": "left_arm_gripper_right_link",
+      "child": "left_arm_gripper_right_tip_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.14000000059604645,
+        0.014999999664723873,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_up_camera_base_joint",
+      "parent": "lift_link",
+      "child": "left_up_camera_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.23051999509334564,
+        0.30300000309944153,
+        -0.02590000070631504
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.9999999403953552,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "left_up_camera_color_frame_joint",
+      "parent": "left_up_camera_base_link",
+      "child": "left_up_camera_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.013129999861121178,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_frame_joint",
+      "parent": "lift_link",
+      "child": "right_arm_frame_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.23051999509334564,
+        -0.26600000262260437,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_connector",
+      "parent": "right_arm_frame_link",
+      "child": "right_arm_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_joint1",
+      "parent": "right_arm_base_link",
+      "child": "right_arm_link1",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.06129999831318855
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -159.9984588623047,
+      "high": 159.9984588623047
+    },
+    {
+      "name": "right_arm_joint2",
+      "parent": "right_arm_link1",
+      "child": "right_arm_link2",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.02500000037252903,
+        0.0,
+        0.05420000106096268
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": 0.0,
+      "high": 210.00047302246094
+    },
+    {
+      "name": "right_arm_joint3",
+      "parent": "right_arm_link2",
+      "child": "right_arm_link3",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        -0.25999999046325684,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -159.9984588623047,
+      "high": 0.0
+    },
+    {
+      "name": "right_arm_joint4",
+      "parent": "right_arm_link3",
+      "child": "right_arm_link4",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.23149999976158142,
+        0.0,
+        0.07500000298023224
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -90.00020599365234,
+      "high": 90.00020599365234
+    },
+    {
+      "name": "right_arm_joint5",
+      "parent": "right_arm_link4",
+      "child": "right_arm_link5",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.08250000327825546,
+        0.0,
+        0.08500000089406967
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -90.00020599365234,
+      "high": 90.00020599365234
+    },
+    {
+      "name": "right_arm_joint6",
+      "parent": "right_arm_link5",
+      "child": "right_arm_link6",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.039500001817941666,
+        0.0,
+        -0.09449999779462814
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "X",
+      "low": -110.00215911865234,
+      "high": 110.00215911865234
+    },
+    {
+      "name": "right_gripper_connector",
+      "parent": "right_arm_link6",
+      "child": "right_arm_gripper_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_gripper",
+      "parent": "right_arm_gripper_base_link",
+      "child": "right_arm_gripper_motor_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "X",
+      "low": 0.0,
+      "high": 108.28901672363281
+    },
+    {
+      "name": "right_arm_gripper_camera_base_joint",
+      "parent": "right_arm_gripper_base_link",
+      "child": "right_arm_gripper_camera_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.08900000154972076,
+        0.0,
+        0.03200000151991844
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.6293203830718994,
+        0.0,
+        0.7771459817886353,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_gripper_camera_color_joint",
+      "parent": "right_arm_gripper_camera_base_link",
+      "child": "right_arm_gripper_camera_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.014800000004470348,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        -2.562999725341797e-06,
+        0.0,
+        0.7071068286895752,
+        -0.7071067690849304
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_gripper_left_joint",
+      "parent": "right_arm_gripper_base_link",
+      "child": "right_arm_gripper_left_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.07699999958276749,
+        0.02500000037252903,
+        -0.009999999776482582
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -4.182700157165527,
+      "high": 49.959999084472656
+    },
+    {
+      "name": "right_arm_gripper_left_tip_joint",
+      "parent": "right_arm_gripper_left_link",
+      "child": "right_arm_gripper_left_tip_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.14000000059604645,
+        -0.014999999664723873,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_arm_gripper_right_joint",
+      "parent": "right_arm_gripper_base_link",
+      "child": "right_arm_gripper_right_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.07699999958276749,
+        -0.02500000037252903,
+        -0.009999999776482582
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Z",
+      "low": -49.959999084472656,
+      "high": 4.182700157165527
+    },
+    {
+      "name": "right_arm_gripper_right_tip_joint",
+      "parent": "right_arm_gripper_right_link",
+      "child": "right_arm_gripper_right_tip_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.14000000059604645,
+        0.014999999664723873,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_up_camera_base_joint",
+      "parent": "lift_link",
+      "child": "right_up_camera_base_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.23051999509334564,
+        -0.30300000309944153,
+        -0.02590000070631504
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.9999999403953552,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_up_camera_color_frame_joint",
+      "parent": "right_up_camera_base_link",
+      "child": "right_up_camera_color_frame",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.013129999861121178,
+        0.0,
+        0.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.0,
+        0.0,
+        0.7071067094802856,
+        -0.7071067094802856
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_front_ultrasonic_joint",
+      "parent": "chassis_base_link",
+      "child": "right_front_ultrasonic_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.2612000107765198,
+        -0.1720000058412552,
+        0.1781100034713745
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.7865661978721619,
+        -0.07945946604013443,
+        0.6035531163215637,
+        0.1035536602139473
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_rear_ultrasonic_joint",
+      "parent": "chassis_base_link",
+      "child": "right_rear_ultrasonic_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        -0.2610200047492981,
+        -0.17141999304294586,
+        0.21810999512672424
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.12412092834711075,
+        -0.6012647151947021,
+        0.09524127095937729,
+        0.7835838794708252
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_tof_joint",
+      "parent": "chassis_base_link",
+      "child": "right_tof_link",
+      "type": "PhysicsFixedJoint",
+      "p0": [
+        0.2843799889087677,
+        -0.10199999809265137,
+        0.17463000118732452
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        0.608761191368103,
+        0.0,
+        0.7933535575866699,
+        0.0
+      ],
+      "r1": [
+        0.7071067690849304,
+        0.0,
+        0.7071067690849304,
+        0.0
+      ],
+      "axis": null,
+      "low": null,
+      "high": null
+    },
+    {
+      "name": "right_wheel_joint",
+      "parent": "chassis_base_link",
+      "child": "right_wheel_link",
+      "type": "PhysicsRevoluteJoint",
+      "p0": [
+        0.0,
+        -0.23999999463558197,
+        0.08599899709224701
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r0": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "r1": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": "Y",
+      "low": -Infinity,
+      "high": Infinity
+    }
+  ],
+  "colliders": [
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.1723642023280263,
+        -0.00025597214698791504,
+        0.1758519634604454
+      ],
+      "half": [
+        0.14114380162209272,
+        0.2555060088634491,
+        0.11285404115915298
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.11586959660053253,
+        -0.00025589391589164734,
+        0.4186910092830658
+      ],
+      "half": [
+        0.1420343965291977,
+        0.12314299866557121,
+        0.08945503830909729
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.06818490009754896,
+        -0.00025584176182746887,
+        0.9874929785728455
+      ],
+      "half": [
+        0.09340209979563951,
+        0.11976100131869316,
+        0.4793470501899719
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.13688780646771193,
+        -0.00025597214698791504,
+        0.19611747935414314
+      ],
+      "half": [
+        0.1681082071736455,
+        0.2555989921092987,
+        0.13311855122447014
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.22168906632353824,
+        -0.17199986069187373,
+        0.03786543337944759
+      ],
+      "half": [
+        0.046158813592885095,
+        0.057699996998860664,
+        0.02623477214927882
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.2249998117040131,
+        -0.2059998569665834,
+        0.034100203736657834
+      ],
+      "half": [
+        0.017496429383754702,
+        0.012500003046743369,
+        0.01749642938375471
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.22499980427736088,
+        -0.1379998569665834,
+        0.03410020343583124
+      ],
+      "half": [
+        0.01749573648775017,
+        0.012500003046716252,
+        0.017495729037169575
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.2579998048821933,
+        -0.17199985692510894,
+        0.046100201893384644
+      ],
+      "half": [
+        0.017496421933174106,
+        0.012500003046743383,
+        0.01749642565846441
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.18799983712336532,
+        -0.17199985682964325,
+        0.024100225588951186
+      ],
+      "half": [
+        0.022495903069286796,
+        0.015000001461736828,
+        0.022495910519867626
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.22168921679258347,
+        0.1719999723136425,
+        0.03786529803872109
+      ],
+      "half": [
+        0.0461588129401207,
+        0.05769999697804451,
+        0.02623477205634117
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.2249999622702598,
+        0.13799997603893283,
+        0.034100070095062246
+      ],
+      "half": [
+        0.01749642938375473,
+        0.012500002980232239,
+        0.01749642938375473
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.22499995481967922,
+        0.20599997603893283,
+        0.03410007009506225
+      ],
+      "half": [
+        0.017495736479759216,
+        0.012500002980232239,
+        0.01749572902917862
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.2579999548196793,
+        0.1719999760389328,
+        0.04610007009506226
+      ],
+      "half": [
+        0.017496421933174133,
+        0.012500002980232239,
+        0.017496425658464435
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        0.18799983710050583,
+        0.172,
+        0.024100225588679317
+      ],
+      "half": [
+        0.022495903074741364,
+        0.015000000596046448,
+        0.02249591052532196
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17931062728166583,
+        0.17199988290667545,
+        0.03786546195149422
+      ],
+      "half": [
+        0.046158812940120864,
+        0.05769999697804455,
+        0.02623477205634117
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17599988180398918,
+        0.13799988663196577,
+        0.03410023400783538
+      ],
+      "half": [
+        0.01749642938375473,
+        0.01250000298023235,
+        0.01749642938375473
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17599988925457033,
+        0.20599988663196578,
+        0.034100234007835385
+      ],
+      "half": [
+        0.017495736479759216,
+        0.01250000298023235,
+        0.01749572902917862
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.14299988925456997,
+        0.171999886631966,
+        0.046100234007835375
+      ],
+      "half": [
+        0.017496421933174133,
+        0.01250000298023235,
+        0.017496425658464432
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.21299985796422205,
+        0.17199988663196564,
+        0.024100239858563847
+      ],
+      "half": [
+        0.02249590307639672,
+        0.015000000675180397,
+        0.022495910526977254
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.21299988776654402,
+        -0.17199987173080444,
+        0.024100255390919194
+      ],
+      "half": [
+        0.022495903076396734,
+        0.015000000675180397,
+        0.022495910526977254
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17931065708398822,
+        -0.17199987545609463,
+        0.03786546195149422
+      ],
+      "half": [
+        0.046158812940120864,
+        0.05769999697804455,
+        0.02623477205634117
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17599991160631157,
+        -0.2059998717308043,
+        0.03410023400783538
+      ],
+      "half": [
+        0.01749642938375473,
+        0.01250000298023235,
+        0.01749642938375473
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.17599991905689272,
+        -0.1379998717308043,
+        0.034100234007835385
+      ],
+      "half": [
+        0.017495736479759216,
+        0.01250000298023235,
+        0.01749572902917862
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "chassis_base_link",
+      "center": [
+        -0.14299991905689236,
+        -0.17199987173080408,
+        0.046100234007835375
+      ],
+      "half": [
+        0.017496421933174133,
+        0.01250000298023235,
+        0.017496425658464432
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_wheel_link",
+      "center": [
+        -6.617444900424222e-24,
+        -0.0325,
+        1.5265566588595902e-16
+      ],
+      "half": [
+        0.0845,
+        0.0845,
+        0.025
+      ],
+      "rotation": [
+        0.7071067811865475,
+        0.7071067811865476,
+        0.0,
+        -0.0
+      ]
+    },
+    {
+      "link": "lift_link",
+      "center": [
+        0.12224856205284595,
+        -1.4901161193847656e-08,
+        0.17265687137842178
+      ],
+      "half": [
+        0.1712395530194044,
+        0.32899998128414154,
+        0.2256520912051201
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "head_yaw_link",
+      "center": [
+        0.0,
+        0.00898605678230524,
+        0.04876034989138134
+      ],
+      "half": [
+        0.04053812474012375,
+        0.03327417653053999,
+        0.04929774717311375
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "head_pitch_link",
+      "center": [
+        -0.00037509389221662345,
+        -3.018602728843689e-05,
+        0.0390671081840992
+      ],
+      "half": [
+        0.06287319771945475,
+        0.08089518919587134,
+        0.07584017142653465
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_base_link",
+      "center": [
+        -0.00029143691062927246,
+        -1.1026859284002377e-06,
+        0.029761479934677593
+      ],
+      "half": [
+        0.05811157450079918,
+        0.05723651871085167,
+        0.03336855606175959
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_link1",
+      "center": [
+        0.005447538569569588,
+        0.0014022663235664368,
+        0.03938368521630764
+      ],
+      "half": [
+        0.048905471339821815,
+        0.0465754009783268,
+        0.04418116249144077
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_link2",
+      "center": [
+        -0.12999952398240566,
+        0.0008608121424913406,
+        -6.88750296831131e-05
+      ],
+      "half": [
+        0.1697083655744791,
+        0.043815286830067635,
+        0.03968855179846287
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_link3",
+      "center": [
+        0.11317932605743411,
+        0.0007512997835875113,
+        0.03502985276281835
+      ],
+      "half": [
+        0.1483423709869385,
+        0.047439372166991234,
+        0.06994797103106977
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_link4",
+      "center": [
+        0.04473021160811183,
+        0.0033584237098693848,
+        0.029810894280672073
+      ],
+      "half": [
+        0.07127625960856676,
+        0.04226690158247948,
+        0.06972241029143333
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_link5",
+      "center": [
+        0.001885969191789627,
+        2.1945685148183625e-05,
+        -0.06148223884520121
+      ],
+      "half": [
+        0.03948996961116791,
+        0.03335261344909668,
+        0.06215876035275869
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_gripper_base_link",
+      "center": [
+        0.05393336480483413,
+        2.693571150302887e-05,
+        0.012746205553412437
+      ],
+      "half": [
+        0.051494786981493235,
+        0.047169195488095284,
+        0.04330762289464474
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_gripper_left_link",
+      "center": [
+        0.05812500230967993,
+        -0.0003607855178416322,
+        7.499987259496077e-05
+      ],
+      "half": [
+        0.08187499828636646,
+        0.01563921524211764,
+        0.01507500046864152
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "left_arm_gripper_right_link",
+      "center": [
+        0.05814088508486755,
+        0.0011493940837681588,
+        7.499987259507179e-05
+      ],
+      "half": [
+        0.08185911551117898,
+        0.014850606676191097,
+        0.015075000468641521
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_base_link",
+      "center": [
+        -0.00029143691062927246,
+        -1.1026859283447266e-06,
+        0.02976147993467748
+      ],
+      "half": [
+        0.05811157450079918,
+        0.05723651871085167,
+        0.03336855606175959
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_link1",
+      "center": [
+        0.005447538569569588,
+        0.0014022663235664368,
+        0.03938368521630764
+      ],
+      "half": [
+        0.048905471339821815,
+        0.0465754009783268,
+        0.04418116249144077
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_link2",
+      "center": [
+        -0.12999952398240566,
+        0.0008608121424913406,
+        -6.88750296831131e-05
+      ],
+      "half": [
+        0.1697083655744791,
+        0.043815286830067635,
+        0.03968855179846287
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_link3",
+      "center": [
+        0.11317932605743411,
+        0.0007512997835874002,
+        0.03502985276281835
+      ],
+      "half": [
+        0.1483423709869385,
+        0.047439372166991234,
+        0.06994797103106977
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_link4",
+      "center": [
+        0.04473021160811186,
+        0.0033584237098693848,
+        0.029810894280672184
+      ],
+      "half": [
+        0.07127625960856676,
+        0.04226690158247948,
+        0.06972241029143333
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_link5",
+      "center": [
+        0.001885969191789627,
+        2.1945685148294647e-05,
+        -0.06148223884520099
+      ],
+      "half": [
+        0.03948996961116791,
+        0.03335261344909668,
+        0.06215876035275869
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_gripper_base_link",
+      "center": [
+        0.05393336480483413,
+        2.693571150302887e-05,
+        0.012746205553412437
+      ],
+      "half": [
+        0.051494786981493235,
+        0.047169195488095284,
+        0.04330762289464474
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_gripper_left_link",
+      "center": [
+        0.05812500230967993,
+        -0.00036078551784157666,
+        7.499987259507179e-05
+      ],
+      "half": [
+        0.08187499828636646,
+        0.01563921524211764,
+        0.01507500046864152
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_arm_gripper_right_link",
+      "center": [
+        0.05814088508486749,
+        0.001149394083768131,
+        7.499987259507179e-05
+      ],
+      "half": [
+        0.08185911551117898,
+        0.014850606676191097,
+        0.015075000468641521
+      ],
+      "rotation": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "link": "right_wheel_link",
+      "center": [
+        3.6624539423865683e-09,
+        0.0325,
+        2.094821640749589e-06
+      ],
+      "half": [
+        0.08449999988079071,
+        0.08449999988079071,
+        0.025000000372529033
+      ],
+      "rotation": [
+        0.7071067693098335,
+        0.7071067930632612,
+        -1.9773906014662103e-08,
+        0.0
+      ]
+    }
+  ],
+  "source": "Original collision mesh local bounds; no task-world objects imported"
+}

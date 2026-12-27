@@ -67,8 +67,7 @@ def sample_hold_report(
                 },
             },
         },
-        # TODO(李文桢) 用同一帧观测核实瓶色、瓶口与量筒口位置、量筒外半径、
-        # 夹持稳定性和瓶身姿态。无法核实时返回 GraspFailure。
+        # 此处为合成数据。分阶段后端使用 hold 后同一帧的测量和反馈。
         "measurements": {
             "observation_id": observation_id, "bottle_color": color,
             "mouth_xyz_m": [0.5, 0.1, 1.0], "rim_xyz_m": [0.5, 0.0, 0.97],

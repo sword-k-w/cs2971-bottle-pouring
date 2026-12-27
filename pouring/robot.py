@@ -15,6 +15,7 @@ JOINT_UPPER = (2.792, 3.44, 0.0, 1.57, 1.4, 1.745)
 MAX_JOINT_STEP_DEG = 20.0
 DEFAULT_TRAJECTORY_HZ = 20.0
 DEFAULT_MAX_COMMAND_STEP_DEG = 2.0
+X2_RPC_TIMEOUT_S = 5.0
 DEFAULT_X2ROBOT_SERVER = "192.168.31.124:50051"
 
 
@@ -134,99 +135,75 @@ class X2JointPourer:
         self._clock = clock
         self._sleep = sleep
         self.arm = robot.left_arm if config.arm == "left" else robot.right_arm
-        self.upright = tuple(self._read_joint_positions("read initial upright pose"))
+        self.upright = self._measured_joints()
         self.log(f"recorded {config.arm} arm upright joints: {self.upright}")
 
-    def pour_pulse(self, profile: PourProfile) -> None:
-        idx = self.config.joint_index
-        measured = self._read_joint_positions("read joints before tilt")
-        start = measured[idx]
-        target_value = self.upright[idx] + self.config.direction * math.radians(
-            profile.angle_deg
-        )
-        target_value = max(JOINT_LOWER[idx], min(JOINT_UPPER[idx], target_value))
-        self._move_joint_in_steps(
-            start,
-            target_value,
-            profile.motion_s,
-            label=f"pour joint {idx + 1}",
-            initial_positions=measured,
-        )
-        self._sleep(profile.hold_s)
+    @staticmethod
+    def _check_joints(joints) -> None:
+        if (len(joints) != 6 or any(
+            not lower <= value <= upper
+            for value, lower, upper in zip(joints, JOINT_LOWER, JOINT_UPPER, strict=True)
+        )):
+            raise ValueError("invalid or out-of-range arm joints")
 
-    def return_upright(self) -> None:
-        idx = self.config.joint_index
-        measured = self._read_joint_positions("read joints before return")
-        current = measured[idx]
-        self._move_joint_in_steps(
-            current,
-            self.upright[idx],
-            self.return_motion_s,
-            label="return upright",
-            initial_positions=measured,
-        )
+    def _measured_joints(self) -> tuple[float, ...]:
+        try:
+            sample = self.arm.get_joint_states(timeout=X2_RPC_TIMEOUT_S)
+        except Exception as exc:
+            raise RuntimeError(f"joint feedback failed; motion state is unknown: {exc}") from exc
+        measured = tuple(float(v) for v in sample.position)
+        self._check_joints(measured)
+        return measured
 
-    def _move_joint_in_steps(
-        self,
-        start: float,
-        target: float,
-        duration_s: float,
-        *,
-        label: str,
-        initial_positions: list[float] | tuple[float, ...] | None = None,
-    ) -> None:
-        delta = target - start
-        if not math.isfinite(duration_s) or duration_s <= 0:
-            raise ValueError("trajectory duration must be finite and positive")
-        step_limit = math.radians(self.max_command_step_deg)
-        count = max(
-            1,
-            math.ceil(duration_s * self.trajectory_hz),
-            math.ceil(abs(delta) / (step_limit * 0.8)),
+    def _command(self, target) -> None:
+        self._check_joints(target)
+        result = self.arm.set_joint_positions(
+            self._JointPositions(positions=list(target)), timeout=X2_RPC_TIMEOUT_S,
         )
-        if initial_positions is None:
-            initial_positions = self._read_joint_positions(f"{label}: read feedback")
-        if len(initial_positions) != 6:
-            raise RuntimeError(f"{label}: expected 6 measured joints")
-        started = self._clock()
-        for step in range(1, count + 1):
-            fraction = self._trapezoid_fraction(step / count)
-            value = start + delta * fraction
-            target_joints = list(initial_positions)
-            target_joints[self.config.joint_index] = value
-            self.log(
-                f"{label} step {step}/{count}: "
-                f"joint {self.config.joint_index + 1}={value:.4f} rad"
-            )
-            try:
-                result = self.arm.set_joint_positions(
-                    self._JointPositions(positions=target_joints)
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"{label} RPC disconnected at step {step}/{count}; "
-                    f"motion state is unknown, do not retry automatically: {exc}"
-                ) from exc
-            if not result.is_success:
-                raise RuntimeError(
-                    f"{label} command failed at step {step}/{count}: "
-                    f"{result.error_message}"
-                )
-            deadline = started + duration_s * step / count
+        if result is False or getattr(result, "is_success", True) is False:
+            raise RuntimeError(f"joint_command_rejected: {getattr(result, 'error_message', '')}")
+
+    def _move(self, target, motion_s: float, hold_s: float = 0.0) -> tuple[float, ...]:
+        self._check_joints(target)
+        self._move_joint_in_steps(target, motion_s)
+        # Standalone pulses include the feedback round trip in their hold.
+        deadline = self._clock() + hold_s
+        measured = self._measured_joints()
+        if any(abs(a - b) > math.radians(0.5) for a, b in zip(target, measured, strict=True)):
+            raise RuntimeError("joint_target_unverified")
+        if hold_s:
             remaining = deadline - self._clock()
             if remaining > 0:
                 self._sleep(remaining)
+        return measured
 
-    def _read_joint_positions(self, context: str) -> list[float]:
-        try:
-            positions = [float(value) for value in self.arm.get_joint_states().position]
-        except Exception as exc:
-            raise RuntimeError(
-                f"{context}: joint feedback RPC failed; motion state is unknown: {exc}"
-            ) from exc
-        if len(positions) != 6 or not all(math.isfinite(value) for value in positions):
-            raise RuntimeError(f"{context}: invalid six-joint feedback")
-        return positions
+    def pour_pulse(self, profile: PourProfile) -> tuple[float, ...]:
+        target = list(self.upright)
+        idx = self.config.joint_index
+        target[idx] += self.config.direction * math.radians(profile.angle_deg)
+        self.log(f"pour target joint {idx + 1}: {target[idx]:.4f} rad")
+        return self._move(target, profile.motion_s, profile.hold_s)
+
+    def return_upright(self) -> tuple[float, ...]:
+        return self._move(self.upright, self.return_motion_s)
+
+    def _move_joint_in_steps(self, target, duration_s: float) -> None:
+        if not math.isfinite(duration_s) or duration_s <= 0:
+            raise ValueError("trajectory duration must be finite and positive")
+        start = self._measured_joints()
+        delta = [b - a for a, b in zip(start, target, strict=True)]
+        # A 20% ramp at either end raises peak speed to 1.25 times average.
+        count = max(
+            1, math.ceil(duration_s * self.trajectory_hz),
+            math.ceil(max(map(abs, delta)) / (math.radians(self.max_command_step_deg) * 0.8)),
+        )
+        started = self._clock()
+        for step in range(1, count + 1):
+            fraction = self._trapezoid_fraction(step / count)
+            self._command([a + d * fraction for a, d in zip(start, delta, strict=True)])
+            remaining = started + duration_s * step / count - self._clock()
+            if remaining > 0:
+                self._sleep(remaining)
 
     @staticmethod
     def _trapezoid_fraction(progress: float, *, ramp_fraction: float = 0.2) -> float:
@@ -246,9 +223,9 @@ class X2JointPourer:
         remaining = 1.0 - progress
         return 1.0 - 0.5 * peak_velocity * remaining * remaining / ramp_fraction
 
+
     def hold(self) -> None:
-        current = self._read_joint_positions("read joints before hold")
-        self.arm.set_joint_positions(self._JointPositions(positions=current))
+        self._command(self._measured_joints())
 
     def clear_action_queue(self) -> None:
         # Joint-position commands are issued synchronously in this prototype.
@@ -264,26 +241,17 @@ class X2JointPourer:
             raise RuntimeError(
                 "real flow alignment requires calibrated X/Y joint indices and deg/mm gains"
             )
+        updated = list(self.upright)
         for correction_mm, joint_index, gain in axes:
             assert joint_index is not None and gain is not None
-            updated = list(self.upright)
             updated[joint_index] += math.radians(correction_mm * gain)
-            updated[joint_index] = max(
-                JOINT_LOWER[joint_index], min(JOINT_UPPER[joint_index], updated[joint_index])
-            )
-            self.upright = tuple(updated)
+        self._move(updated, 1.5)
+        self.upright = tuple(updated)
         self.log(f"updated reference pose by x={x_mm:.1f} mm, y={y_mm:.1f} mm")
-        self.return_upright()
 
-    def update_upright_reference(self) -> None:
-        """Record the current measured pose after an externally controlled adjustment."""
-        measured = tuple(self._read_joint_positions("read upright reference"))
-        if len(measured) != 6 or not all(math.isfinite(value) for value in measured):
-            raise RuntimeError("invalid measured joints for upright reference")
-        if any(value < lower or value > upper for value, lower, upper in zip(
-            measured, JOINT_LOWER, JOINT_UPPER, strict=True
-        )):
-            raise RuntimeError("measured upright reference exceeds joint limits")
+    def update_upright_reference(self, measured: tuple[float, ...]) -> None:
+        """Record the joint sample verified by the handoff-bound executor."""
+        self._check_joints(measured)
         self.upright = measured
         self.log(f"updated measured {self.config.arm} arm upright joints: {self.upright}")
 

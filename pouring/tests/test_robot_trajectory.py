@@ -32,11 +32,11 @@ class _Arm:
         self.success = success
         self.read_count = 0
 
-    def get_joint_states(self):
+    def get_joint_states(self, *, timeout):
         self.read_count += 1
         return type("JointState", (), {"position": list(self.positions)})()
 
-    def set_joint_positions(self, message):
+    def set_joint_positions(self, message, *, timeout):
         self.positions = list(message.positions)
         self.commands.append(list(self.positions))
         return _Result(self.success)
@@ -69,7 +69,7 @@ class RobotTrajectoryTests(unittest.TestCase):
         arm = _Arm([0.0] * 6)
         pourer = _pourer(arm, clock)
 
-        pourer._move_joint_in_steps(0.0, 0.2, 1.0, label="test")
+        pourer._move_joint_in_steps([0.0] * 5 + [0.2], 1.0)
 
         values = [command[5] for command in arm.commands]
         self.assertEqual(len(values), 10)
@@ -87,13 +87,13 @@ class RobotTrajectoryTests(unittest.TestCase):
         pourer = _pourer(arm, clock)
 
         with self.assertRaisesRegex(RuntimeError, "fake rejection"):
-            pourer._move_joint_in_steps(0.0, 0.1, 1.0, label="test")
+            pourer._move_joint_in_steps([0.0] * 5 + [0.1], 1.0)
 
         self.assertEqual(len(arm.commands), 1)
 
     def test_feedback_disconnect_is_reported_without_motion(self):
         class BrokenFeedbackArm(_Arm):
-            def get_joint_states(self):
+            def get_joint_states(self, *, timeout):
                 raise OSError("recvmsg: Connection reset by peer")
 
         clock = _FakeClock()
@@ -101,7 +101,7 @@ class RobotTrajectoryTests(unittest.TestCase):
         pourer = _pourer(arm, clock)
 
         with self.assertRaisesRegex(RuntimeError, "motion state is unknown"):
-            pourer._move_joint_in_steps(0.0, 0.1, 1.0, label="test")
+            pourer._move_joint_in_steps([0.0] * 5 + [0.1], 1.0)
 
         self.assertEqual(arm.commands, [])
 

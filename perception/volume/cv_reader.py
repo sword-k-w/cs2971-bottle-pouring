@@ -317,11 +317,23 @@ def _build_ink_mask(shape: tuple[int, int], curves: dict[int, np.ndarray], pitch
     """Boolean mask covering all 46 detected tick curves so ink doesn't pollute liquid edges."""
     h, w = shape
     mask = np.zeros((h, w), dtype=np.uint8)
-    thickness = max(3, int(round(pitch * 0.24)))
+    thickness = max(3, int(round(pitch * 0.32)))
     for curve in curves.values():
         pts = np.rint(curve).astype(np.int32)
         cv2.polylines(mask, [pts], False, 255, thickness)
     return mask > 0
+
+
+def _build_digit_mask_horiz(L: np.ndarray, u_grid: np.ndarray) -> np.ndarray:
+    """Detect narrow dark printed digits via 1D horizontal median (preserves horizontal menisci)."""
+    win = 11
+    pad = win // 2
+    padded = np.pad(L, ((0, 0), (pad, pad)), mode="edge")
+    horiz_med = np.median(np.lib.stride_tricks.sliding_window_view(padded, win, axis=1), axis=-1)
+    mask = ((horiz_med - L) > 18.0) & (np.abs(u_grid)[None, :] <= 0.88)
+    if mask.any():
+        mask = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    return mask
 
 
 def _sample_cylinder_grid(
@@ -427,13 +439,25 @@ def _detect_liquid_level(image: np.ndarray, model: _CylinderModel):
     dye_raw = np.maximum(dye_along - 0.8 * dye_perp, 0.0)
 
     k_v = max(3, int(round(pitch * 0.22)) | 1)
-    dye_smooth = cv2.GaussianBlur(_inpaint_ink_vertically(dye_raw, ink_grid), (3, k_v), 0)
+    digit_mask_3b = _build_digit_mask_horiz(L, u_grid)
+    dye_smooth = cv2.GaussianBlur(_inpaint_ink_vertically(dye_raw, ink_grid | digit_mask_3b), (3, k_v), 0)
     L_smooth = cv2.GaussianBlur(_inpaint_ink_vertically(L, ink_grid), (3, k_v), 0)
     a_smooth = cv2.GaussianBlur(_inpaint_ink_vertically(a_ch, ink_grid), (3, k_v), 0)
     b_smooth = cv2.GaussianBlur(_inpaint_ink_vertically(b_ch, ink_grid), (3, k_v), 0)
 
     # --- Step 3B: Bottom-up Air->Liquid upper boundary y_top(u) ---
     dye_thresh = max(7.0, 0.22 * chroma_liq)
+    scan_thresh = dye_thresh
+    if db < -0.65:
+        # Cool lighting gives empty glass a nonzero blue tint; measure it above 50 mL
+        # and interpolate 22% above that baseline so warm/neutral scenes stay at 0.22.
+        r_50_hi = int(round(y_side_50 - 0.5 * pitch)) - y_top
+        if r_50_hi > 0:
+            top_band = dye_smooth[:r_50_hi, inner_cols]
+            if top_band.size:
+                air_dye = float(np.percentile(top_band, 25))
+                if 0.0 < air_dye < 0.22 * chroma_liq:
+                    scan_thresh = max(7.0, air_dye + 0.22 * (chroma_liq - air_dye))
     start_row = min(len(ys) - 1, max(0, int(round(y_5_front + 2.4 * pitch)) - y_top))
     sustain = max(3, int(round(0.95 * pitch)))
     grad_w = max(2, int(round(0.28 * pitch)))
@@ -443,14 +467,14 @@ def _detect_liquid_level(image: np.ndarray, model: _CylinderModel):
         profile = dye_smooth[:, col]
         seed_lo = max(0, start_row - max(2, int(round(0.6 * pitch))))
         seed_hi = min(len(ys), start_row + max(2, int(round(0.8 * pitch))))
-        if np.median(profile[seed_lo:seed_hi]) < dye_thresh:
+        if np.median(profile[seed_lo:seed_hi]) < scan_thresh:
             continue
 
         air_run = 0
         boundary_idx = 0
         found_air = False
         for r in range(start_row, -1, -1):
-            if profile[r] < dye_thresh:
+            if profile[r] < scan_thresh:
                 air_run += 1
                 if air_run >= sustain:
                     boundary_idx = r + sustain
@@ -470,7 +494,7 @@ def _detect_liquid_level(image: np.ndarray, model: _CylinderModel):
             continue
         idxs = np.arange(lo, hi + 1)
         step_grad = profile[idxs + grad_w] - profile[idxs - grad_w]
-        step_grad = np.where(profile[idxs + grad_w] >= 0.8 * dye_thresh, step_grad, -1e9)
+        step_grad = np.where(profile[idxs + grad_w] >= 0.8 * scan_thresh, step_grad, -1e9)
         best_r = int(idxs[int(np.argmax(step_grad))])
         y_top_obs[col] = float(y_top + best_r)
 

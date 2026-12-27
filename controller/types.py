@@ -87,7 +87,7 @@ class RobotState:
     handoff_id: str
     observation_id: str
     holding: bool
-    base_stopped: bool
+    base_stopped: bool | None  # Unknown motion flags in a measured-only live handoff.
     grip_verified: bool
     upright: bool
 
@@ -108,8 +108,10 @@ class PourReady:
         if not all(isinstance(key, str) and key.strip()
                    for key in (r.session_id, r.handoff_id, r.observation_id)):
             raise ValueError("Missing handoff source")
-        if not all(flag is True for flag in (r.holding, r.base_stopped, r.grip_verified, r.upright)):
-            raise ValueError("Handoff requires a stationary base and verified upright hold")
+        if r.base_stopped is not True and not (r.mode == "live" and r.base_stopped is None):
+            raise ValueError("base_not_stopped")
+        if not all(flag is True for flag in (r.holding, r.grip_verified, r.upright)):
+            raise ValueError("Handoff requires a verified upright hold")
 
 
 @dataclass(frozen=True)

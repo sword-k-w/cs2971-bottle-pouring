@@ -1,11 +1,9 @@
 """Run an isolated model-assisted mock grasp and validate the post-hold report."""
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
-import json
-
-from robot.interfaces import Robot
-from robot.mock import MockRobot
 
 from controller.adapters.grasp import GraspAdapter
 from controller.adapters.stage import StageSession
@@ -13,13 +11,22 @@ from controller.examples.grasp_example import sample_hold_report
 from controller.examples.module_fixtures import TASK
 from controller.interfaces import GraspFailure, HoldReport, RobotSession
 from controller.models import MockProvider, ModelProvider, model_session
+from controller.models.mock import MockRequest
 from controller.types import Color
+from robot.interfaces import Robot
+from robot.mock import MockRobot
+
+
+def mock_selection(request: MockRequest) -> dict[str, str]:
+    """Select the fixture arm and echo the actual request identifier."""
+    return {"request_id": json.loads(request.prompt)["request_id"], "arm": "left"}
 
 
 @dataclass
 class ExampleGrasp:
     devices: Robot
     model: ModelProvider
+    progress: Callable[[str], None] | None = None
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         if (robot.mode != "mock" or self.devices.mode != "mock" or robot.phase != "grasp"
@@ -42,16 +49,19 @@ class ExampleGrasp:
         hold = self.devices.get_observation(required=(), timeout_s=1)
         hold_request_id = uuid4().hex
         after = self.devices.get_observation(required=("head_rgb", "head_depth"), timeout_s=1)
-        return sample_hold_report(robot.session_id, color, hold_request_id,
-                                  hold.observation_id, after.observation_id)
+        report = sample_hold_report(robot.session_id, color, hold_request_id,
+                                    hold.observation_id, after.observation_id)
+        if self.progress:
+            self.progress("grip_verified")
+            self.progress("holding_at_cylinder")
+        return report
 
 
 def main() -> None:
     runtime = MockRobot()
     devices = runtime.grasp()
-    model = MockProvider([{"request_id": "select-1", "arm": "left"}])
-    # TODO(李文桢) 在抓取模块的联调入口用自己的后端替换 ExampleGrasp，保留 GraspAdapter。
-    # 用实际试提、hold 反馈与同帧测量替代 sample_hold_report 的合成数据。
+    model = MockProvider([mock_selection])
+    # 公共示例使用合成测量。完整抓取与转运接入见 exp/staged/cycle.py。
     result = GraspAdapter(ExampleGrasp(devices, model)).run(TASK, StageSession(devices))
     if result.ready is None:
         raise RuntimeError(result.error)

@@ -6,14 +6,14 @@ from unittest.mock import Mock
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.pour_example import DemoExecutor
 from controller.examples.volume_example import DemoReader
-from controller.types import MotionResult, PourResult, PourState, Task
+from controller.types import MotionResult, PourResult, PourState, Task, VolumeReading
+from pouring.controller import DEFAULT_PROFILES, PourLevel, PourProfile
+from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
 from pouring.integration import (
     AdaptivePourConfig, AdaptivePourController, AlignmentRequest, ExecutorFlowAligner,
     VolumeAngleSearchConfig, VolumeAngleSearcher, VlaAlignmentCorrector, X2PourExecutor,
 )
-from pouring.controller import PourLevel, PourProfile
-from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
-from pouring.controller import DEFAULT_PROFILES
+
 from pouring.source_level import (
     FixedStartAnglePlanner,
     SourceLevelAnglePlanner,
@@ -78,6 +78,12 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertEqual(result.attempts, 0)
         tilt.assert_not_called()
 
+    def test_standalone_policy_still_retries_reader_errors_by_default(self):
+        reader = DemoReader([{"status": "error"}, {"status": "ok", "volume_ml": 40}])
+        result = self.policy.run(self.task, self.ready, self.executor, reader)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.attempts, 1)
+
     def test_unreadable_retry_does_not_tilt_again(self):
         with unittest.mock.patch.object(
             self.executor, "tilt_to", wraps=self.executor.tilt_to
@@ -131,6 +137,17 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertAlmostEqual(angles[1], 10.1)
         self.assertAlmostEqual(angles[2], 10.2)
 
+    def test_volume_cli_can_treat_a_lower_pulse_reading_as_noise(self):
+        policy = AdaptivePourController(
+            AdaptivePourConfig(tolerate_pulse_regression=True), sleep_fn=lambda _: None
+        )
+        reader = DemoReader([{"status": "ok", "volume_ml": v} for v in (5, 4, 40)])
+        with unittest.mock.patch.object(self.executor, "tilt_to", wraps=self.executor.tilt_to) as tilt:
+            result = policy.run(self.task, self.ready, self.executor, reader)
+        self.assertTrue(result.success)
+        angles = [call.args[0] for call in tilt.call_args_list]
+        self.assertAlmostEqual(angles[2] - angles[1], 0.1)
+
     def test_no_volume_change_stops_instead_of_repeating_at_angle_limit(self):
         config = AdaptivePourConfig(
             settle_s=0.0,
@@ -159,6 +176,22 @@ class AdaptivePourControllerTests(unittest.TestCase):
         )
         self.assertEqual(result.error, "no_volume_change_at_max_angle")
         self.assertEqual(result.issue, "goal_unreached")
+
+    def test_connection_error_only_retried_when_enabled(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                reader = Mock()
+                reader.read.side_effect = [ConnectionError(), VolumeReading("ok", 40.0)]
+                policy = AdaptivePourController(
+                    AdaptivePourConfig(settle_s=0., retry_read_errors=retry), sleep_fn=lambda _: None
+                )
+                result = policy.run(self.task, self.ready, self.executor, reader)
+                self.assertEqual(result.success, retry)
+                self.assertEqual(reader.read.call_count, 2 if retry else 1)
+                self.assertEqual(result.attempts, 1)
+                if not retry:
+                    self.assertEqual(result.issue, "reading_unavailable")
+                    self.assertEqual(result.error, "ConnectionError")
 
     def test_failed_return_stops_without_reading(self):
         reader = Mock()
@@ -443,7 +476,7 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertEqual(result.attempts, 2)
         self.assertEqual(result.detected_ml, 10.6)
 
-    def test_volume_onset_does_not_require_zero_reference_angle_after_return(self):
+    def test_volume_onset_rejects_unverified_relative_return(self):
         _session, _ready, executor = self.fresh_executor()
         planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
         reader = DemoReader([
@@ -460,9 +493,9 @@ class AdaptivePourControllerTests(unittest.TestCase):
             "return_upright",
             return_value=MotionResult(True, PourState(3.0, False, True, True)),
         ):
-            result = searcher.run(executor, reader)
-
-        self.assertEqual(result.onset_angle_deg, 20.0)
+            with self.assertRaisesRegex(RuntimeError, "probe_return_failed"):
+                searcher.run(executor, reader)
+        self.assertTrue(executor.stopped)
 
     def test_volume_unavailable_does_not_advance_or_repeat_motion(self):
         _session, _ready, executor = self.fresh_executor()

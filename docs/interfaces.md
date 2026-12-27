@@ -2,13 +2,14 @@
 
 [系统架构与公共接口规范](module-boundaries.md) · [离线总控](architecture.md#离线总控) · [Python 接口](../controller/interfaces.py) · [数据类型](../controller/types.py)
 
-本文对应现行总控和模拟实现。新增设备接口、分阶段授权和适配器迁移见[兼容性审查](module-boundaries.md#兼容性审查)。
+本文对应离线总控和模拟实现。设备接口和分阶段授权见[公共机器人接口](../robot/README.md)，真机接入差异见[兼容性审查](module-boundaries.md#兼容性审查)。
 
 从仓库根目录运行，基础示例使用 Python 3.10+ 标准库。模块按 `typing.Protocol` 的方法签名实现，无需继承。总控使用不可变的 `dataclass` 传递任务与结果。修改签名或字段时同步更新示例和测试。
 
 各模块可在构造时接收 `ModelProvider`，自行提供提示词、观测图片和输出格式。模型调用与机器人控制会话独立，详见[模型服务接入](model-provider.md)。完整运行模型协议和 Schema 测试需要安装其中列出的可选依赖。
 
 ```bash
+python -m controller.examples.robot_task
 python -m controller.examples.grasp_example
 python -m controller.examples.grasp_handoff_example
 python -m controller.examples.volume_example
@@ -21,14 +22,25 @@ python -m unittest discover -s controller/tests -v
 ## 1. 总控调用方式
 
 ```python
-from controller.adapters.mock import build_mock_controller
+from controller.adapters.mock import build_adaptive_controller
 from controller.types import Task
 
 task = Task(color="blue", target_ml=40.0)
-controller = build_mock_controller([{"status": "ok", "volume_ml": 40.0}])
+controller = build_adaptive_controller([{"status": "ok", "volume_ml": 40.0}])
 result = controller.run(task, initial_volume_ml=0.0)
 assert result.success
 ```
+
+[build_adaptive_controller](../controller/adapters/mock.py) 为总控组装模拟任务，使用 `AdaptivePourController` 和 `ArmRobotPourExecutor`。默认根据液量分档倾倒，联调试流时可以传入 `aligner=ExecutorFlowAligner(...)`。同文件的 `build_mock_controller()` 保留 `DemoPour` 和 `TrajectoryExecutor`，供总控独立测试使用。
+
+直接构造 `TaskController` 时，传入 `robot=RuntimeSession(runtime)`、`pour`、`reader` 和以下四个工厂。总控在取得对应阶段的设备接口后才调用工厂。构造期间不得发出动作。
+
+| 工厂 | 返回接口 | 创建时机 |
+| --- | --- | --- |
+| `grasp_factory(devices: Robot)` | `GraspController` | 初始化通过，进入抓取 |
+| `executor_factory(devices: ArmRobot, ready)` | `PourExecutor` | 接受交接或从暂停恢复 |
+| `hold_factory(view: RobotView, ready)` | `HoldMonitor` | 进入暂停，仅提供 `ready` 和 `get_state()` |
+| `reset_factory(devices: Robot, ready)` | `ResetController` | 核实持瓶状态后转入归位 |
 
 | 接口 | 同步调用 | 返回 |
 | --- | --- | --- |
@@ -40,8 +52,9 @@ assert result.success
 | 液面读数 | `reader.read()` | `VolumeReading(status, volume_ml, reason)` |
 | 收尾归位 | `reset.run(robot)` | `ResetResult(success, error)` |
 
+- 完整模拟任务在创建抓取模块前读取设备反馈，要求会话一致、设备健康、无在途动作、所有设备停稳、底盘未导航、双爪接触状态均为 `NONE`。反馈缺失或状态未知时拒绝启动。独立倾倒和归位示例可以直接使用已持瓶样例。
 - `Task.color` 取 `red / green / blue / yellow`，`target_ml` 为量筒最终目标体积，必须为有限正数。总控还须检查现场量程和初始液量。
-- 当前模拟抓取和归位接收同一 `RobotSession`，可读取会话、阶段和观测信息，通过 `publish_observation()` 上报观测，调用 `stop()` 请求停止。总控使用的 `TaskSession` 额外提供 `transfer(ready, phase)`，负责切换指令来源。详见[共享会话与执行层交接](execution-handoff.md)。
+- 抓取和归位的 `run` 方法分别接收本阶段的 [StageSession](../controller/adapters/stage.py)。两者共享会话编号，切换阶段后旧接口失效。设备采集时发布观测，`publish_observation()` 仅核对来源。阶段切换由总控管理，详见[共享会话与执行层交接](execution-handoff.md)。
 - 各模块可以在构造时接收 `TaskLog.progress` 回调，用字符串上报抓取、悬停、回正等进度，方法签名为 `Callable[[str], None]`。总控按当前阶段记录消息，阶段切换仍由执行结果决定。
 - 动作结果均使用 `success` 和 `error`。成功时 `error=None`，失败时提供非空原因。执行状态不明时可返回失败或抛出异常，由总控中止正常流程。调用方必须检查结果，不能因函数返回就假定动作完成。
 - 单位统一为 m、s、mL、deg、deg/s。底层关节角沿用 rad。三维坐标为 `(x, y, z)` 元组，使用 `chassis_base_link`。唯一例外是夹爪局部向量 `axis_local`。
@@ -50,31 +63,30 @@ assert result.success
 
 ### 抓取后端接入
 
-总控调用 [`GraspAdapter.run(task, robot)`](../controller/adapters/grasp.py)。适配器向后端传递瓶色和原会话，调用一次 `grasp_and_transfer(color=task.color, robot=robot)`。后端负责选瓶、抓取、转运和悬停，可以在内部多轮调用规划器。交接后停止下发动作，保持夹持和会话连接。
+总控调用 [`GraspAdapter.run(task, robot)`](../controller/adapters/grasp.py)。适配器向后端传递瓶色和抓取阶段的会话接口，调用一次 `grasp_and_transfer(color=task.color, robot=robot)`。后端负责选瓶、抓取、转运和悬停，可以在内部多轮调用规划器。交接后停止下发动作，保持夹持和会话连接。
 
 ```python
 from controller.adapters.grasp import GraspAdapter
-from controller.examples.grasp_example import DemoGraspBackend, DemoSession
+from controller.adapters.stage import StageSession
+from controller.examples.robot_grasp import ExampleGrasp, mock_selection
+from controller.models import MockProvider
 from controller.types import Task
+from robot.mock import MockRobot
 
-grasp = GraspAdapter(DemoGraspBackend())
-result = grasp.run(Task("blue", 40), DemoSession())
+runtime = MockRobot()
+devices = runtime.grasp()
+model = MockProvider([mock_selection])
+grasp = GraspAdapter(ExampleGrasp(devices, model))
+result = grasp.run(Task("blue", 40), StageSession(devices))
 assert result.success and result.ready is not None
 ```
 
-**TODO(李文桢) 抓取后端接入**
+**分阶段联调**使用 [build_controller](../exp/staged/integration.py) 组装。每次任务创建一个 [Transfer](../exp/staged/cycle.py)，将它的 `grasp_factory` 和 `reset_factory` 传给总控。暂停使用 `hold_factory=PausedHoldMonitor`，按 `ready.arm` 读取当前持瓶臂。示例数据、相机输入和恢复测试见[模块接入说明](../exp/staged/README.md)。独立 [X1 回调](../exp/tasks/gpt.md)由实验宿主管理会话。
 
-- [ ] 在抓取模块中实现 [`GraspBackend.grasp_and_transfer`](../controller/interfaces.py)，复用原会话完成抓取转运，为通信和动作等待设置超时。
-- [ ] 构造后端时传入 `ModelProvider`。参照[抓取模块的多轮调用](model-provider.md#抓取模块的多轮调用)，在抓取阶段复用一个模型会话，按当前允许的动作定义提示词和输出格式。需要决策时传入本轮 `request_id`、观测、图像及上一轮反馈。
-- [ ] 核对模型回复的 `request_id`，为候选指令分配唯一的 `tag`，保留 `action()` 和执行层检查。用 `MockProvider` 验证多轮决策，以及超时、非法回复和旧请求编号均不会触发动作。
-- [ ] 按下述步骤组装 `HoldReport`，补齐[交接字段](#交接字段)中的实测数据，说明瓶口和量筒口坐标的来源。
-- [ ] 按[执行层接入清单](execution-handoff.md#执行层接入清单)对接抓取转运、持瓶交接和归位反馈。
-- [ ] 提供成功和失败各一份样例，分别返回 `HoldReport` 和 `GraspFailure`。保留 [`DemoGraspBackend`](../controller/examples/grasp_example.py) 用于离线测试。
-
-`HoldReport` 字典的字段取自以下三个步骤。请求结构以抓取执行层版本 `1c4744d` 为准。
+`HoldReport` 字典沿用原交接字段。分阶段实现直接在内存中组装报告，无需读写请求文件。
 
 1. 发出 `hold` 时，记录当前会话的 `session_id`，将本轮的 `request_id` 和 `context.observation_id` 分别存为 `hold_request_id` 和 `hold_observation_id`。
-2. 收到动作反馈后，等待下一次 `ready`，把它指向的 `request.json` 解析为字典放入 `request`。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
+2. 确认停车反馈后，获取下一次观测，将新的请求上下文和上次反馈放入 `request`。文件式后端可从下一次 `ready` 指向的 `request.json` 读取同样的数据。新请求编号必须变化，`previous.command` 必须对应原来的 `hold` 和请求编号，`previous.executed`、`previous.result.feedback.holding` 必须为真，`previous.result.status` 必须为 `feedback_verified`。
 3. 根据新观测补齐 `measurements`。`measurements.observation_id`、`request.context.observation_id`、`robot.observation_id` 必须相同，且与发出 `hold` 时的观测编号不同。
 
 [设备接口示例](../controller/examples/robot_grasp.py)通过 `devices.get_observation()` 采集并发布观测，抓取后端沿用返回的编号。[旧版 MockSession 示例](../controller/examples/grasp_example.py)仍需调用 `robot.publish_observation(context["observation_id"], phase="grasp", handoff_id=None)` 手工发布。
@@ -128,6 +140,8 @@ assert result.success and result.ready is not None
 | `reading_unavailable` | 已回正，无法取得本轮稳定读数 | 先核实会话和持瓶状态，失败则进入 `ERROR`。核实通过后，正式测试终止本次任务，交互实验可暂停等待人工决定 |
 | `None` | 动作失败、反馈不明或未分类的失败 | 请求停止，进入 `ERROR`，禁止继续倾倒和归位 |
 
+倾倒模块检测到动作失败时，先保存失败的 `PourResult` 并立即请求停止。若 `executor.stop()` 同时抛出异常，按[模拟倾倒示例](../controller/examples/pour_example.py)抛出 `PourStopError(result, stop_error)`。总控保留原始故障、倾倒结果与停止异常，通过管理接口请求整机停止并核对逐设备反馈。
+
 本轮读数未知时 `measured_ml=None`。前一轮的有效读数可保留在 `last_known_ml`，仅供追溯，不能用于计算本轮补倒量。读数超时与动作超时分别由读数适配器和执行器报告，后者不能标记为 `reading_unavailable`。
 
 在实验场景下，总控可通过 `operator(previous)` 接收 `check`、`resume`、`finish` 或 `abort`。选择继续时，总控重新检查会话、交接和持瓶反馈，调用可选的 `ResumablePour.resume_from_hold()`。实现方必须先取得新读数，再决定是否加液，累计次数沿用 `previous.attempts`。缺少恢复接口时拒绝继续，禁止重新调用 `run()` 代替补读。人工收尾和重开条件见[离线总控](architecture.md#离线总控)。
@@ -144,23 +158,23 @@ assert result.success and result.ready is not None
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
-[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。
+[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。总控装配时设置 `retry_read_errors=False`，将 `error` 直接交给总控处理。独立使用 `AdaptivePourController` 时默认允许对 `error` 补读。
 
 连接或读取超时返回 `error` 和 `read_timeout`，连接失败返回 `bridge_unavailable` 及异常类型。非 200 响应保留 HTTP 状态码和桥接服务返回的错误原因，例如 `http_503: USB disconnected`。非法读数返回 `invalid_read_response`。以上情况均保留 `volume_ml=None`。
 
 ```python
-from controller.adapters.mock import build_mock_controller
+from controller.adapters.mock import build_adaptive_controller
 from controller.adapters.volume import HttpVolumeReader
 
 reader = HttpVolumeReader("http://127.0.0.1:8444/read", timeout_s=15)
-controller = build_mock_controller(reader=reader, settle_s=2.0)
+controller = build_adaptive_controller(reader=reader, settle_s=2.0)
 ```
 
 构造适配器不会发起采图。单次读数和总控命令见[手机读数联调](architecture.md#手机读数联调)。
 
 ## 5. 收尾归位接口 `ResetController.run(robot)`
 
-总控核实回正后将原交接转入 `reset` 阶段，通过 `TaskController(reset=...)` 接入归位模块。当前模拟实现传入与抓取阶段相同的会话对象。目标实现按[归位交接约定](module-boundaries.md#倾倒交给归位)注入交接快照和归位阶段的受限接口，保持会话身份。接口见 [ResetController](../controller/interfaces.py)，离线实现见 [MockReset](../controller/adapters/mock.py)。
+总控核实回正后将原交接转入 `reset` 阶段，通过 `reset_factory(devices, ready)` 创建 [ResetController](../controller/interfaces.py)。工厂绑定原交接快照和归位阶段的设备接口，总控再调用 `reset.run(stage)`。详见[归位交接约定](module-boundaries.md#倾倒交给归位)和[模拟归位](../controller/examples/robot_reset.py)。
 
 - **调用条件**。倾倒成功、明确报告 `goal_unreached` 或交互实验中选择提前收尾。总控检查倾倒结果与任务一致、执行器仍绑定原交接快照、最新反馈确认瓶身竖直、夹持稳定、底盘停稳。模拟任务要求倾角为 0°，真机容差待标定。
 - **模块职责**。归位控制器负责核实控制权和现场条件、规划与执行收尾动作、检查最终反馈。总控不直接发送运动或松爪指令。归位模块保留交接编号至返回，总控收到成功反馈后转入 `finished` 并注销交接。

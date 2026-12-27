@@ -9,8 +9,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
+from controller.interfaces import PourStopError
+from controller.models.wall_oss import EMBODIMENT, MODEL_VERSION, load_api_key
 from controller.types import (
-    BottleState, CylinderState, PourReady, RobotState, Task,
+    BottleState,
+    CylinderState,
+    PourReady,
+    RobotState,
+    Task,
 )
 
 from .controller import DEFAULT_PROFILES, PourProfile
@@ -21,9 +27,14 @@ from .integration import (
     VlaAlignmentCorrector, X2PourExecutor,
 )
 from .robot import (
-    DEFAULT_X2ROBOT_SERVER, X2JointConfig, X2JointPourer, connect_x2robot,
+    DEFAULT_X2ROBOT_SERVER,
+    X2_RPC_TIMEOUT_S,
+    X2JointConfig,
+    X2JointPourer,
+    connect_x2robot,
 )
 from .source_level import FixedStartAnglePlanner
+from .standalone_motion import describe_failure
 from .vla_wall_oss import WallOssApiClient, WallOssVlaBackend
 from .volume_client import VolumeHttpClient
 from .x2_wall_oss import X2WallOssRuntime
@@ -146,10 +157,7 @@ def _request(args: argparse.Namespace, ready: PourReady) -> AlignmentRequest:
 
 
 def _api() -> WallOssApiClient:
-    return WallOssApiClient(
-        os.environ.get("WALL_OSS_API_KEY", ""),
-        model=os.environ.get("WALL_OSS_MODEL", "wall-oss-1.0"),
-    )
+    return WallOssApiClient(load_api_key(), model_version=os.environ.get("WALL_OSS_MODEL", MODEL_VERSION))
 
 
 def _save(path: Path, value: object) -> None:
@@ -186,9 +194,9 @@ def main(argv: list[str] | None = None) -> int:
             chunks: list[dict] = []
             backend = WallOssVlaBackend(
                 _api(), runtime.observe, lambda chunk: chunks.append(chunk) or True,
-            embodiment=os.environ.get("WALL_OSS_EMBODIMENT", "quanta_x1/gripper-g"),
-            execute_steps=1,
-            trace_path=args.vla_trace,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
+                execute_steps=1,
+                trace_path=args.vla_trace,
             )
             backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, chunks[0])
@@ -201,14 +209,15 @@ def main(argv: list[str] | None = None) -> int:
             runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
             backend = WallOssVlaBackend(
                 _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
-                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", "quanta_x1/gripper-g"),
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
                 trace_path=args.vla_trace,
             )
             moved = backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, {"success": moved, "mode": "adjust"})
             return 0 if moved else 1
 
-        baseline = float(getattr(robot, f"{args.arm}_gripper").get_position().position)
+        gripper = getattr(robot, f"{args.arm}_gripper")
+        baseline = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
         session = _LiveSession(ready)
         pourer = X2JointPourer(
             robot,
@@ -218,8 +227,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         def hold_probe() -> tuple[bool, bool]:
-            current = float(getattr(robot, f"{args.arm}_gripper").get_position().position)
-            odometry = robot.chassis.get_odometry()
+            current = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
+            odometry = robot.chassis.get_odometry(timeout=X2_RPC_TIMEOUT_S)
             twist = getattr(getattr(odometry, "twist", None), "twist", None)
             linear = getattr(twist, "linear", None)
             angular = getattr(twist, "angular", None)
@@ -240,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
             backend = WallOssVlaBackend(
                 _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
-                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", "quanta_x1/gripper-g"),
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
                 trace_path=args.vla_trace,
             )
             aligner = ExecutorFlowAligner(
@@ -275,17 +284,38 @@ def main(argv: list[str] | None = None) -> int:
                 no_change_delta_ml=args.no_change_delta_ml,
                 max_angle_deg=args.max_angle,
                 max_attempts=args.max_pour_attempts,
+                tolerate_pulse_regression=args.onset_mode == "volume",
             ),
             aligner=aligner, onset_searcher=onset_searcher, progress=print,
         )
-        result = controller.run(
-            Task(args.color, args.target_ml), ready, executor,
-            VolumeHttpClient(args.volume_url),
-        )
-        _save(args.output, result.__dict__)
-        return 0 if result.success else 1
-    except (ConnectionError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
-        print(f"live pouring failed: {exc}")
+        task = Task(args.color, args.target_ml)
+        reader = VolumeHttpClient(args.volume_url)
+        stop_error = None
+        try:
+            result = controller.run(task, ready, executor, reader)
+            report = vars(result).copy()
+        except PourStopError as exc:
+            # The controller already requested a stop. Do not dispatch a second hold.
+            report = vars(exc.result).copy()
+            stop_error = describe_failure(exc.stop_error)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - last chance to request a stop
+            # This standalone entry point has no TaskController to catch interruptions
+            # between actions (for example while settling or reading the volume).
+            try:
+                executor.stop()
+            except (Exception, KeyboardInterrupt) as stop_exc:  # noqa: BLE001 - preserve both errors
+                stop_error = describe_failure(stop_exc)
+            report = {"success": False, "target_ml": task.target_ml, "error": describe_failure(exc)}
+
+        if executor.stopped or stop_error is not None:
+            report["stop_status"] = "unconfirmed" if stop_error else "hold_requested"
+            report["stop_error"] = stop_error
+            print(f"pour failed: {report['error']}")
+            print(f"stop unconfirmed: {stop_error}" if stop_error else "hold requested")
+        _save(args.output, report)
+        return 0 if report["success"] else 1
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - CLI reports SDK failures
+        print(f"live pouring failed: {describe_failure(exc)}")
         return 2
 
 
