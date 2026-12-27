@@ -93,6 +93,23 @@ class RobotState:
 
 
 @dataclass(frozen=True)
+class J6Preparation:
+    """Feedback captured at the verified two-arm pose, before visual approach."""
+
+    observation_id: str
+    tilt_deg: float
+    opening_rad: float
+    joints_rad: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.observation_id, str) or not self.observation_id.strip()
+                or not _number(self.tilt_deg) or not 0 <= self.tilt_deg <= 180
+                or not _positive(self.opening_rad) or not isinstance(self.joints_rad, tuple)
+                or len(self.joints_rad) != 6 or not all(map(_number, self.joints_rad))):
+            raise ValueError("invalid_j6_preparation")
+
+
+@dataclass(frozen=True)
 class PourReady:
     """One verified handoff snapshot. A snapshot cannot authorize live motion."""
 
@@ -100,6 +117,7 @@ class PourReady:
     bottle: BottleState
     cylinder: CylinderState
     robot: RobotState
+    preparation: J6Preparation | None = None
 
     def __post_init__(self) -> None:
         r = self.robot
@@ -110,8 +128,17 @@ class PourReady:
             raise ValueError("Missing handoff source")
         if r.base_stopped is not True and not (r.mode == "live" and r.base_stopped is None):
             raise ValueError("base_not_stopped")
-        if not all(flag is True for flag in (r.holding, r.grip_verified, r.upright)):
-            raise ValueError("Handoff requires a verified upright hold")
+        if r.holding is not True or r.grip_verified is not True:
+            raise ValueError("Handoff requires a verified hold")
+        if self.preparation is None:
+            if r.upright is not True:
+                raise ValueError("Handoff requires a verified upright hold")
+        else:
+            # The physical monitor normalizes a verified upright reading to zero.
+            if (r.mode != "live" or self.arm != "left" or not isinstance(self.preparation, J6Preparation)
+                    or self.preparation.observation_id != r.observation_id
+                    or r.upright is not (self.preparation.tilt_deg == 0.)):
+                raise ValueError("invalid_j6_handoff")
 
 
 @dataclass(frozen=True)

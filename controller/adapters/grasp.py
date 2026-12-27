@@ -79,11 +79,14 @@ def _to_ready(task: Task, report: HoldReport, robot: RobotSession) -> PourReady:
         raise ValueError("base_not_stopped")
     if payload["trial_verified"] is not True or measured["grip_verified"] is not True:
         raise ValueError("grip_not_verified")
-    if measured["upright"] is not True:
+    preparation = measured.get("preparation")
+    if preparation is not None and not measured_only:
+        raise ValueError("invalid_j6_handoff")
+    if measured["upright"] is not True and preparation is None:
         raise ValueError("bottle_not_upright")
 
     return PourReady(
-        arm=payload["arm"],
+        arm=payload["arm"], preparation=preparation,
         bottle=BottleState(
             color=measured["bottle_color"], height_m=payload["height"], radius_m=payload["radius"],
             grasp_offset_m=payload["offset"], mouth_xyz_m=_xyz(measured["mouth_xyz_m"]),

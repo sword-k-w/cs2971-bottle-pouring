@@ -1,0 +1,100 @@
+"""Compose the two tray trips using only the current stage's device grant."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from grab_and_move import (
+    HeldBottle,
+    Route,
+    finish_move,
+    move_base,
+    prepare_move,
+    prepare_pour_pose,
+)
+from robot.interfaces import Robot
+
+from ..interfaces import GraspFailure, HoldReport, RobotSession
+from ..types import Color, PourReady, ResetResult
+from ..validation import validate_binding, validate_grasp_session
+from .bottle_transfer import BottleTransfer, validate_pick
+from .console import RuntimeConsoleAdapter
+from .stage import StageSession
+
+Progress = Callable[[str], None]
+Travel = Callable[[Robot, HeldBottle, Route, Progress], None]
+
+
+def travel(devices: Robot, held: HeldBottle, route: Route, progress: Progress) -> None:
+    """Reuse the X1 lease. Every call must finish before the next step starts."""
+    console = RuntimeConsoleAdapter(devices)
+    progress("prepare_move")
+    prepare_move(console, held)
+    progress(route)
+    move_base(devices, route, held=held)
+    progress("finish_move")
+    finish_move(console, held)
+    if route == "to_tray_2":
+        progress("prepare_pour_pose")
+        prepare_pour_pose(console, held, wait_for_success=True)
+
+
+@dataclass(frozen=True)
+class RoundTrip:
+    """Site callbacks must use their supplied view and raise on failed motion."""
+
+    pick: Callable[[Robot, Color], HeldBottle]
+    observe_hold: Callable[[Robot, HeldBottle], HoldReport | GraspFailure]
+    place: Callable[[Robot, HeldBottle], None]
+    progress: Progress
+    transport: Travel = travel
+
+    def __post_init__(self) -> None:
+        for name, step in vars(self).items():
+            if not callable(step):
+                raise TypeError(f"Missing round trip step: {name}")
+
+    def transfer(self) -> BottleTransfer:
+        return BottleTransfer(
+            lambda devices: _Outbound(self, devices),
+            lambda devices, ready, held: _Return(self, devices, ready, held),
+        )
+
+
+@dataclass
+class _Outbound:
+    trip: RoundTrip
+    devices: Robot
+    held: HeldBottle | None = None
+
+    def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
+        self.trip.progress(f"pick color={color}")
+        held = self.trip.pick(self.devices, color)
+        validate_grasp_session(robot, self.devices.session_id)
+        position = validate_pick(held, robot.session_id, color)
+        self.held = held
+        self.trip.progress(f"picked position={position}")
+        self.trip.transport(self.devices, held, "to_tray_2", self.trip.progress)
+        validate_grasp_session(robot, held.session_id)
+        before = robot.observation_id
+        self.trip.progress("observe_hold")
+        report = self.trip.observe_hold(self.devices, held)
+        if "error" not in report and robot.observation_id == before:
+            raise ValueError("stale_observation")
+        return report
+
+
+@dataclass(frozen=True)
+class _Return:
+    trip: RoundTrip
+    devices: Robot
+    ready: PourReady
+    held: HeldBottle
+
+    def run(self, robot: RobotSession) -> ResetResult:
+        validate_binding(robot, self.ready, "reset")
+        position = validate_pick(self.held, robot.session_id, self.ready.bottle.color)
+        self.trip.transport(self.devices, self.held, "return_home", self.trip.progress)
+        validate_binding(StageSession(self.devices), self.ready, "reset")
+        self.trip.progress(f"place position={position}")
+        self.trip.place(self.devices, self.held)
+        return ResetResult(True)

@@ -3,6 +3,7 @@
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,6 +79,37 @@ class LiveRunnerTests(unittest.TestCase):
         self.read.assert_not_called()
         self.assertFalse(self.log.exists())
 
+    def test_flow_url_config_validation(self):
+        from controller.live_runner import LiveConfig
+
+        self.assertEqual(LiveConfig.load(EXAMPLE).flow_url, "http://127.0.0.1:8446/read")
+        for bad in ("127.0.0.1:8446/read", "ftp://127.0.0.1:8446/read",
+                    "http://127.0.0.1:0/read", "http://127.0.0.1:8446/volume",
+                    "http://127.0.0.1:8446/read?x=1", None, 42):
+            self.config["flow_url"] = bad
+            self.site.write_text(json.dumps(self.config))
+            with self.subTest(flow_url=bad), self.assertRaisesRegex(ValueError, "Invalid flow_url"):
+                LiveConfig.load(self.site)
+
+    def test_check_bindings_loads_factories_only(self):
+        factory = Mock(return_value=Mock())
+        self.module.build_bindings.return_value = replace(self.bindings, pour_factory=factory)
+        self.assertEqual(self.invoke("--check-bindings"), 0)
+        factory.assert_called_once()
+        self.sdk.assert_not_called()
+        self.read.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_pulse_only_module_is_assembled_before_connecting(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        with patch("controller.x1_site.build_visual_bindings", side_effect=ValueError("incompatible_pose")) as assemble:
+            self.assertEqual(self.invoke(), 1)
+        assemble.assert_called_once()
+        self.assertIs(assemble.call_args.args[-1], self.load.return_value.build_pulses)
+        self.assertIn("incompatible_pose", self.rows()[-1]["runtime_error"])
+        self.sdk.assert_not_called()
+        self.read.assert_not_called()
+
     def test_invalid_settings_fail_before_site_import(self):
         for changes, extra in (
             ({"console_port": -1}, []), ({"server": "http://device:1234"}, []),
@@ -99,6 +131,19 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         self.sdk.assert_not_called()
         self.assertIn("LiveBindings", self.rows()[-1]["runtime_error"])
+
+    def test_invalid_pour_factory_stops_before_connection(self):
+        factory = Mock(return_value=None)
+        self.module.build_bindings.return_value = replace(self.bindings, pour_factory=factory)
+        self.assertEqual(self.invoke(), 1)
+        factory.assert_called_once()
+        config, _ = factory.call_args.args
+        self.assertEqual(config.max_attempts, self.config["max_attempts"])
+        self.assertEqual(config.settle_s, self.config["settle_s"])
+        self.assertFalse(config.retry_read_errors)
+        self.assertIn("Invalid pour controller", self.rows()[-1]["runtime_error"])
+        self.assertFalse(self.connection.calls)
+        self.read.assert_not_called()
 
     def test_full_task_logs_device_feedback_and_distinguishes_rereads(self):
         self.read.side_effect = [VolumeReading("ok", 28), VolumeReading("unreadable"),

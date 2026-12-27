@@ -75,6 +75,19 @@ class MovePoseConnection(ArmConsoleConnection, Protocol):
     def submit_joint_home(self, side: str, timeout_s: float) -> dict[str, Any]: ...
 
 
+@runtime_checkable
+class VisionConnection(MovePoseConnection, Protocol):
+    """Console operations for supervised visual grasp, placement and approach."""
+
+    def chassis_status(self, timeout_s: float) -> dict[str, Any]: ...
+    def left_joint_states(self, timeout_s: float) -> Any: ...
+    def camera_reply(self, method: str, timeout_s: float) -> dict[str, Any]: ...
+    def submit_pose(self, side: str, xyz: tuple[float, ...], rpy: tuple[float, ...],
+                    timeout_s: float) -> dict[str, Any]: ...
+    def submit_gripper(self, side: str, target: float, speed: float,
+                       timeout_s: float) -> dict[str, Any]: ...
+
+
 class X1Connection(Protocol):
     """Thin, session-scoped surface over the vendor SDK. Honors every timeout.
 

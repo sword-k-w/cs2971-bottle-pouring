@@ -93,7 +93,7 @@ assert result.success and result.ready is not None
 
 已知失败返回 `{"error": "transfer_blocked"}` 等带非空原因的 `GraspFailure`。适配器将后端报告的失败或交接校验失败转换成 `GraspResult(False, error=...)`。后端须为通信和动作等待设置超时。异常直接交给总控处理，总控请求停止，不重发抓取指令，也不进入倾倒或归位。
 
-当前只支持 `mock` 会话和 `request.environment == "mock"`。示例中 `executed=True` 表示模拟动作已确认。适配器拒绝 `live`、回放数据和仅记录指令的反馈。可用 `--fault color`、`--fault stale` 或 `--fault grip` 运行 [grasp_handoff_example](../controller/examples/grasp_handoff_example.py)，查看失败原因和空的 `ready`。
+`request.environment` 必须与当前会话的 `mock` 或 `live` 模式一致。示例中 `executed=True` 只表示模拟动作已确认。可用 `--fault color`、`--fault stale` 或 `--fault grip` 运行 [grasp_handoff_example](../controller/examples/grasp_handoff_example.py)，查看失败原因和空的 `ready`。
 
 ### 交接字段
 
@@ -110,11 +110,14 @@ assert result.success and result.ready is not None
 | `robot.mode / session_id / observation_id` | 当前会话模式、会话编号和交接时的 `context.observation_id`，快照中的编号保持不变 |
 | `robot.handoff_id` | 抓取适配器为本次交接生成的唯一编号，抓取后端无需填写。总控接受交接后，会话使用同一编号直至归位完成或停止 |
 | `robot.holding / base_stopped` | `context.scene.holding` 为真，`context.robot_status.motion` 下的 `is_moving` 和 `is_navigating` 均为假 |
-| `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 确认当前夹持稳定且瓶身竖直 |
+| `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 分别记录当前夹持是否稳定、瓶身是否竖直 |
+| `preparation` | 仅限 X1 视觉粗调交接。`measurements.preparation` 是同一次观测的 `J6Preparation`，包含观测编号、瓶身倾角（度）、左爪开度和左臂六关节读数（弧度） |
 
 若夹持中心位于瓶轴上，瓶口中心可估为 `p + (height_m - grasp_offset_m) * R.apply(axis_local)`。其中 `p, R` 是同帧实测关节和升降位置经 `pinch_pose` 计算出的指垫中心和姿态。偏心夹持或滑移会影响估计，无法核实时返回失败。
 
-当前暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
+[X1 视觉往返](live-controller.md#现场往返装配)允许左爪在已核实的双臂准备位交接，此时 `robot.upright` 可以为假。视觉适配器按实际瓶轴、瓶身各段和量筒口检查三维净空。普通交接仍要求直立。暂停复核仍要求实测直立；倾倒结束后总控确认停流，带预倾从 `pour` 交给 `reset`，撤离与回正由归位流程完成。
+
+竖直悬停示例暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
 
 总控核对任务颜色、会话、运行模式、观测新鲜度、现场几何与反馈后，才将同一快照绑定到 `executor.ready`。执行层必须独立核实实时状态及控制权，始终拒绝模拟数据驱动真机。数据类只检查结构和部分数值约束，不能验证传感器或授权。
 
