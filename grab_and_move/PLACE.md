@@ -27,7 +27,7 @@ LOG=grab_and_move/test/runs/trip/outbound_YYYYMMDD_HHMMSS_ffffff.json
 
 - 默认 `--confirmation-mode human`，按提示核实起始状态、每次运动、开闭爪、夹稳、松爪条件和最终结果。普通移动按规划器的 `is_final_step` 判断，可附加 `--completion-mode human` 逐步输入 `done` 或 `next`。
 - `--confirmation-mode automatic` 额外调用同一模型核验视觉检查点。只有帧号、检查点匹配且明确通过才继续。无法核实的组件报错会中止。现场仍须有人值守。
-- `--confirmation-mode free` 仅用于 `--execute`，不能搭配 `--completion-mode human`。程序跳过人工和常规 GPT 确认，包括常驻误报、交接、抓空重试和左臂松爪。**右臂落盘后仍会额外调用 GPT 判断瓶底接触，最多 4 次。** 保留运动规划、本地设备健康、夹持反馈、运动限幅和回零到位检查。现场须有人值守急停。
+- `--confirmation-mode free` 仅用于 `--execute`，不能搭配 `--completion-mode human`。**所有确认点直接通过，包括常驻误报、交接、抓空重试、瓶底支撑和松爪。** 程序不等待终端输入，也不额外调用 GPT 审核。仍调用 GPT 规划运动，并执行本地设备健康、夹持反馈、运动限幅和回零到位检查。现场须有人值守急停。
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_place --outbound-log "$LOG" --server HOST:8088 --execute --confirmation-mode free
@@ -51,14 +51,14 @@ LOG=grab_and_move/test/runs/trip/outbound_YYYYMMDD_HHMMSS_ffffff.json
 | 5–7 | 参考 `left_table_place_reference` 斜向重抓、闭爪，竖直抬升 10 cm | 右爪闭合接稳，左爪松开并从 `receive_pregrasp_reference.left` 水平撤离 |
 | 8 | 到原瓶位上方，参考该瓶位斜抓位姿向上平移 10 cm | 确认右爪独立夹稳，原地闭合空载左爪 |
 | 9 | 下降 10 cm 落盘 | 调用控制台 `joint_home("left")`，等待左臂六关节回零 |
-| 10 | 确认支撑，松开左爪 | 右臂移至原瓶位上方，默认参考 `tray_lift_reference`，右远夹住瓶口时使用下述瓶口参考 |
+| 10 | 确认支撑，松开左爪 | 右臂移至原瓶位上方。右近优先参考 `place_above_tray_reference`，旧标定和右远斜抓参考 `tray_lift_reference`，右远夹住瓶口时使用下述瓶口参考 |
 | 11 | 左爪斜向上撤离 | 下降 15 cm 落盘 |
 | 12–13 | 闭合空载左爪，再调用 `joint_home("left")` | 确认支撑，松开右爪，瓶口夹持时参考实测终点向上撤离，斜抓时斜向上撤离 |
 | 14–15 | 已完成 | 闭合空载右爪，再调用 `joint_home("right")` |
 
 每次收臂都先确认对应空爪连续三次稳定到达闭限位附近，再在同一控制会话内发送一次单臂关节回零请求。控制台任务成功、手臂停稳且完成后的新反馈显示各关节偏差不超过 3°，才算回零完成。右侧第 8、9 步还会监测右爪夹持，左臂回零完成后才重新取图规划右臂运瓶。最终收臂期间持续监测双爪空载和已闭合的空爪开度。
 
-左近当前用 `tray_pregrasp_reference` 兼作闭爪参考，左远用 `tray_grasp_reference` 兼作张爪参考。右侧默认用各自的 `tray_grasp_reference` 落盘、`tray_pregrasp_reference` 撤离。右近通过 `handoff_from` 共用右远的交接示范。普通斜抓的 `transfer_reference` 仅描述运瓶出发状态，没有对应的独立移动。
+左近当前用 `tray_pregrasp_reference` 兼作闭爪参考，左远用 `tray_grasp_reference` 兼作张爪参考。右近落盘优先参考 `place_tray_down_reference`，缺少时与右远斜抓一样沿用各自的 `tray_grasp_reference`。右侧默认参考 `tray_pregrasp_reference` 撤离。右近通过 `handoff_from` 共用右远的交接示范。普通斜抓的 `transfer_reference` 仅描述运瓶出发状态，没有对应的独立移动。
 
 **右远瓶口夹持**仅在第 10 步开始前选择一次。左臂回零后，读取右爪独立持瓶时的开度。开度在 **0.20～0.38 rad（含两端）** 时使用瓶口参考，范围由 [right_far.json](calibration/right_far.json) 中的 `place_mouth_reference.opening_range_rad` 指定。`opening_rad` 保留实测值。旧标定未指定范围时，沿用其 `opening_tolerance_rad`。
 
@@ -66,13 +66,7 @@ LOG=grab_and_move/test/runs/trip/outbound_YYYYMMDD_HHMMSS_ffffff.json
 
 每个移动子任务最多规划 12 轮。每轮末端与指垫中心位移各限 15 cm，整体转角限 20°。下发前检查竖直下降目标及累计行程，左侧回盘还检查末端和指垫中心的标定高度下限。
 
-**托盘落瓶**（左侧第 9 步、右侧第 11 步）末步执行成功、停稳并取得新观测后，结束常规下降。中间步若已进入名义行程最后 2 mm，也结束常规下降。在 `human` 和 `automatic` 模式下，须确认瓶身在原位直立、瓶底受盘底支撑且未卡在盘沿或邻瓶上，才允许松爪。无法确认时保持夹持并中止。`free` 模式下左臂跳过这项确认，右臂按下述规则处理。
-
-**右近、右远的 free 落盘检查**在第 11 步常规下降结束和每次补降停稳后进行。用本轮新采集的头部 RGB、左右腕 RGB 和头部深度图判断瓶底接触，同时计算 `right_zero` 系的实测末端 Z 减去本轮已执行目标的 Z。
-
-- GPT 确认接触时松爪。GPT 判断悬空但实测末端高于本轮目标超过 10 mm 时，**也会松爪**。高度差不能证明瓶底受支撑，仍可能发生瓶子掉落或倾倒。
-- GPT 明确判断悬空且上述高差不超过 10 mm 时，从当前实测末端位姿保持 XY 和姿态，沿 Z 轴下降 10 mm，再取四图判断。补降独立于常规 15 cm 行程，最多 3 次。恰好 10 mm 或负高差不触发高差松爪。
-- 第 3 次补降后仍不满足松爪条件，或模型无法判断、帧号错误、观测失效、运动或夹持异常时，中止且不自动松爪。
+**托盘落瓶**（左侧第 9 步、右侧第 11 步）可能因瓶底接触托盘而提前停住。末步执行成功、停稳并取得新观测后，直接确认瓶底支撑。执行误差只记日志，实测下降距离、横移和转角偏差不作为落盘验收条件，也不为补足距离继续下压。中间步若已进入名义行程最后 2 mm，也转入支撑确认。在 `human` 和 `automatic` 模式下，确认瓶身在原位直立、瓶底受盘底支撑且未卡在盘沿或邻瓶上，才允许松爪。无法确认时保持夹持并中止。`free` 模式跳过这项确认，直接执行松爪。
 
 **桌面暂放**（左侧第 2 步）名义下降行程为 10 cm。末步停稳后不设最小下降量，也不会为凑足行程补降。仍检查实测指垫中心横移不超过 10 mm、整体转角不超过 3°，以及累计下降是否越界。`human` 和 `automatic` 模式须确认瓶身直立、瓶底受桌面支撑且瓶身距盘左缘至少 7 cm 才松爪。`free` 模式跳过这项确认。程序没有直接测力验收，末步结束本身不能证明瓶底已经落桌。
 

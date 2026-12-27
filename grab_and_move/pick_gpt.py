@@ -424,6 +424,8 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     transfer_ref = calibration.pop("right_transfer_reference", None)
     calibration.pop("place_receive_pregrasp_reference", None)
     calibration.pop("place_receive_closed_reference", None)
+    calibration.pop("place_above_tray_reference", None)
+    calibration.pop("place_tray_down_reference", None)
     calibration.pop("place_mouth_reference", None)
     calibration.pop("place_mouth_above_reference", None)
     calibration.pop("place_mouth_retreat_reference", None)

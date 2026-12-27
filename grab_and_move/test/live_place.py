@@ -156,20 +156,14 @@ class ReportPlacePlanner(ReportPlanner):
 def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check):
     target = original_target(held)
     references(cal, target)
-    contact_check = None
     if confirmation is None:
         confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, target.target_color))
     elif isinstance(confirmation, ConfirmationFree):
-        print("警告：free 跳过人工和常规 GPT 检查点，仍执行运动规划和本地反馈检查，请现场值守急停。", flush=True)
-        if target.side == "right":
-            contact_check = planner.right_tray_contact
-            require(callable(contact_check), "缺少右臂落盘接触判断器")
-            print("右臂落盘额外调用 GPT 检查四图，未接触时最多补降 3 次，每次 1 cm。"
-                  "实测末端高于目标超过 1 cm 时，即使判断悬空也会松爪。", flush=True)
+        print("警告：free 跳过全部人工及 GPT 检查点确认，包括常驻误报、夹稳、交接、瓶底支撑和松爪。"
+              "仍执行 GPT 运动规划和本地反馈检查，请现场值守急停。", flush=True)
     trial = LivePlace(http, cal, confirmation=confirmation)
     with trial.session():
-        place_bottle(trial, target, console=trial, planner=ReportPlacePlanner(planner), checker=checker,
-                     right_tray_contact=contact_check)
+        place_bottle(trial, target, console=trial, planner=ReportPlacePlanner(planner), checker=checker)
 
 
 def read_target(path, server):
@@ -196,7 +190,7 @@ def main(argv=None):
     parser.add_argument("--calibration-dir", type=Path, default=DEFAULT_CALIBRATION_DIR)
     parser.add_argument("--completion-mode", choices=("planner", "human"), default="planner")
     parser.add_argument("--confirmation-mode", choices=("human", "automatic", "free"), default="human",
-                        help="默认 human 逐项询问，automatic 由 GPT 确认，free 跳过常规确认，右臂落盘仍检查接触")
+                        help="默认 human 逐项询问，automatic 由 GPT 确认，free 跳过所有确认（含支撑和松爪）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只读检查四图、标定和起始状态")
     mode.add_argument("--execute", action="store_true", help="在有人值守急停时执行单次放瓶")

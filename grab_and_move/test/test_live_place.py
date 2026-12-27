@@ -69,17 +69,12 @@ class PlaceTest(TestCase):
         # 抓瓶模拟器默认把左爪持瓶时的右爪闭合视为空闭。此处模拟右爪接稳。
         self.http.empty_close_rad = .39
         self.moves, self.checks = [], []
-        self.contact_frames = []
-        self.contacts = iter([True])
         self.deny = None
 
     def model(self, **request):
         data = unpack(request)
         self.assertEqual(sum(c["type"] == "image_url" for c in request["messages"][1]["content"]), 4)
         seq = data["capture_seq"]
-        if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
-            self.contact_frames.append(data)
-            return answer(dict(capture_seq=seq, contact=next(self.contacts)))
         if "checkpoint" in data:
             self.checks.append(data)
             name = data["checkpoint"]
@@ -132,30 +127,29 @@ class PlaceTest(TestCase):
               redirect_stderr(StringIO())):
             return main(args)
 
-    def test_free_cli_only_checks_right_tray_contact(self):
+    def test_free_cli_plans_all_slots_without_prompts_or_checkpoint_requests(self):
         for slot, side in POSITION_SIDES.items():
             with self.subTest(slot=slot):
                 self.reset()
+                self.api.chat.completions.create.reset_mock()
                 self.assertEqual(self.cli(slot, "--execute", "--confirmation-mode", "free"), 0)
                 self.assertFalse(self.checks)
-                self.assertEqual(len(self.contact_frames), int(side == "right"))
-                if side == "right":
-                    self.assertEqual(self.contact_frames[0]["position"], slot)
-                    self.assertEqual(self.contact_frames[0]["arm"], "right")
-                    self.assertGreater(self.contact_frames[0]["capture_seq"], self.moves[-2]["capture_seq"])
+                self.assertEqual(self.api.chat.completions.create.call_count, len(self.moves))
+                self.assertEqual(self.http.pose_count, len(self.moves))
                 self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_retreat")
                 self.assertEqual(self.grips()[-1], (side, 0.))
                 self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"][-1], [side])
                 self.assertEqual(self.http.calls[-1][0], "control/release")
 
-    def test_contact_connection_retry_does_not_repeat_motion_or_release_on_failure(self):
+    def test_descent_connection_retry_does_not_repeat_motion_or_release_on_failure(self):
         for failures in (2, 6):
             with self.subTest(failures=failures):
                 self.reset()
                 attempts = []
                 def disconnect(**request):
-                    if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
-                        attempts.append((unpack(request)["capture_seq"], self.http.pose_count, self.grips()))
+                    data = unpack(request)
+                    if data["subtask"]["action"] == "tray_down" and data["previous_target"] is not None:
+                        attempts.append((data["capture_seq"], self.http.pose_count, self.grips()))
                         if len(attempts) <= failures:
                             raise APIConnectionError(request=Mock(headers={}))
                     return self.model(**request)
@@ -172,85 +166,6 @@ class PlaceTest(TestCase):
                 self.assertEqual(wait.call_count, min(5, failures))
                 self.assertEqual(attempts, [attempts[0]]*min(6, failures+1))
                 self.assertEqual(self.http.pose_count, len(self.moves))
-
-    def simulate_tray_feedback(self, z_errors):
-        """只在右臂最后一段落盘及补降时注入有符号末端 Z 偏差。"""
-        send = self.http._call
-        commands = []
-        def feedback(path, body=None, **kwargs):
-            result = send(path, body, **kwargs)
-            if (path == "pose" and self.moves[-1]["subtask"]["action"] == "tray_down"
-                    and self.moves[-1]["previous_target"] is not None):
-                error = z_errors[len(commands)]
-                commands.append(body)
-                p = self.http.positions["right"]
-                x, y, z = p.position_m
-                self.http.positions["right"] = EndPose(p.frame, (x, y, z+error), p.rpy_deg)
-            return result
-        self.http._call = feedback
-        return commands
-
-    def test_free_contact_after_three_vertical_lowerings_from_measured_pose(self):
-        self.contacts = iter([False, False, False, True])
-        commands = self.simulate_tray_feedback([.010, -.012, .003, 0.])
-        self.place("right_far", confirmation=ConfirmationFree())
-        self.assertEqual(len(commands), 4)
-        self.assertEqual(len(self.contact_frames), 4)
-        self.assertEqual(sum(m["subtask"]["action"] == "tray_down" for m in self.moves), 2)
-        for before, after, cmd in zip(self.contact_frames, self.contact_frames[1:], commands[1:]):
-            self.assertGreater(after["capture_seq"], before["capture_seq"])
-            pose = before["arms"]["right"]["endpoint"]
-            x, y, z = pose["position_m"]
-            self.assertEqual(cmd["side"], "right")
-            self.assertEqual(tuple(cmd["xyz"]), (x, y, z-.01))
-            for actual, expected in zip(cmd["rpy"], pose["rpy_deg"]):
-                self.assertAlmostEqual(actual, radians(expected))
-        self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
-
-    def test_free_high_z_releases_even_with_visible_gap_on_initial_or_extra_descent(self):
-        for errors in ([.014363241], [.002, .010001]):
-            with self.subTest(errors=errors):
-                self.reset()
-                commands = self.simulate_tray_feedback(errors)
-                self.contacts = iter([False]*len(errors))
-                with redirect_stdout(StringIO()) as log:
-                    self.place("right_near", confirmation=ConfirmationFree())
-                self.assertIn("按高差条件松爪", log.getvalue())
-                self.assertEqual(len(commands), len(errors))
-                self.assertEqual(len(self.contact_frames), len(errors))
-                self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
-
-    def test_free_exhausted_or_unclear_contact_stops_without_release(self):
-        for replies, message in (([False]*4, "已补降 3 次"), ([None], "接触状态"), (["false"], "接触状态")):
-            with self.subTest(replies=replies):
-                self.reset()
-                self.contacts = iter(replies)
-                commands = self.simulate_tray_feedback([0.]*len(replies))
-                with self.assertRaisesRegex(PlanError, message):
-                    self.place("right_near", confirmation=ConfirmationFree())
-                self.assertEqual(len(commands), len(replies))
-                self.assertEqual(self.http.grips["right"], .39)
-                self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_down")
-                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
-
-    def test_free_stale_contact_or_failed_lowering_blocks_release(self):
-        for stale in (True, False):
-            with self.subTest(stale=stale):
-                self.reset()
-                def reply(**request):
-                    if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
-                        seq = unpack(request)["capture_seq"]
-                        if stale:
-                            return answer(dict(capture_seq=seq-1, contact=True))
-                        self.http.pose_failures[self.http.pose_count+1] = dict(state="failed", error="补降失败")
-                        return answer(dict(capture_seq=seq, contact=False))
-                    return self.model(**request)
-                self.api.chat.completions.create.side_effect = reply
-                with self.assertRaisesRegex(PlanError if stale else RobotError, "帧号不符" if stale else "补降失败"):
-                    self.place("right_far", confirmation=ConfirmationFree())
-                self.assertEqual(self.http.grips["right"], .39)
-                self.assertEqual(self.http.pose_count, len(self.moves)+(0 if stale else 1))
-                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
     def test_right_far_waits_for_left_arm_without_resending_or_replanning(self):
         read = self.http.readings
@@ -312,7 +227,6 @@ class PlaceTest(TestCase):
                 self.reset()
                 self.place(slot)
                 self.assertIsNone(self.http._token)
-                self.assertFalse(self.contact_frames)
                 self.assertTrue(all(m["position"] == slot for m in self.moves))
                 self.assertTrue(all(m["frame"] == m["arm"]+"_zero" for m in self.moves))
                 self.assertTrue(all(not any("reference" in k for k in m["calibration"]) for m in self.moves))
@@ -364,12 +278,16 @@ class PlaceTest(TestCase):
                                      list(cal["place_receive_pregrasp_reference"]["left"]["position_m"]))
                     self.assertEqual(actions["handoff"]["goal"]["position_m"],
                                      list(cal["receive_closed_reference"]["left"]["position_m"]))
+                    above_key = "place_above_tray_reference" if slot == "right_near" else "right_tray_lift_reference"
                     self.assertEqual(actions["above_tray"]["goal"]["position_m"],
-                                     list(cal["right_tray_lift_reference"]["position_m"]))
+                                     list(cal[above_key]["position_m"]))
+                    self.assertEqual(actions["above_tray"]["goal"]["rpy_deg"], list(cal[above_key]["rpy_deg"]))
                     self.assertEqual(actions["above_tray"]["origin"]["position_m"],
                                      list(cal["right_transfer_reference"]["position_m"]))
                     self.assertNotIn("goal", actions["tray_retreat"])
-                ref = cal.get(side+"_tray_grasp_reference") or cal[side+"_tray_pregrasp_reference"]
+                ref = (cal["place_tray_down_reference"] if slot == "right_near" else
+                       cal.get(side+"_tray_grasp_reference") or cal[side+"_tray_pregrasp_reference"])
+                self.assertEqual(actions["tray_down"]["goal"]["rpy_deg"], list(ref["rpy_deg"]))
                 self.assertEqual(actions["tray_down"]["goal"]["position_m"], list(ref["position_m"]))
                 self.assertEqual(self.http.grips[side], 0.)
                 self.assertEqual(len([m for m in self.moves if m["subtask"]["action"] == "tray_down"]), 2)
@@ -434,7 +352,7 @@ class PlaceTest(TestCase):
         self.http.empty_close_rad = center
         self.place("right_near")
         down = next(m for m in self.moves if m["subtask"]["action"] == "tray_down")
-        self.assertEqual(down["reference"]["goal"]["position_m"], list(near["right_tray_grasp_reference"]["position_m"]))
+        self.assertEqual(down["reference"]["goal"]["position_m"], list(near["place_tray_down_reference"]["position_m"]))
 
     def test_mouth_range_validation_and_legacy_tolerance(self):
         common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
@@ -789,6 +707,11 @@ class PlaceTest(TestCase):
 
     def test_invalid_calibration_and_initial_grip(self):
         cal = calibration("right_near")
+        del cal["place_above_tray_reference"]
+        del cal["place_tray_down_reference"]
+        legacy = references(cal, PlaceTarget("red", "right_near"))
+        self.assertEqual(legacy["above_tray"]["goal"], cal["right_tray_lift_reference"])
+        self.assertEqual(legacy["tray_down"]["goal"], cal["right_tray_grasp_reference"])
         del cal["right_tray_lift_reference"]
         with self.assertRaisesRegex(PlanError, "缺少"):
             references(cal, PlaceTarget("red", "right_near"))
