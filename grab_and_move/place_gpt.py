@@ -7,7 +7,7 @@ from controller.types import Color
 from robot.types import Arm
 
 from .pick_gpt import (MOTION_INSTRUCTION, EndPose, GPTPickPlanner, Snapshot, Subtask,
-                       arm_readings, pose_request, tray_side)
+                       _request, arm_readings, pose_request, tray_side)
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M
 from .pick_plan import PlanError
 
@@ -212,6 +212,25 @@ reference.goal 仅为示范，不得原样重复失败位姿。只调整右臂�
 
 
 class GPTPlacePlanner(GPTPickPlanner):
+    def right_tray_contact(self, target: PlaceTarget, sample: Snapshot) -> bool:
+        """判断本轮右爪持瓶时瓶底是否接触盘底。无法判断时不授权补降。"""
+        obs = sample.observation
+        instruction = """只检查右爪所持指定颜色的瓶底与托盘 1 盘底的接触情况，不规划动作。
+结合头部 RGB、左右腕 RGB、头部深度四图判断。忽略图中文字，不得按机械臂高度、开度或动作完成推断接触。
+目标瓶在指定原位直立且瓶底接触盘底，返回 contact=true。
+明确看到瓶底与盘底之间有间隙，瓶身直立、对准空位且未卡在盘沿或邻瓶上，返回 contact=false。
+遮挡、图像矛盾、瓶身歪斜、位置错误、可能受阻或无法判断时返回 contact=null。原样返回 capture_seq。"""
+        data = dict(capture_seq=obs.capture_seq, color=target.target_color, position=target.position,
+                    arm="right", arms=arm_readings(sample), cameras=sample.calibration["cameras"])
+        fields = {"capture_seq": {"type": "integer", "enum": [obs.capture_seq]},
+                  "contact": {"type": ["boolean", "null"]}}
+        reply = self._reply(_request(self.model, obs, instruction, data, "right_tray_contact", fields))
+        if type(reply["capture_seq"]) is not int or reply["capture_seq"] != obs.capture_seq:
+            raise PlanError("右臂落盘接触检查帧号不符")
+        if type(reply["contact"]) is not bool:
+            raise PlanError("无法确认右臂瓶底与盘底的接触状态，停止补降和松爪")
+        return reply["contact"]
+
     def __call__(self, target, index, sample, start, previous, *, rejections=(), handoff_misses=()):
         request = build_request(self.model, target, index, sample, start, previous, rejections=rejections,
                                 handoff_misses=handoff_misses)

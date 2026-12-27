@@ -152,7 +152,8 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
-                    failure=None, rejected=None, vertical_lower=False, receive_failed_gap_m=None) -> Snapshot:
+                    failure=None, rejected=None, vertical_lower=False, receive_failed_gap_m=None,
+                    finish_descent=None) -> Snapshot:
     """抓放共用单个移动子任务。只有明确未下发的目标可以重规划。"""
     arm = task.arm
     descending = task.action in ("table_down", "tray_down")
@@ -167,6 +168,10 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                 break
         elif descending:
             if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
+                if finish_descent is not None:
+                    if previous is None:
+                        raise PlanError("缺少已执行的下降目标")
+                    return finish_descent(current, previous.target)
                 break
         elif previous is not None and not rejections and not mode_retries:
             result = checker(CheckContext(detection, task, start, current,

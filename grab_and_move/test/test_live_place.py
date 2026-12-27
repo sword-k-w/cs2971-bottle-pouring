@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from grab_and_move import GPTPlacePlanner, HeldBottle, PlaceTarget
+from openai import APIConnectionError
+
+from grab_and_move import ConfirmationFree, GPTPlacePlanner, HeldBottle, PlaceTarget
 from grab_and_move.pick_gpt import POSITION_SIDES, BottleDetection, EndPose
 from grab_and_move.pick_plan import PlanError
 from grab_and_move.place import original_target
@@ -67,12 +69,17 @@ class PlaceTest(TestCase):
         # 抓瓶模拟器默认把左爪持瓶时的右爪闭合视为空闭。此处模拟右爪接稳。
         self.http.empty_close_rad = .39
         self.moves, self.checks = [], []
+        self.contact_frames = []
+        self.contacts = iter([True])
         self.deny = None
 
     def model(self, **request):
         data = unpack(request)
         self.assertEqual(sum(c["type"] == "image_url" for c in request["messages"][1]["content"]), 4)
         seq = data["capture_seq"]
+        if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
+            self.contact_frames.append(data)
+            return answer(dict(capture_seq=seq, contact=next(self.contacts)))
         if "checkpoint" in data:
             self.checks.append(data)
             name = data["checkpoint"]
@@ -125,16 +132,125 @@ class PlaceTest(TestCase):
               redirect_stderr(StringIO())):
             return main(args)
 
-    def test_free_cli_plans_all_slots_without_prompts_or_checkpoint_requests(self):
+    def test_free_cli_only_checks_right_tray_contact(self):
         for slot, side in POSITION_SIDES.items():
             with self.subTest(slot=slot):
                 self.reset()
                 self.assertEqual(self.cli(slot, "--execute", "--confirmation-mode", "free"), 0)
                 self.assertFalse(self.checks)
+                self.assertEqual(len(self.contact_frames), int(side == "right"))
+                if side == "right":
+                    self.assertEqual(self.contact_frames[0]["position"], slot)
+                    self.assertEqual(self.contact_frames[0]["arm"], "right")
+                    self.assertGreater(self.contact_frames[0]["capture_seq"], self.moves[-2]["capture_seq"])
                 self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_retreat")
                 self.assertEqual(self.grips()[-1], (side, 0.))
                 self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"][-1], [side])
                 self.assertEqual(self.http.calls[-1][0], "control/release")
+
+    def test_contact_connection_retry_does_not_repeat_motion_or_release_on_failure(self):
+        for failures in (2, 6):
+            with self.subTest(failures=failures):
+                self.reset()
+                attempts = []
+                def disconnect(**request):
+                    if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
+                        attempts.append((unpack(request)["capture_seq"], self.http.pose_count, self.grips()))
+                        if len(attempts) <= failures:
+                            raise APIConnectionError(request=Mock(headers={}))
+                    return self.model(**request)
+                self.api.chat.completions.create.side_effect = disconnect
+                with patch("grab_and_move.pick_gpt.sleep") as wait:
+                    if failures == 6:
+                        with self.assertRaises(APIConnectionError):
+                            self.place("right_near", confirmation=ConfirmationFree())
+                        self.assertEqual(self.http.grips["right"], .39)
+                        self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+                    else:
+                        self.place("right_near", confirmation=ConfirmationFree())
+                        self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
+                self.assertEqual(wait.call_count, min(5, failures))
+                self.assertEqual(attempts, [attempts[0]]*min(6, failures+1))
+                self.assertEqual(self.http.pose_count, len(self.moves))
+
+    def simulate_tray_feedback(self, z_errors):
+        """只在右臂最后一段落盘及补降时注入有符号末端 Z 偏差。"""
+        send = self.http._call
+        commands = []
+        def feedback(path, body=None, **kwargs):
+            result = send(path, body, **kwargs)
+            if (path == "pose" and self.moves[-1]["subtask"]["action"] == "tray_down"
+                    and self.moves[-1]["previous_target"] is not None):
+                error = z_errors[len(commands)]
+                commands.append(body)
+                p = self.http.positions["right"]
+                x, y, z = p.position_m
+                self.http.positions["right"] = EndPose(p.frame, (x, y, z+error), p.rpy_deg)
+            return result
+        self.http._call = feedback
+        return commands
+
+    def test_free_contact_after_three_vertical_lowerings_from_measured_pose(self):
+        self.contacts = iter([False, False, False, True])
+        commands = self.simulate_tray_feedback([.010, -.012, .003, 0.])
+        self.place("right_far", confirmation=ConfirmationFree())
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(len(self.contact_frames), 4)
+        self.assertEqual(sum(m["subtask"]["action"] == "tray_down" for m in self.moves), 2)
+        for before, after, cmd in zip(self.contact_frames, self.contact_frames[1:], commands[1:]):
+            self.assertGreater(after["capture_seq"], before["capture_seq"])
+            pose = before["arms"]["right"]["endpoint"]
+            x, y, z = pose["position_m"]
+            self.assertEqual(cmd["side"], "right")
+            self.assertEqual(tuple(cmd["xyz"]), (x, y, z-.01))
+            for actual, expected in zip(cmd["rpy"], pose["rpy_deg"]):
+                self.assertAlmostEqual(actual, radians(expected))
+        self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
+
+    def test_free_high_z_releases_even_with_visible_gap_on_initial_or_extra_descent(self):
+        for errors in ([.014363241], [.002, .010001]):
+            with self.subTest(errors=errors):
+                self.reset()
+                commands = self.simulate_tray_feedback(errors)
+                self.contacts = iter([False]*len(errors))
+                with redirect_stdout(StringIO()) as log:
+                    self.place("right_near", confirmation=ConfirmationFree())
+                self.assertIn("按高差条件松爪", log.getvalue())
+                self.assertEqual(len(commands), len(errors))
+                self.assertEqual(len(self.contact_frames), len(errors))
+                self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
+
+    def test_free_exhausted_or_unclear_contact_stops_without_release(self):
+        for replies, message in (([False]*4, "已补降 3 次"), ([None], "接触状态"), (["false"], "接触状态")):
+            with self.subTest(replies=replies):
+                self.reset()
+                self.contacts = iter(replies)
+                commands = self.simulate_tray_feedback([0.]*len(replies))
+                with self.assertRaisesRegex(PlanError, message):
+                    self.place("right_near", confirmation=ConfirmationFree())
+                self.assertEqual(len(commands), len(replies))
+                self.assertEqual(self.http.grips["right"], .39)
+                self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_down")
+                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
+    def test_free_stale_contact_or_failed_lowering_blocks_release(self):
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                self.reset()
+                def reply(**request):
+                    if request["response_format"]["json_schema"]["name"] == "right_tray_contact":
+                        seq = unpack(request)["capture_seq"]
+                        if stale:
+                            return answer(dict(capture_seq=seq-1, contact=True))
+                        self.http.pose_failures[self.http.pose_count+1] = dict(state="failed", error="补降失败")
+                        return answer(dict(capture_seq=seq, contact=False))
+                    return self.model(**request)
+                self.api.chat.completions.create.side_effect = reply
+                with self.assertRaisesRegex(PlanError if stale else RobotError, "帧号不符" if stale else "补降失败"):
+                    self.place("right_far", confirmation=ConfirmationFree())
+                self.assertEqual(self.http.grips["right"], .39)
+                self.assertEqual(self.http.pose_count, len(self.moves)+(0 if stale else 1))
+                self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
     def test_right_far_waits_for_left_arm_without_resending_or_replanning(self):
         read = self.http.readings
@@ -196,6 +312,7 @@ class PlaceTest(TestCase):
                 self.reset()
                 self.place(slot)
                 self.assertIsNone(self.http._token)
+                self.assertFalse(self.contact_frames)
                 self.assertTrue(all(m["position"] == slot for m in self.moves))
                 self.assertTrue(all(m["frame"] == m["arm"]+"_zero" for m in self.moves))
                 self.assertTrue(all(not any("reference" in k for k in m["calibration"]) for m in self.moves))
@@ -624,8 +741,38 @@ class PlaceTest(TestCase):
                 self.assertEqual(self.grips()[-1], ("left", 1.526))
                 self.assertFalse(any(k == "joints" for k, _ in self.http.calls))
 
-    def test_early_final_or_nonvertical_descent_stops(self):
-        for dx, dz in ((0., -.02), (.03, -.10), (0., -.11)):
+    def test_table_contact_at_89_07_mm_goes_to_release_check_without_extra_descent(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                self.reset()
+                send = self.http._call
+                def contact(path, body=None, **kwargs):
+                    result = send(path, body, **kwargs)
+                    if (path == "pose" and self.moves[-1]["subtask"]["action"] == "table_down"
+                            and self.moves[-1]["previous_target"] is not None):
+                        p = self.http.positions["left"]
+                        x, y, z = self.moves[-1]["subtask_start"]["position_m"]
+                        self.http.positions["left"] = EndPose(p.frame, (x+.00072, y, z-.08907), p.rpy_deg)
+                    return result
+                self.http._call = contact
+                if supported:
+                    self.place("left_far")
+                    self.assertEqual(self.grips()[0], ("left", 1.526))
+                else:
+                    self.deny = "release"
+                    with self.assertRaisesRegex(RobotError, "release"):
+                        self.place("left_far")
+                    self.assertFalse(self.grips())
+                downs = [m for m in self.moves if m["subtask"]["action"] == "table_down"]
+                self.assertEqual(len(downs), 2)
+                release = next(c for c in self.checks if c["checkpoint"] == "release")
+                self.assertIn("桌面", release["requirement"])
+                self.assertGreater(release["capture_seq"], downs[-1]["capture_seq"])
+                self.assertAlmostEqual(downs[0]["subtask_start"]["position_m"][2]
+                                       - release["endpoints"]["left"]["position_m"][2], .08907)
+
+    def test_nonvertical_or_excessive_descent_stops(self):
+        for dx, dz in ((.03, -.10), (0., -.11)):
             self.reset()
             def wrong(**request):
                 data = unpack(request)

@@ -5,8 +5,10 @@ from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import zlib
+
+from openai import APIConnectionError
 
 from grab_and_move.pick import PickConsole, ReceiveGapTooSmall, check_receive_gap, pick_bottle
 from grab_and_move.pick_check import CheckResult
@@ -88,6 +90,40 @@ class VisionTest(TestCase):
 
     def run_pick(self):
         return pick_bottle(self.devices, "blue", console=self.console, planner=self.plan, checker=self.checker)
+
+    def test_connection_retry_limit_resets_after_each_success(self):
+        def responses():
+            for seq in (1, 2):
+                for _ in range(5):
+                    yield APIConnectionError(request=Mock(headers={}))
+                yield answer(dict(self.identification, capture_seq=seq))
+        self.api.side_effect = responses()
+        with patch("grab_and_move.pick_gpt.sleep") as wait:
+            for seq in (1, 2):
+                result = self.plan.identify_images("blue", observation(seq))
+                self.assertEqual(result.capture_seq, seq)
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [.2, .4, .8, 1., 1.]*2)
+        self.assertEqual([unpack(c.kwargs)["capture_seq"] for c in self.api.call_args_list], [1]*6+[2]*6)
+
+    def test_connection_retry_keeps_original_timeout_budget(self):
+        self.client.timeout = 35.
+        self.api.side_effect = APIConnectionError(request=Mock(headers={}))
+        with patch("grab_and_move.pick_gpt.monotonic", side_effect=[0., 30., 30.2, 34.9]), \
+                patch("grab_and_move.pick_gpt.sleep") as wait, self.assertRaises(APIConnectionError):
+            self.plan.identify_images("blue", observation(1))
+        wait.assert_called_once_with(.2)
+        self.assertEqual(self.api.call_count, 2)
+        self.assertAlmostEqual(self.api.call_args.kwargs["timeout"], 4.8)
+
+    def test_non_connection_error_and_invalid_reply_are_not_retried(self):
+        self.api.side_effect = [ValueError("invalid request"), answer({})]
+        with patch("grab_and_move.pick_gpt.sleep") as wait:
+            with self.assertRaisesRegex(ValueError, "invalid request"):
+                self.plan.identify_images("blue", observation(1))
+            with self.assertRaisesRegex(PlanError, "模型回复字段不符"):
+                self.plan.identify_images("blue", observation(2))
+        wait.assert_not_called()
+        self.assertEqual(self.api.call_count, 2)
 
     def test_receive_gap_uses_rotated_offsets_and_separate_zero_origins(self):
         left = EndPose("left_zero", (0., 0., .1), ZERO)
