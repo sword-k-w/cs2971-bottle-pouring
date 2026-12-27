@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from controller.adapters.stage import StageSession
 from controller.types import MotionResult, PourReady, PourState
 from controller.validation import validate_binding
+from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.pivot import rotation
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
@@ -92,9 +93,12 @@ class J6PourExecutor:
         feedback = self.devices.get_state(timeout_s=1)
         self._validate()
         hold = _physical_hold(feedback, self.ready)
-        opening = feedback.grippers["left"].opening_rad
-        if (not hold.grip_verified or not hold.base_stopped
-                or not abs(opening - self.ready.preparation.opening_rad) <= .04):
+        if not hold.grip_verified or not hold.base_stopped:
+            raise RuntimeError("hold_changed")
+        monitor = self.wrist.carry_monitor
+        if isinstance(monitor, CarryMonitor):
+            monitor.feedback(feedback)
+        elif not abs(feedback.grippers["left"].opening_rad - self.ready.preparation.opening_rad) <= .04:
             raise RuntimeError("hold_changed")
         q = tuple(map(degrees, feedback.arms["left"].positions_rad))
         if (len(q) != 6 or not all(map(isfinite, q))

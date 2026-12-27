@@ -238,6 +238,23 @@ class WristTests(ConsoleCase):
         self.assertEqual(len(self.jobs), 1)
         self.assertNotIn("/api/stop", self.posts)
 
+    def test_trip_wrist_allows_drift_but_rejects_lost_signal_or_open_gripper(self):
+        from grab_and_move.console_feedback import CarryMonitor
+
+        carry = CarryMonitor("left")
+        wrist = J6Controller("offline", carry=carry)
+        self.grip = .41
+        wrist.rotate_j6(2, 5).result(timeout=2)
+        self.contact = True
+        wrist.return_to_ready(5).result(timeout=2)
+        self.contact = None
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"):
+            wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(self.jobs), 2)
+        self.grip = 1.526
+        with self.assertRaisesRegex(RobotError, "夹持未确认"):
+            J6Controller("offline", carry=CarryMonitor("left"))
+
     def test_drift_or_grip_loss_prevents_dispatch(self):
         wrist = J6Controller("offline")
         self.grip += .05

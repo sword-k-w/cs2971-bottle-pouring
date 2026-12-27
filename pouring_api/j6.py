@@ -17,7 +17,7 @@ from robot.errors import RobotError, RobotTimeout, TransientReadError
 from robot.types import Arm
 from robot.x1_offline import REFERENCE_JOINT_LOWER, REFERENCE_JOINT_UPPER
 
-from grab_and_move.console_feedback import (RETRY_DELAYS, SITE_WARNINGS, finite_number, fresh_stamp,
+from grab_and_move.console_feedback import (RETRY_DELAYS, SITE_WARNINGS, CarryMonitor, finite_number, fresh_stamp,
                                             healthy, pose_observer)
 from grab_and_move.pour_console import ConsoleHTTPError, JointJobConflict, PourConsole
 from grab_and_move.prepare_pour import joint_degrees, joint_radians
@@ -69,7 +69,8 @@ class J6Controller:
     """Bind one holding arm at rest. All public angles are joint angles in degrees."""
 
     def __init__(self, console: PourConsole | str, arm: Arm = "left", *,
-                 approach: ApproachResult | None = None, verified_warnings=frozenset()):
+                 approach: ApproachResult | None = None, verified_warnings=frozenset(),
+                 carry: CarryMonitor | None = None):
         if arm not in ("left", "right") or (approach is not None and arm != "left"):
             raise ValueError("持瓶侧无效，GPT 粗调结果仅适用于左臂")
         self._warnings = frozenset(verified_warnings)
@@ -79,14 +80,16 @@ class J6Controller:
         if getattr(self._console, "holding_arm", arm) != arm:
             raise RobotError("J6 请求侧与本次交接的持瓶侧不一致")
         self._arm = arm
-        self._observe = pose_observer(arm, _LOG)
+        self._carry = carry
+        self._observe = pose_observer(arm, _LOG, carry=carry)
         self._lock = Lock()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pour-j6")
         self._active: Future[J6Result] | None = None
         self._valid = True
         self._required = ("health", arm + "_joints", arm + "_grip")
         status = _retry_io(lambda: self._console.ready(required=self._required))
-        self._opening = status["readings"][arm + "_grip"]["position"]
+        # The integrated trip monitors the absolute grip range across phases.
+        self._opening = status["readings"][arm + "_grip"]["position"] if carry is None else None
         self._ready = self._at_rest(status, before_control=True)
         self._last_id = (status.get("job") or {}).get("id")
         self._limits = _J6_LIMITS
@@ -102,6 +105,10 @@ class J6Controller:
                 raise RobotError("预览路径超出 J6 关节限位")
             self._limits = lo, hi
         self._last_deg = self.ready_deg
+
+    @property
+    def carry_monitor(self) -> CarryMonitor | None:
+        return self._carry
 
     @property
     def ready_deg(self) -> float:
@@ -125,7 +132,8 @@ class J6Controller:
         healthy(status, warnings=self._warnings, before_control=before_control)
         if not before_control and status.get("mine") is not True:
             raise RobotError("控制台控制权已丢失")
-        if abs(status["readings"][self._arm + "_grip"]["position"] - self._opening) > .04:
+        if (self._opening is not None
+                and abs(status["readings"][self._arm + "_grip"]["position"] - self._opening) > .04):
             raise RobotError("持瓶侧夹爪开度变化超过 0.04 rad")
 
     def _stationary(self, status):
