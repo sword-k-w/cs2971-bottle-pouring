@@ -195,6 +195,8 @@ exp/.venv/bin/python -m pouring.hardware_test empty \
 
 ## 9. 第六级：单帧VLA微调
 
+左爪持瓶的现场记录见[WALL-OSS 单步微调与试倒交接](wall-oss-pour-handoff.md)。该次联调单独审查了保存的预测。下方右臂示例会重新采集并请求推理。
+
 继续使用空瓶或封盖瓶，动作频率保持 `5 Hz`，只执行模型第一帧：
 
 ```bash

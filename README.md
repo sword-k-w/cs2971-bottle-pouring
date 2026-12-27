@@ -41,7 +41,7 @@ python -m unittest discover -s controller/tests -v
 
 运行 `python -m controller.examples.model_example` 可用预设回复验证模型调用。接入抓取模块时，先按[模型服务接入](docs/model-provider.md)安装可选依赖，再运行[两轮抓取观测示例](docs/model-provider.md#抓取模块的多轮调用)，检查观测、请求编号和反馈如何传递。
 
-[WALL-OSS 公共工具](docs/wall-oss.md)支持只读采集、从本地观测请求云端预测和离线预览。运行 `python -m controller.wall_oss --help` 查看用法。
+[WALL-OSS 公共工具](docs/wall-oss.md)支持只读采集、从本地观测请求云端预测和离线预览。运行 `python -m controller.wall_oss --help` 查看用法。左爪持瓶联调可参考[单步微调与试倒交接](docs/wall-oss-pour-handoff.md)。
 
 ## 目录结构
 
