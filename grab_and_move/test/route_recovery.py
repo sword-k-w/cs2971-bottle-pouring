@@ -116,8 +116,31 @@ def read_checkpoint(path, server, trial):
     return _route_checkpoint(data, server, trial)
 
 
+def _slow_map_precheck(error, drive):
+    """重新接管前的定位复核失败只写在外层日志，未进入 trial_control。"""
+    if (error != "RobotError 行驶前定位检查失败。1/3 帧无效，首个错误发生在地图位姿校验，RobotError slow_map_feedback"
+            or "trial_error" in drive or drive.get("stop_error")):
+        return False
+    frames = drive.get("precheck", {}).get("samples", [])
+    bad = [row for row in frames if "error" in row]
+    if len(frames) != 3 or len(bad) != 1 or sum("pose" in row for row in frames) != 2:
+        return False
+    slow = bad[0]
+    if (slow.get("failed_at") != "地图位姿校验" or slow["error"] != "RobotError slow_map_feedback"
+            or slow.get("timeout") is not False or slow.get("map_unavailable") is not False
+            or not finite_number(slow.get("read_ms")) or slow["read_ms"] < 200):
+        return False
+    # 只允许行驶中断后的复核，且断点必须对应最后一条已应答的运动记录。
+    if not drive.get("samples") or not drive.get("map_interruptions"):
+        return False
+    last = drive["samples"][-1]
+    event = drive["map_interruptions"][-1]
+    return (event.get("stage") == last["stage"] and event.get("reference") == last["pose"]
+            and event.get("progress_m") == last["progress_m"])
+
+
 def read_drive_checkpoint(path, server):
-    """只解析原始持瓶去程的看门狗故障记录，不能作为自动恢复授权。"""
+    """核对原始持瓶去程的停车故障或定位复核慢帧记录，不自动授权恢复。"""
     data = json.loads(path.read_text(encoding="utf-8"))
     route = load_standard_route("to_tray_2")
     steps = data["steps"]
@@ -128,9 +151,11 @@ def read_drive_checkpoint(path, server):
             or not all(s["ok"] is True for s in steps[:-1])):
         raise ValueError("需要同机、同地图、在底盘移动中断的原始持瓶去程日志")
     drive = steps[-1]
-    if (drive["map_name"] != route.map_name or drive["trial_error"] != data["error"]
-            or drive["trial_error"] != "StopUnconfirmed 独立停车请求失败，立即现场急停"):
-        raise ValueError("该入口仅用于独立停车请求失败后已复核停稳的去程")
+    error = data.get("error")
+    stop_failed = (error == "StopUnconfirmed 独立停车请求失败，立即现场急停"
+                   and drive.get("trial_error") == error)
+    if drive["map_name"] != route.map_name or not (stop_failed or _slow_map_precheck(error, drive)):
+        raise ValueError("仅支持独立停车请求失败或行驶中断后定位复核慢帧的持瓶去程日志")
     opening = data["left_opening_rad"]
     if not holding_opening(opening, "left"):
         raise ValueError("缺少有效的原始持瓶开度")
