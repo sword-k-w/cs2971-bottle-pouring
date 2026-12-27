@@ -172,7 +172,7 @@ finish_move("HOST:8088", held)   # 到达后
 
 #### 持瓶去程中断后的人工恢复
 
-仅当原始 `outbound` 或 `carry` 的独立停车请求失败、日志已记录故障后停稳和控制权释放，且现场排除故障后，才能用 `carry --resume-drive` 继续剩余底盘路线。将 `LOG_PATH` 换成原始联测 JSON 文件路径。省略 `--check` 和 `--execute` 可离线核对日志。
+`carry --resume-drive` 支持两种原始持瓶去程日志（`outbound` 或 `carry`）。一种是独立停车请求失败，另一种是旧版日志中，行驶中断后重新接管前的定位复核有且仅有 1 帧报 `RobotError slow_map_feedback`，其余 2 帧有位姿，并且定位中断记录与最后的行驶断点一致。当前版本会自动重试慢帧，重试耗尽的日志不适用此入口。两种情况都要求日志确认已停稳、控制权已释放，并在现场排除故障。将 `LOG_PATH` 换成原始联测 JSON 文件路径。省略 `--check` 和 `--execute` 可离线核对日志。
 
 ```bash
 exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --resume-drive LOG_PATH --check

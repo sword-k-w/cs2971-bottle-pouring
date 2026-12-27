@@ -281,7 +281,7 @@ def run(args):
     if not drive_resume:
         print("行驶中看门狗超时会请求停车，原控制权下复核通过后将自动续跑。全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
     if drive_resume:
-        print("先前独立停车请求失败。请确认通信故障已排除、停稳后未被移车、左爪仍夹稳原瓶、"
+        print("请确认原故障已排除、独立停车通道可用、定位稳定、停稳后未被移车、左爪仍夹稳原瓶、"
               "当前定位地图为 tray_map_01、内置规划已关闭、余程和转身范围净空，现场有人值守实体急停。")
         if input("确认后将接管、试发停车并复核，通过后立即续行。输入 RESUME，其他输入取消 > ").strip() != "RESUME":
             raise RobotError("取消恢复，未接管")

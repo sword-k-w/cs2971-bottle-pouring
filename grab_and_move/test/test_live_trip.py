@@ -1066,6 +1066,75 @@ class TripTests(TestCase):
         self.assertFalse(r.jobs or r.restarts or self.pick.calls)
         self.openai.assert_not_called()
 
+    def slow_map_checkpoint(self):
+        path = self.drive_checkpoint()
+        log = json.loads(path.read_text())
+        log["error"] = "RobotError 行驶前定位检查失败。1/3 帧无效，首个错误发生在地图位姿校验，RobotError slow_map_feedback"
+        step = log["steps"][-1]
+        del step["trial_error"]  # 复核失败时尚未重新接管
+        stages = load_standard_route("to_tray_2").stages
+        step["stages"] = []
+        for i, stage in enumerate(stages[:3], 1):
+            goal = list(vars(stage.goal).values())
+            step["stages"].append(dict(stage=i, goal=goal, actual=goal))
+        last = step["samples"][-1]
+        last.update(stage=4, pose=[1.24816, -1.09071, .05026], progress_m=1.13027)
+        step["map_interruptions"] = [dict(stage=4, reference=last["pose"], progress_m=last["progress_m"])]
+        pose = [1.27071, -1.08883, .0594]
+        self.rig.p = BaseGoal(*pose)
+        step["precheck"] = dict(samples=[
+            dict(pose=pose), dict(failed_at="地图位姿校验", error="RobotError slow_map_feedback",
+                                 timeout=False, map_unavailable=False, read_ms=204.36), dict(pose=pose)])
+        path.write_text(json.dumps(log))
+        return path
+
+    def test_slow_map_precheck_resumes_only_remaining_drive(self):
+        args = ("carry", "--resume-drive", str(self.slow_map_checkpoint()))
+        self.assertEqual(self.cli(*args, "--check"), 0, self.output.getvalue())
+        r = self.rig
+        self.assertNotIn("control/acquire", r.calls)
+        request = r._request_once
+
+        def stop_ok(path, body, *, timeout_s):
+            reply = request(path, body, timeout_s=timeout_s)
+            return {"ok": True} if path == "stop" else reply
+
+        with patch("builtins.input", return_value="RESUME"), patch.object(r, "_request_once", stop_ok):
+            self.assertEqual(self.cli(*args, "--execute"), 0, self.output.getvalue())
+        drive, = self.log()["steps"]
+        self.assertEqual([s["stage"] for s in drive["stages"]], [4, 5])
+        self.assertTrue(drive["stop_probe_ok"] and drive["stopped"] and drive["released"])
+        self.assertFalse(r.jobs or r.restarts or self.pick.calls)
+
+    def test_slow_map_resume_requires_consistent_fault_and_checkpoint(self):
+        path = self.slow_map_checkpoint()
+        original = path.read_text()
+        for fault in ("other_error", "trial_error", "stop_error", "not_stopped", "not_released",
+                      "mixed", "fast", "different_pose", "no_interruption", "no_ack"):
+            with self.subTest(fault=fault):
+                log = json.loads(original)
+                step = log["steps"][-1]
+                frames = step["precheck"]["samples"]
+                if fault == "other_error":
+                    log["error"] = "RobotError 其他故障"
+                elif fault in ("trial_error", "stop_error"):
+                    step[fault] = "其他故障"
+                elif fault in ("not_stopped", "not_released"):
+                    step[fault[4:]] = False
+                elif fault == "mixed":
+                    frames[0] = dict(error="地图位姿跳变")
+                elif fault == "fast":
+                    frames[1]["read_ms"] = 199.
+                elif fault == "different_pose":
+                    step["map_interruptions"][-1]["reference"][0] += .1
+                elif fault == "no_interruption":
+                    del step["map_interruptions"]
+                else:
+                    del step["samples"][-1]["write_ms"]
+                path.write_text(json.dumps(log))
+                self.assertEqual(self.cli("carry", "--resume-drive", str(path), "--execute"), 1)
+                self.assertFalse(self.rig.calls or self.rig.commands)
+
     def test_manual_drive_rejects_stop_failure(self):
         path = self.drive_checkpoint()
         with patch("builtins.input", return_value="RESUME"):
