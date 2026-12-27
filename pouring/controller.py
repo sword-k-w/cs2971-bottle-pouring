@@ -155,19 +155,7 @@ class PouringController:
                 self.sleep(self.config.settle_s)
                 continue
             elif reading.status == "ok" and reading.volume_ml is not None:
-                current_volume = reading.volume_ml
-                if current_volume + self.config.monotonic_tolerance_ml < last_volume:
-                    abnormal_retries += 1
-                    if abnormal_retries > self.config.max_unreadable_retries:
-                        self._safe_hold()
-                        raise PouringError("volume readings remained non-monotonic")
-                    self.log(
-                        "ignoring non-monotonic reading "
-                        f"{current_volume:.1f} mL after {last_volume:.1f} mL"
-                    )
-                    self.robot.return_upright()
-                    self.sleep(self.config.settle_s)
-                    continue
+                current_volume = max(last_volume, reading.volume_ml)
                 abnormal_retries = 0
                 last_volume = max(last_volume, current_volume)
                 readings.append(current_volume)

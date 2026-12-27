@@ -81,6 +81,8 @@ backend = WallOssVlaBackend(
 
 ```bash
 export WALL_OSS_API_KEY='...'
+export WALL_OSS_MODEL='wall-oss-1.0'  # 可省略，当前默认值即为wall-oss-1.0
+export WALL_OSS_EMBODIMENT='quanta_x1/gripper-g'  # 当前真机为quanta_x1
 ```
 
 只采集真实观测，不调用模型、不运动：
@@ -112,7 +114,51 @@ exp/.venv/bin/python -m pouring.live_cli --arm right pour \
   --start-angle 20 --angle-step 1 --max-angle 35
 ```
 
-`pour`默认从20度短试流，每次增加1度；检测到液流落在量筒外时调用WALL-OSS做不超过3毫米的单帧微调，然后重新试流验证。运动命令只适用于已经人工抓稳并大致移动到量筒上方的空瓶/封盖首测。
+也可以仅按手机相机识别到的量筒示数变化搜索起流角，不启动液流视觉服务或
+WALL-OSS。每次短倾倒后回到实测参考姿态，等待读数；相对首次读数增加至少
+`--volume-delta-ml` 才判定液体已进入量筒。有效读数没有增加时才按
+`--angle-step` 增角；不可读或超量程会有限重读并停止搜索，不会盲目增加角度。
+轻微读数下降按读数波动处理并保留历史最大值。检测到增量后，CLI会继续进入常规定量倾倒控制，目标由
+`--target-ml` 决定。
+
+```bash
+exp/.venv/bin/python -m pouring.live_cli --arm left pour \
+  --color blue --target-ml 20 \
+  --onset-mode volume \
+  --volume-url http://127.0.0.1:8080/read \
+  --start-angle 20 --angle-step 2 --max-angle 35 \
+  --probe-hold 0.5 --probe-settle 2.0 --volume-delta-ml 0.5 \
+  --empty-baseline-zero
+```
+
+`--volume-url`必须是手机读数服务在本机可访问的 `/read` 地址。这个方法只能
+确认量筒示数增加，不能判断液体是否洒在量筒外；若读数更新滞后，应先调大
+`--probe-settle`，不要用更大的角度掩盖延迟。首次真机试验仍须空瓶/封盖、
+人工守急停，并根据现场验证设置安全的最大角度。
+
+空量筒没有可读液面时，若读数服务返回`status=below_range`，或明确返回
+`status=unreadable, reason=meniscus_not_visible`，可加`--empty-baseline-zero`，
+只在起流搜索阶段将其视为0 mL并开始试倾。其他不可读原因不会当作0；一旦
+读数高于0，后续低于量程或液面不可见仍会按读数故障停止。此选项无法区分
+空量筒和少量液体低于量程，因此只在确认量筒为空时启用。
+
+正式定量阶段也会看每次脉冲后的读数增量：若增量不超过
+`--no-change-delta-ml`，下一次脉冲角度增加`--no-change-angle-step`；只有有效
+读数没有可检测变化时才加角。有增长时清除连续无变化的角度偏移。角度不会
+超过`--max-angle`；到上限仍无变化就回正并以`goal_unreached`结束，不会在上限
+重复倾倒。读数不可用会有限重读/暂停，不触发加角。读数下降按波动处理并保留
+历史最大有效值。
+
+正式倾倒默认累计上限为40次，可用`--max-pour-attempts`调整。相邻读数不变或
+下降时，下一次正式脉冲默认增加`0.1°`，可用`--no-change-angle-step`调整。
+
+`pour`默认使用视觉模式：从20度短试流，每次增加1度；检测到液流落在量筒外时调用WALL-OSS做不超过3毫米的单帧微调，然后重新试流验证。`volume`模式完全跳过这段视觉/VLA对准流程。运动命令只适用于已经人工抓稳并大致移动到量筒上方的空瓶/封盖首测。
+
+J6每次目标之间按时间线性采样，并带有起步/收尾减速段；默认目标更新频率为
+20 Hz、相邻目标变化不超过2度。`--motion-time`（默认3秒）同时控制试流、正式
+倾倒和回正的轨迹时长。SDK只提供关节位置目标，没有速度/加速度控制接口，
+因此这是近似匀速的目标轨迹，不代表实测关节速度严格恒定；网络/RPC耗时和
+机器人控制器内部规划仍会影响实际运动。先用空瓶、低角度和急停监护验证。
 
 ## 与统一 controller 的接口
 
@@ -346,6 +392,13 @@ fine = 4 degrees, hold 0.2 s
 ```
 
 实际出液通常存在一个起流临界角。现场应根据瓶口、剩余液量和初始持瓶姿态调整这些参数。
+
+统一真机CLI默认会从`--start-angle`开始短试流，并按`--angle-step`递增直到视觉确认起流；
+`--onset-mode volume`则以手机量筒示数增量作为起流证据。
+检测到的实际起流角会立即刷新正式档位：细档使用起流角，中档为起流角加1度，
+粗档为起流角加2度，三者均受`--max-angle`限制；各档保持时间沿用
+`DEFAULT_PROFILES`，运动时长使用`--motion-time`。因此正式倾倒不会继续使用
+试流前的固定绝对角度。
 
 ## 6. 感知状态处理
 
