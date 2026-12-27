@@ -713,6 +713,7 @@ class LivePickTest(TestCase):
         far = dict(position="right_far", calibration_id="test", tray_grasp_reference=pose(.30),
                    tray_lift_reference=pose(.31), grip_range_rad={"right": [.5, .6]},
                    transfer_reference=pose(.21), retreat_reference=pose(.02),
+                   pick_handoff_reference=dict(left=pose(.26, "left"), right=pose(.27)),
                    receive_pregrasp_reference=dict(left=pose(.22, "left"), right=pose(.23)),
                    receive_closed_reference=dict(left=pose(.24, "left"), right=pose(.25)))
         (directory/"right_near.json").write_text(json.dumps(near))
@@ -733,6 +734,25 @@ class LivePickTest(TestCase):
                 (directory/"right_far.json").write_text(json.dumps({**far, **change}))
                 self.position_cli(directory, "--execute", expected=1)
                 self.assertFalse(any(k in ("gripper", "pose") for k, _ in self.http.calls))
+
+    def test_right_far_pick_uses_one_closed_pair_for_transfer_and_receive(self):
+        directory = self.position_directory()
+        self.side, self.row, self.color = "right", "far", "red"
+        raw = json.loads((DEFAULT_CALIBRATION_DIR / "right_far.json").read_text())
+        raw["calibration_id"] = "test"
+        # 故意令放瓶示范和抓瓶示范不同，验证两者独立。
+        raw["place_handoff_reference"]["right"]["position_m"][0] += .03
+        (directory/"right_far.json").write_text(json.dumps(raw))
+        requests = self.position_cli(directory, "--execute")
+        pair = raw["pick_handoff_reference"]
+        steps = {r["subtask_number"]: r for r in requests if "subtask_number" in r}
+        for data in requests:
+            self.assertNotIn("pick_handoff_reference", data.get("calibration", {}))
+            self.assertNotIn("receive_pregrasp", data)
+        for key in ("position_m", "rpy_deg"):
+            self.assertEqual(steps[5]["right_transfer"]["reference_endpoint"][key], pair["right"][key])
+            self.assertEqual(steps[7]["receive_closed"]["right_hold"][key], pair["right"][key])
+            self.assertEqual(steps[7]["receive_closed"]["left_closed"][key], pair["left"][key])
 
     def test_right_transfer_and_retreat_references_only_guide_their_slot_and_step(self):
         directory = self.position_directory()

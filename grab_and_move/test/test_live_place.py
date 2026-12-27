@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from grab_and_move import GPTPlacePlanner, HeldBottle, PlaceTarget
+from openai import APIConnectionError
+
+from grab_and_move import ConfirmationFree, GPTPlacePlanner, HeldBottle, PlaceTarget
 from grab_and_move.pick_gpt import POSITION_SIDES, BottleDetection, EndPose
 from grab_and_move.pick_plan import PlanError
 from grab_and_move.place import original_target
@@ -129,12 +131,41 @@ class PlaceTest(TestCase):
         for slot, side in POSITION_SIDES.items():
             with self.subTest(slot=slot):
                 self.reset()
+                self.api.chat.completions.create.reset_mock()
                 self.assertEqual(self.cli(slot, "--execute", "--confirmation-mode", "free"), 0)
                 self.assertFalse(self.checks)
+                self.assertEqual(self.api.chat.completions.create.call_count, len(self.moves))
+                self.assertEqual(self.http.pose_count, len(self.moves))
                 self.assertEqual(self.moves[-1]["subtask"]["action"], "tray_retreat")
                 self.assertEqual(self.grips()[-1], (side, 0.))
                 self.assertEqual([b["sides"] for k, b in self.http.calls if k == "joints"][-1], [side])
                 self.assertEqual(self.http.calls[-1][0], "control/release")
+
+    def test_descent_connection_retry_does_not_repeat_motion_or_release_on_failure(self):
+        for failures in (2, 6):
+            with self.subTest(failures=failures):
+                self.reset()
+                attempts = []
+                def disconnect(**request):
+                    data = unpack(request)
+                    if data["subtask"]["action"] == "tray_down" and data["previous_target"] is not None:
+                        attempts.append((data["capture_seq"], self.http.pose_count, self.grips()))
+                        if len(attempts) <= failures:
+                            raise APIConnectionError(request=Mock(headers={}))
+                    return self.model(**request)
+                self.api.chat.completions.create.side_effect = disconnect
+                with patch("grab_and_move.pick_gpt.sleep") as wait:
+                    if failures == 6:
+                        with self.assertRaises(APIConnectionError):
+                            self.place("right_near", confirmation=ConfirmationFree())
+                        self.assertEqual(self.http.grips["right"], .39)
+                        self.assertEqual([k for k, _ in self.http.calls[-2:]], ["stop", "control/release"])
+                    else:
+                        self.place("right_near", confirmation=ConfirmationFree())
+                        self.assertEqual(self.grips()[-2:], [("right", 1.526), ("right", 0.)])
+                self.assertEqual(wait.call_count, min(5, failures))
+                self.assertEqual(attempts, [attempts[0]]*min(6, failures+1))
+                self.assertEqual(self.http.pose_count, len(self.moves))
 
     def test_right_far_waits_for_left_arm_without_resending_or_replanning(self):
         read = self.http.readings
@@ -241,18 +272,27 @@ class PlaceTest(TestCase):
                     tray = next(m for m in self.moves if m["subtask"]["action"] == "above_tray")
                     self.assertEqual(tray["arms"]["left"]["opening_rad"], 0.)
                     self.assertEqual(tray["arms"]["left"]["endpoint"]["position_m"], [0.]*3)
-                    self.assertEqual(actions["receive"]["goal"]["position_m"],
-                                     list(cal["place_receive_pregrasp_reference"]["right"]["position_m"]))
-                    self.assertEqual(actions["receive"]["left_held"]["position_m"],
-                                     list(cal["place_receive_pregrasp_reference"]["left"]["position_m"]))
-                    self.assertEqual(actions["handoff"]["goal"]["position_m"],
-                                     list(cal["receive_closed_reference"]["left"]["position_m"]))
+                    if slot == "right_far":
+                        pair = cal["place_handoff_reference"]
+                        handoff = pair["left"]
+                    else:
+                        self.assertNotIn("place_handoff_reference", cal)
+                        pair = cal["place_receive_pregrasp_reference"]
+                        handoff = cal["receive_closed_reference"]["left"]
+                    for field in ("position_m", "rpy_deg"):
+                        self.assertEqual(actions["receive"]["goal"][field], list(pair["right"][field]))
+                        self.assertEqual(actions["receive"]["left_held"][field], list(pair["left"][field]))
+                        self.assertEqual(actions["handoff"]["goal"][field], list(handoff[field]))
+                    above_key = "place_above_tray_reference" if slot == "right_near" else "right_tray_lift_reference"
                     self.assertEqual(actions["above_tray"]["goal"]["position_m"],
-                                     list(cal["right_tray_lift_reference"]["position_m"]))
+                                     list(cal[above_key]["position_m"]))
+                    self.assertEqual(actions["above_tray"]["goal"]["rpy_deg"], list(cal[above_key]["rpy_deg"]))
                     self.assertEqual(actions["above_tray"]["origin"]["position_m"],
                                      list(cal["right_transfer_reference"]["position_m"]))
                     self.assertNotIn("goal", actions["tray_retreat"])
-                ref = cal.get(side+"_tray_grasp_reference") or cal[side+"_tray_pregrasp_reference"]
+                ref = (cal["place_tray_down_reference"] if slot == "right_near" else
+                       cal.get(side+"_tray_grasp_reference") or cal[side+"_tray_pregrasp_reference"])
+                self.assertEqual(actions["tray_down"]["goal"]["rpy_deg"], list(ref["rpy_deg"]))
                 self.assertEqual(actions["tray_down"]["goal"]["position_m"], list(ref["position_m"]))
                 self.assertEqual(self.http.grips[side], 0.)
                 self.assertEqual(len([m for m in self.moves if m["subtask"]["action"] == "tray_down"]), 2)
@@ -317,7 +357,7 @@ class PlaceTest(TestCase):
         self.http.empty_close_rad = center
         self.place("right_near")
         down = next(m for m in self.moves if m["subtask"]["action"] == "tray_down")
-        self.assertEqual(down["reference"]["goal"]["position_m"], list(near["right_tray_grasp_reference"]["position_m"]))
+        self.assertEqual(down["reference"]["goal"]["position_m"], list(near["place_tray_down_reference"]["position_m"]))
 
     def test_mouth_range_validation_and_legacy_tolerance(self):
         common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
@@ -595,6 +635,10 @@ class PlaceTest(TestCase):
 
     def test_old_calibration_falls_back_to_closed_pair(self):
         cal = calibration("right_far")
+        del cal["place_handoff_reference"]
+        legacy = references(cal, PlaceTarget("blue", "right_far"))
+        self.assertEqual(legacy["handoff"]["goal"], cal["receive_closed_reference"]["left"])
+        self.assertEqual(legacy["receive"]["goal"], cal["place_receive_pregrasp_reference"]["right"])
         del cal["place_receive_pregrasp_reference"]
         ref = references(cal, PlaceTarget("blue", "right_far"))
         self.assertEqual(ref["receive"]["goal"], cal["receive_closed_reference"]["right"])
@@ -624,8 +668,38 @@ class PlaceTest(TestCase):
                 self.assertEqual(self.grips()[-1], ("left", 1.526))
                 self.assertFalse(any(k == "joints" for k, _ in self.http.calls))
 
-    def test_early_final_or_nonvertical_descent_stops(self):
-        for dx, dz in ((0., -.02), (.03, -.10), (0., -.11)):
+    def test_table_contact_at_89_07_mm_goes_to_release_check_without_extra_descent(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                self.reset()
+                send = self.http._call
+                def contact(path, body=None, **kwargs):
+                    result = send(path, body, **kwargs)
+                    if (path == "pose" and self.moves[-1]["subtask"]["action"] == "table_down"
+                            and self.moves[-1]["previous_target"] is not None):
+                        p = self.http.positions["left"]
+                        x, y, z = self.moves[-1]["subtask_start"]["position_m"]
+                        self.http.positions["left"] = EndPose(p.frame, (x+.00072, y, z-.08907), p.rpy_deg)
+                    return result
+                self.http._call = contact
+                if supported:
+                    self.place("left_far")
+                    self.assertEqual(self.grips()[0], ("left", 1.526))
+                else:
+                    self.deny = "release"
+                    with self.assertRaisesRegex(RobotError, "release"):
+                        self.place("left_far")
+                    self.assertFalse(self.grips())
+                downs = [m for m in self.moves if m["subtask"]["action"] == "table_down"]
+                self.assertEqual(len(downs), 2)
+                release = next(c for c in self.checks if c["checkpoint"] == "release")
+                self.assertIn("桌面", release["requirement"])
+                self.assertGreater(release["capture_seq"], downs[-1]["capture_seq"])
+                self.assertAlmostEqual(downs[0]["subtask_start"]["position_m"][2]
+                                       - release["endpoints"]["left"]["position_m"][2], .08907)
+
+    def test_nonvertical_or_excessive_descent_stops(self):
+        for dx, dz in ((.03, -.10), (0., -.11)):
             self.reset()
             def wrong(**request):
                 data = unpack(request)
@@ -642,6 +716,11 @@ class PlaceTest(TestCase):
 
     def test_invalid_calibration_and_initial_grip(self):
         cal = calibration("right_near")
+        del cal["place_above_tray_reference"]
+        del cal["place_tray_down_reference"]
+        legacy = references(cal, PlaceTarget("red", "right_near"))
+        self.assertEqual(legacy["above_tray"]["goal"], cal["right_tray_lift_reference"])
+        self.assertEqual(legacy["tray_down"]["goal"], cal["right_tray_grasp_reference"])
         del cal["right_tray_lift_reference"]
         with self.assertRaisesRegex(PlanError, "缺少"):
             references(cal, PlaceTarget("red", "right_near"))

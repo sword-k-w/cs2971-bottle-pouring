@@ -137,8 +137,9 @@ def _position_data(directory, common, position):
     else:
         allowed.update(("tray_lift_reference", *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
-        allowed.add("handoff_from")
+        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference"))
     if position == "right_far":
+        allowed.update(("pick_handoff_reference", "place_handoff_reference"))
         allowed.update(("place_mouth_reference", "place_mouth_above_reference", "place_mouth_retreat_reference"))
     require(not (raw.keys() - allowed), f"{path} 包含未支持的瓶位字段 {sorted(raw.keys() - allowed)}")
     return raw
@@ -180,6 +181,9 @@ def position_calibration(directory, common, position):
                 "transfer_reference", "retreat_reference"):
         if raw.get(key) is not None:
             cal[arm+"_"+key] = reference_pose(raw[key])
+    for key in ("place_above_tray_reference", "place_tray_down_reference"):
+        if raw.get(key) is not None:
+            cal[key] = reference_pose(raw[key])
     if "place_mouth_reference" in raw:
         mouth = raw["place_mouth_reference"]
         pose = reference_pose(mouth)
@@ -201,7 +205,8 @@ def position_calibration(directory, common, position):
         if key in raw:
             require("place_mouth_reference" in raw, f"{key} 缺少对应的右远瓶口落盘参考")
             cal[key] = reference_pose(raw[key])
-    for key in ("receive_pregrasp_reference", "receive_closed_reference", *PLACE_RECEIVE_REFS):
+    for key in ("receive_pregrasp_reference", "receive_closed_reference",
+                "pick_handoff_reference", "place_handoff_reference", *PLACE_RECEIVE_REFS):
         receive = raw.get(key)
         if receive is not None:
             require(isinstance(receive, dict) and set(receive) == set(SIDES), f"{key} 需要同一时刻的左右臂位姿")

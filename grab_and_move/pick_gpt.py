@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 import struct
+from time import monotonic, sleep
 from typing import get_args
 import zlib
 
@@ -14,6 +15,18 @@ from robot.types import Arm, Vector3
 
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M, TcpPose
 from .pick_plan import PlanError
+
+
+API_RETRY_DELAYS_S = (.2, .4, .8, 1., 1.)
+
+
+def _is_api_connection_error(exc: Exception) -> bool:
+    # 离线调用可以注入独立客户端，只有请求抛错时才需要 SDK 的异常类型。
+    try:
+        from openai import APIConnectionError
+    except ImportError:
+        return False
+    return isinstance(APIConnectionError, type) and isinstance(exc, APIConnectionError)
 
 
 VIEWS = {
@@ -422,11 +435,20 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     transfer_ref = calibration.pop("right_transfer_reference", None)
     calibration.pop("place_receive_pregrasp_reference", None)
     calibration.pop("place_receive_closed_reference", None)
+    calibration.pop("place_handoff_reference", None)
+    calibration.pop("place_above_tray_reference", None)
+    calibration.pop("place_tray_down_reference", None)
     calibration.pop("place_mouth_reference", None)
     calibration.pop("place_mouth_above_reference", None)
     calibration.pop("place_mouth_retreat_reference", None)
     receive_ref = calibration.pop("receive_pregrasp_reference", None)
     receive_closed = calibration.pop("receive_closed_reference", None)
+    pick_handoff = calibration.pop("pick_handoff_reference", None)
+    if detection.position == "right_far" and pick_handoff is not None:
+        # 同帧双爪闭合示范用于送瓶和接瓶，不混入旧交接点的张爪示范。
+        transfer_ref = pick_handoff["right"]
+        receive_ref = None
+        receive_closed = pick_handoff
     retreat_ref = calibration.pop("right_retreat_reference", None)
     ref = calibration.pop("left_tray_grasp_reference", None)
     above_ref = calibration.pop("left_table_above_reference", None)
@@ -673,8 +695,36 @@ class GPTPickPlanner:
     client: object
     model: str
 
+    def _completion(self, request):
+        """仅重试同一帧的模型请求。每次调用独立计数，不重启规划或机器人动作。"""
+        timeout = getattr(self.client, "timeout", None)
+        deadline = monotonic() + timeout if isinstance(timeout, (int, float)) else None
+        for attempt, delay in enumerate((*API_RETRY_DELAYS_S, None)):
+            try:
+                result = self.client.chat.completions.create(**request)
+            except Exception as exc:
+                if not _is_api_connection_error(exc):
+                    raise
+                if delay is None:
+                    print(f"GPT API 连接仍未恢复，已重试 {attempt} 次", flush=True)
+                    raise
+                if deadline is not None and monotonic() + delay >= deadline:
+                    print("GPT API 连接失败，原请求剩余时间不足，停止重试", flush=True)
+                    raise
+                print(f"GPT API 连接失败，{delay:g} 秒后重试 {attempt+1}/{len(API_RETRY_DELAYS_S)}", flush=True)
+                sleep(delay)
+                if deadline is not None:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise
+                    request = dict(request, timeout=remaining)
+                continue
+            if attempt:
+                print("GPT API 连接已恢复，连续重试次数清零", flush=True)
+            return result
+
     def _reply(self, request):
-        result = self.client.chat.completions.create(**request)
+        result = self._completion(request)
         if len(result.choices) != 1 or result.choices[0].finish_reason != "stop":
             raise PlanError("模型回复不完整")
         message = result.choices[0].message
