@@ -1,0 +1,116 @@
+"""Assemble the shared X1 visual route. A site supplies only its pour policy."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from importlib import import_module
+from time import sleep
+from typing import TYPE_CHECKING
+
+from pouring.controller import PourProfile
+from pouring.flow_alignment import FlowAlignmentConfig, FlowHttpClient, read_probe
+from pouring.integration import VolumeAngleSearchConfig
+from pouring.source_level import FixedStartAnglePlanner
+from pouring_api import J6Controller
+from robot.interfaces import ArmRobot
+
+from .adapters.approach import J6Setup, volume_pour
+from .adapters.round_trip import Progress, RoundTrip
+from .adapters.vision import PausedHold, Vision
+from .interfaces import PourExecutor
+from .live_runner import LiveBindings, LiveConfig
+from .types import Color, PourReady, Task
+
+if TYPE_CHECKING:
+    from grab_and_move.pivot_control import ApproachResult
+
+
+@dataclass(frozen=True)
+class Pulses:
+    """Create one of these per task in the trusted site's build_pulses(task)."""
+
+    bind: Callable[[ArmRobot, PourReady, ApproachResult, J6Controller], PourExecutor]
+    planner: FixedStartAnglePlanner
+    probe: PourProfile
+    search: VolumeAngleSearchConfig
+    verified_warnings: frozenset[str] = frozenset()
+
+
+def pinch_pose(side, joints, lift_m):
+    from exp.grasp.x1_real_kinematics import pinch_pose as forward
+
+    position, rotation = forward(side, joints, lift_m)
+    return tuple(position.tolist()), tuple(rotation.as_quat().tolist())
+
+
+def _no_cartesian_trajectory(side, pose, seed):
+    # Visual moves use the console's guarded IK. Pour pulses use J6.
+    raise ValueError("unsupported_cartesian_trajectory")
+
+
+def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
+    """Reject a nominal incompatibility before acquisition. Always verify the actual hold separately."""
+    from grab_and_move.pivot import J6_POUR_TILT_DEG
+
+    calibration, angle = vision.check(color)
+    progress(f"prepared_pose calibration={calibration} reference_tilt_deg={angle:.2f}")
+    if not 0 <= angle < J6_POUR_TILT_DEG:
+        raise ValueError(f"准备位参考倾角 {angle:.2f}°，须低于预计出液角 {J6_POUR_TILT_DEG:g}°")
+    return calibration
+
+
+def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
+                          build_pulses: Callable[[Task], Pulses]) -> LiveBindings:
+    model = os.environ.get("OPENAI_MODEL", "").strip()
+    if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise ValueError("Missing OPENAI_MODEL or OPENAI_API_KEY")
+    plan = build_pulses(task)
+    if (not isinstance(plan, Pulses) or not callable(plan.bind)
+            or not isinstance(plan.planner, FixedStartAnglePlanner)
+            or not isinstance(plan.probe, PourProfile) or not isinstance(plan.search, VolumeAngleSearchConfig)):
+        raise TypeError("Expected build_pulses(task) to return Pulses with a callable bind")
+    if not plan.verified_warnings <= set(config.adapter.benign_component_faults):
+        raise ValueError("unverified_component_warnings")
+    vision = Vision(None, model, verified_warnings=plan.verified_warnings)
+    calibration = check_preparation(vision, task.color, progress)
+    if config.runtime.calibration_id != calibration:
+        raise ValueError(f"calibration_id mismatch, expected {calibration}")
+    client_factory = import_module("openai").OpenAI
+
+    def with_client(method):
+        def run(devices, arg):
+            with client_factory(timeout=35., max_retries=0) as client:
+                return method(replace(vision, client=client), devices, arg)
+        return run
+
+    trip = RoundTrip(with_client(Vision.pick), with_client(Vision.observe_hold),
+                     with_client(Vision.place), progress)
+    setup = J6Setup(with_client(Vision.approach), plan.bind, plan.verified_warnings)
+
+    def make_pour(settings, report):
+        return volume_pour(settings, report, prepare=setup, planner=plan.planner,
+                           probe=plan.probe, search=plan.search)
+
+    flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
+    limits = FlowAlignmentConfig()
+
+    def confirm_no_flow() -> bool:
+        # /read buffers the last detected stream until a new probe starts.
+        # Open exactly one fresh window after the final pulse has returned.
+        flow.reset()
+        sleep(limits.settle_s)
+        return read_probe(flow, limits).outcome == "no_flow"
+
+    return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
+                                   trip=trip, hold_factory=PausedHold, pour_factory=make_pour, confirm_no_flow=confirm_no_flow)
+
+
+if __name__ == "__main__":
+    # No site imports, credentials, camera reads or network calls.
+    try:
+        check_preparation(Vision(None, "offline"), "blue", print)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print("参考姿态检查通过，现场仍需复核实际持瓶反馈。")

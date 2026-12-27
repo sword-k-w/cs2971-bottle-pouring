@@ -44,7 +44,7 @@ def validate_binding(robot: RobotSession, ready: PourReady, *phases: SessionPhas
 def validate_handoff(
     task: Task, ready: PourReady, robot: RobotSession, previous_observation: str | None,
 ) -> None:
-    # PourReady already checks holding, grip, base, upright and individual dimensions.
+    # PourReady checks the hold, pose kind, base and individual dimensions.
     if ready.robot.mode != robot.mode or ready.robot.session_id != robot.session_id:
         raise ValueError("handoff_session_mismatch")
     if ready.bottle.color != task.color:
@@ -53,7 +53,14 @@ def validate_handoff(
     if not observation.strip() or observation == previous_observation or observation != robot.observation_id:
         raise ValueError("stale_observation")
 
-    # In the mock upright hold the mouth and rim lie on their vertical axes.
+    # The vision adapter has checked the fitted tilted bottle's 3-D envelope
+    # against this rim. A mouth-to-rim XY distance assumes a vertical bottle.
+    if ready.preparation is not None:
+        from grab_and_move.pivot import J6_POUR_TILT_DEG
+
+        if ready.preparation.tilt_deg >= J6_POUR_TILT_DEG:
+            raise ValueError("invalid_j6_preparation")
+        return
     x, y, z = ready.bottle.mouth_xyz_m
     cx, cy, cz = ready.cylinder.rim_xyz_m
     if z <= cz or hypot(x - cx, y - cy) <= ready.bottle.radius_m + ready.cylinder.outer_radius_m:
@@ -64,3 +71,30 @@ def validate_hold(state: PourState) -> None:
     if (state.upright is not True or state.angle_deg != 0.0
             or state.grip_verified is not True or state.base_stopped is not True):
         raise ValueError("unverified_upright_hold")
+
+
+def validate_start(ready: PourReady, state: PourState) -> None:
+    """Only the initial approach may start at the measured J6 preparation."""
+    if ready.preparation is None:
+        validate_hold(state)
+        return
+    from grab_and_move.pivot import J6_POUR_TILT_DEG
+    from pouring.arm_executor import ArmRobotPourExecutor
+
+    if (state.grip_verified is not True or state.base_stopped is not True
+            or state.upright is not ready.robot.upright or not 0 <= state.angle_deg < J6_POUR_TILT_DEG
+            or abs(state.angle_deg - ready.preparation.tilt_deg) > ArmRobotPourExecutor.upright_tolerance_deg):
+        raise ValueError("j6_preparation_changed")
+
+
+def validate_reset_hold(ready: PourReady, state: PourState) -> None:
+    """Allow pre-tilt only for return preparation, never as permission to drive."""
+    if ready.preparation is None:
+        validate_hold(state)
+        return
+    from grab_and_move.pivot import J6_POUR_TILT_DEG
+
+    if (state.grip_verified is not True or state.base_stopped is not True
+            or not 0 <= state.angle_deg < J6_POUR_TILT_DEG
+            or state.upright is not (state.angle_deg == 0.)):
+        raise ValueError("invalid_reset_hold")

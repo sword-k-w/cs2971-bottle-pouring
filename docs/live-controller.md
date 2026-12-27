@@ -1,6 +1,6 @@
 # X1 真机总控入口
 
-`python -m controller.run` 默认使用模拟设备。显式选择 `--mode live` 后，入口使用公共 `X1Runtime`、现场业务模块和 HTTP 液量读数。每次调用只执行一项任务。当前已用假设备验证总控链路，现场运动学、抓取、持瓶监测和归位仍待接入。
+`python -m controller.run` 默认使用模拟设备。显式选择 `--mode live` 后，入口使用公共 `X1Runtime`、现场业务模块和 HTTP 液量读数。每次调用只执行一项任务。视觉抓放、持瓶观测和粗调已在假设备上联调。总控接受现有双臂倾倒准备位。倾倒的角度转换仍待真机接入。倾倒结束后回到粗调参考位，总控检查停流、持瓶和停稳后带预倾交给归位流程，由归位流程接手撤离、回正、返程和原位放瓶，倾倒模块不提供单独的 restore。
 
 ## 1. 离线检查
 
@@ -21,6 +21,21 @@ python -m controller.run --mode live --config controller/live.example.json \
 python -m unittest -v controller.tests.test_live_runner controller.tests.test_live_recovery
 ```
 
+### 往返联调
+
+在仓库根目录运行。默认模拟原瓶位为 `left_near`，也可指定 `left_far`、`right_near` 或 `right_far`。默认使用预设读数，第二条命令显式提供空筒基线、试流读数、静置复读和两次正式倾倒后的读数。
+
+```bash
+python -m controller.run --round-trip --color blue --target-ml 40
+python -m controller.run --round-trip right_far --color green --target-ml 40 \
+  --readings below_range 5 5 25 40
+python -m unittest controller.tests.test_round_trip
+```
+
+[往返示例](../controller/examples/round_trip.py) 在同一台 `MockRobot` 上执行夹爪动作，按两条地图路线的阶段终点移动，使用合成交接观测、零预倾起点和模拟机械臂。试流和补倒使用 `pouring` 的液量策略。日志中的 `picked position` 与 `place position` 应相同。示例不验证视觉抓放、实车跟踪、碰撞净空、预倾撤离或真实出液。
+
+`--round-trip` 仅用于模拟，不能同时使用 `--gpt` 或 `--mode live`。可用 `--volume-url http://<读数主机>:8444/read` 替换 `--readings`，此时读取真实相机桥，机器人动作仍为模拟，液面变化需由外部提供。模拟示例使用 `empty_baseline_zero=True`，现场空筒判据由业务模块配置。
+
 ## 2. 准备本机配置
 
 复制 [live.example.json](../controller/live.example.json) 到 `controller/live.local.json`。本机配置和默认输出路径均已加入 Git 忽略列表。示例中的主机名、端口、标定编号、闭爪开度、关节限位和时间参数需要按现场条件核对。
@@ -30,6 +45,7 @@ python -m unittest -v controller.tests.test_live_runner controller.tests.test_li
 | `server`、`console_port` | X1 SDK 的 `主机:端口` 和控制台 HTTP 端口。控制台默认使用 8088 |
 | `site_module` | 可信的本地 Python 模块名，例如 `local_x1`。实际运行时会执行模块代码 |
 | `volume_url`、`read_timeout_s` | 相机桥的 HTTP `/read` 地址与超时。命令行 `--volume-url`、`--read-timeout-s` 可分别覆盖 |
+| `flow_url` | 停流检查服务的 HTTP `/read` 地址，默认 `http://127.0.0.1:8446/read`，与手机液量 8444 不同。总控在带预倾交接前用它新开一次观测窗口确认 no_flow |
 | `status_interval_s` | 终端与日志的状态采样间隔，示例为 1 秒。读取后台缓存，不增加 SDK 请求 |
 | `settle_s`、`max_attempts` | 回正后等待读数的秒数和最多倾倒次数 |
 | `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
@@ -38,7 +54,7 @@ python -m unittest -v controller.tests.test_live_runner controller.tests.test_li
 
 ## 3. 现场模块接口
 
-现场模块导出 `build_bindings(task, progress)`，每轮创建一次。以下是调用约定，函数名应替换为现场实现。该函数只负责装配，设备连接及控制权由总控管理。业务模块在任务执行阶段才调用 `progress("...")` 上报进度。
+往返任务可直接提供下节的 `build_pulses(task)`。自定义整套流程时，现场模块导出 `build_bindings(task, progress)`，每轮创建一次。以下是调用约定，函数名应替换为现场实现。该函数只负责装配，设备连接及控制权由总控管理。业务模块在任务执行阶段才调用 `progress("...")` 上报进度。
 
 ```python
 from controller.live_runner import LiveBindings
@@ -62,6 +78,55 @@ def build_bindings(task, progress):
 | `reset_factory(devices, ready)` | 返回归位阶段的 `ResetController` |
 
 各工厂签名见 [live 装配](../controller/adapters/live.py)。现场模块缺失或返回的对象不符合约定时，入口会在连接前退出，不会回退到示例工厂。
+
+### 现场往返装配
+
+[总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放沿用原程序的 GPT 检查点，拒绝、超时或反馈异常会停止，真机模式会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶左臂做视觉调整，不能开闭爪或回零。暂停时仅从反馈复核持瓶与直立。
+
+**准备位与回正**　总控沿用 `grab_and_move` 的双臂目标和 `verify_prepared` 到位检查。按参考标定计算，准备位瓶身约倾斜 22.56°。交接时用新图像拟合当前瓶轴，按瓶身三维包络检查量筒净空，再与 SDK 反馈比对。粗调起点须低于组员程序的预计出液角 `J6_POUR_TILT_DEG`（当前 42.5°）。初始倾角写入 `ready.preparation.tilt_deg` 和 `before_pour.angle_deg`。脉冲结束后回到粗调起点，`J6Hold` 复查六关节与夹爪开度。总控确认停流、持瓶和停稳后带预倾从 `pour` 交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停仍按实测瓶轴复核直立，容差 0.5°。
+
+使用带抓放和粗调依赖的 Python 环境运行以下离线检查。第一条加载仓库标定和运动学，检查参考姿态。第二条使用假设备、合成图像与模型回复。整轮测试使用仓库中的准备位关节目标和瓶身标定，模拟转运、倾倒和交接动作，并覆盖停流未确认时禁止交接返程。视觉测试需要 Python 3.11+、Pillow、NumPy、SciPy 和 OpenCV。
+
+```bash
+python -m controller.x1_site
+python -m unittest -v controller.tests.test_vision
+```
+
+现场配置中的 `site_module` 填写可信的倾倒模块名。该模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。可直接复制 [site_pour 模板](../controller/examples/site_pour.py) 填入 `bind`。以下为接口示意，具体策略参数、角度转换和撤离动作由倾倒模块提供。
+
+```python
+from controller.x1_site import Pulses
+
+def build_pulses(task):
+    return Pulses(
+        bind=bind_pulses,
+        planner=new_angle_planner(task),
+        probe=probe_profile,
+        search=search_config,
+    )
+```
+
+`planner`、`probe`、`search` 分别使用 `FixedStartAnglePlanner`、`PourProfile`、`VolumeAngleSearchConfig`。可选的 `verified_warnings` 默认为空，只能明确列出现场已核实且在配置中登记的常驻误报。需设置 `OPENAI_MODEL` 和 `OPENAI_API_KEY`，核对 `runtime.calibration_id` 与公共标定编号一致。视觉位姿动作走控制台逆解，J6 走关节接口，此装配禁用额外的笛卡尔轨迹执行。
+
+配置完成后可用以下命令加载工厂。它会执行可信本地模块的 Python 代码，工厂必须只负责装配。总控不会开始机器人会话、请求模型或读取液量。
+
+```bash
+python -m controller.run --mode live --config controller/live.local.json \
+  --color blue --target-ml 40 --check-bindings
+```
+
+| 现场接口 | 总控调用时机与约定 |
+| --- | --- |
+| `pick(devices, color)` | 抓取阶段调用 `pick_bottle`，返回带当前会话和首帧瓶位的左爪 `HeldBottle`。总控校验后执行移动准备、去程、移动结束和倒液摆姿，等待双臂任务分别成功。 |
+| `observe_hold(devices, held)` | 摆姿后采集新观测，返回 `HoldReport` 或抓取失败原因。使用 `chassis_base_link` 下的瓶口、筒口和本次持瓶的准备位反馈。 |
+| `approach(devices, ready)` | 对 J6 准备位，在试流基线读数前用当前持瓶臂授权调用 `align(..., approach_only=True)`，返回本次 `ApproachResult`。 |
+| `bind_pulses(devices, ready, approach, wrist)` | 总控用粗调结果和 `RuntimeJ6Adapter` 构造带预览限位的 `J6Controller`。现场直接返回绑定同一个 `ready` 的 `PourExecutor`，负责把策略角度和速度转换为可执行动作、等待 Future 和复核反馈。 |
+| `confirm_no_flow()` | 仅初始交接带预倾时调用。总控在倾倒模块返回后新开一次停流观测窗口，只有返回 `True`（no_flow）才从 `pour` 交给 `reset`；未知或仍有流一律停止，不可用达到目标、回到粗调角或历史缓存代替。 |
+| `place(devices, held)` | 归位流程用归位阶段的新授权完成撤离、回正、回程和移动结束，总控再把同一份抓取记录传给 `place_bottle`。放置、撤离和释放核验均完成后返回。 |
+
+所有动作回调同步完成，失败须抛出异常。禁止在总控租约内启动自行接管的 `live_trip`、`live_pivot`、`live_place` 或独立倾倒 CLI。底盘沿用 `move_base` 对地图定位和反馈的要求。若健康状态、运动状态或持物信号未知，不能仅由视觉判断或夹爪开度推断可以行驶。
+
+每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。读数来自总控的同一个 HTTP 客户端。读数不可用时不自动发撤离动作，只有实测仍直立才可按实验规则暂停。恢复后先补读，如需再倒，须重新通过准备位校验和粗调。未通过则停止。
 
 ### 在同一任务中保留原瓶位
 
