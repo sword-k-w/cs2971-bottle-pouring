@@ -82,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round-trip", nargs="?", const="left_near",
                         choices=("left_near", "left_far", "right_near", "right_far"),
                         help="Rehearse both trips with volume onset search (default simulated slot: left_near)")
-    parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
+    parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment",
+                        help="Live visual pick/place confirmation: experiment uses GPT, test skips checkpoints")
     parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
     parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
     parser.add_argument("--check-s", type=float, default=60, help="Idle operator check threshold")
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Missing site_module for FK, IK, grasp, hold and reset")
         if args.check_bindings:
             try:
-                check_bindings(config, task)
+                check_bindings(config, task, scenario=args.scenario)
             except Exception as exc:  # noqa: BLE001 - report local factory failures without starting a session
                 parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
             print("现场模块装配通过，未启动机器人会话。")

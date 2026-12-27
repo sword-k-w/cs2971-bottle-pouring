@@ -1,0 +1,255 @@
+"""Run the staged visual routes against live_trip's in-memory chassis and console."""
+
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import patch
+
+from controller.adapters.live_trip import VisualTravel
+from controller.adapters.vision import Vision
+from grab_and_move import HeldBottle, load_standard_route
+from grab_and_move.console_feedback import CarryMonitor
+from grab_and_move.test import live_pivot
+from grab_and_move.test.test_live_pick import Console
+from grab_and_move.test.test_live_trip import TripRig
+from robot.errors import RobotError, StopUnconfirmed
+from robot.tests.test_x1_runtime import FakeX1, build, make_round
+from robot.tests.test_x1_sdk import build as sdk_build
+
+
+class TripRecoveryTests(TestCase):
+    def setUp(self):
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+        self.pick = Console()
+        self.rig = r = TripRig(self.pick)
+        self.fail_release = False
+        self.events = []
+        self.leases = []
+        self.connection, sdk, _ = sdk_build([], console=self.http)
+        system = sdk.SystemStub(None)
+        system.reply("get_model_type", NS(model_type="EX001"))
+        sdk.SystemStub = lambda channel: system
+        self.fake = FakeX1(make_round())
+        self.fake.round_data["start"]["msg"]["energy"] = dict(has_power_fault=False, is_charging=False)
+        self.connection.read_state = self.fake.read_state
+        for name in ("move_pose", "prepare_pour", "pour_console", "route_execution",
+                     "test.live_round_trip", "test.live_compare", "test.live_trip", "test.route_recovery"):
+            self.enterContext(patch(f"grab_and_move.{name}.monotonic", lambda: r.now))
+            if name != "test.live_compare":
+                self.enterContext(patch(f"grab_and_move.{name}.sleep", r.sleep))
+        chassis = NS(ChassisControllerStub=lambda ch: r, ChassisControlMode=NS(VELOCITY=2),
+                     ChassisVelocity=NS, ChassisControlModeParam=NS)
+        grpc = NS(insecure_channel=lambda *a, **kw: nullcontext())
+        self.enterContext(patch("grab_and_move.test.live_compare.require_sdk", return_value=(grpc, chassis)))
+        self.enterContext(patch("controller.adapters.live_trip.PickHTTP", return_value=self.pick))
+        self.pivot = self.enterContext(patch.object(live_pivot, "precheck", wraps=live_pivot.precheck))
+        readings = self.pick.readings
+
+        def synchronized():
+            status = readings()
+            status.update(job=r.job.copy(), time=r.now, owned=bool(r._token))
+            status["reading_times"] = dict.fromkeys(status["readings"], r.now)
+            for side in ("left", "right"):
+                status["readings"][side + "_joints"]["position"] = r.angles[side]
+            return status
+
+        self.pick.readings = synchronized
+        self.travel = VisualTravel("offline:50051", 8088, Vision(None, "offline"),
+                                   CarryMonitor("left", self.events.append), self.events.append)
+        self.runtime = build(self.connection)
+        self.held = HeldBottle(self.runtime.session_id, "red", "left", None, .533)
+
+    def http(self, path, method, token, body):
+        r = self.rig
+        if path == "control/acquire":
+            self.assertIsNone(r._token)
+            self.leases.append("acquire")
+            r._token = str(len(self.leases))
+            return {"token": r._token}
+        if path in ("control/heartbeat", "stop", "lift", "joints"):
+            self.assertIsNotNone(token, path)
+        self.assertEqual(token, r._token, path)
+        if path == "control/release":
+            self.assertIsNotNone(token)
+            self.leases.append("release")
+            r._token = None
+            if self.fail_release:
+                raise TimeoutError("lost release")
+            return {}
+        return r._request_once(path, body)
+
+    def outbound(self):
+        self.pick.grips["left"] = .533
+        self.travel(self.runtime.grasp(), self.held, "to_tray_2", self.events.append)
+
+    def returning(self):
+        obs = self.runtime.grasp().get_observation(required=(), timeout_s=1.)
+        self.runtime.handoff(arm="left", handoff_id="bottle", observation_id=obs.observation_id)
+        self.travel(self.runtime.reset(), self.held, "return_home", self.events.append)
+
+    def test_map_out_before_pick_and_again_after_lift(self):
+        r = self.rig
+        with self.assertRaises(StopUnconfirmed), self.runtime:
+            r.drop_map = lambda: True
+            self.travel.before_pick(self.runtime.grasp())
+            self.assertEqual(r.restarts, [0])
+            self.assertFalse(r.jobs)
+            r.drop_map = lambda: len(r.jobs) == 3
+            self.outbound()
+            self.assertEqual(r.restarts, [0, 0])
+            self.assertEqual(len(r.jobs), 6)
+            self.pivot.assert_called_once()
+            self.assertTrue(self.runtime.status.lease_active)
+        self.assertEqual(self.leases, ["acquire", "release"] * (len(self.leases)//2))
+
+    def test_resume_both_directions_without_repeating_arm_jobs(self):
+        r = self.rig
+        with self.runtime:
+            r.drop_map = lambda: sum(v > 0 for v, w in r.commands) >= 12
+            self.outbound()
+            start = len(r.commands)
+            r.drop_map = lambda: True  # Return preflight, before lifting.
+            def interrupt_return():
+                r.on_restart = None
+                r.drop_map = lambda: sum(v > 0 for v, w in r.commands[start:]) >= 12
+
+            r.on_restart = interrupt_return
+            self.returning()
+            self.assertEqual(len(r.restarts), 3)
+            self.assertTrue(0 < r.restarts[0] < start < r.restarts[2])
+            self.assertEqual(start, r.restarts[1])
+            self.assertEqual(len(r.jobs), 10)
+            self.assertEqual(self.events.count("prepare_move"), 2)
+            self.assertEqual(self.events.count("finish_move"), 2)
+            self.assertEqual(self.events.count("prepare_pour_pose"), 1)
+            self.assertLess(r.p.distance(load_standard_route("return_home").goal), .02)
+            self.assertTrue(self.runtime.status.lease_active)
+            self.assertEqual(sum("断点复核通过" in msg for msg in self.events), 2)
+            self.runtime.finish()
+
+    def test_unconfirmed_release_never_acquires_or_moves_again(self):
+        self.fail_release = True
+        with self.assertRaisesRegex(TimeoutError, "lost release"), self.runtime:
+            self.outbound()
+        self.assertEqual(self.leases, ["acquire", "release"])
+        self.assertFalse(self.rig.commands or self.rig.jobs)
+
+    def test_grip_lost_during_localization_aborts_before_drive(self):
+        r = self.rig
+        r.drop_map = lambda: True
+        r.on_restart = lambda: self.pick.grips.update(left=.01)
+        with self.assertRaisesRegex(RobotError, "夹持未确认"), self.runtime:
+            self.outbound()
+        self.assertEqual(r.restarts, [0])
+        self.assertFalse(r.commands)
+
+    def test_pose_jump_after_restart_blocks_resume(self):
+        r = self.rig
+        r.drop_map = lambda: sum(v > 0 for v, w in r.commands) >= 12
+        r.on_restart = lambda: setattr(r, "p", load_standard_route("to_tray_2").goal)
+        with self.assertRaisesRegex(RobotError, "起点不符"), self.runtime:
+            self.outbound()
+        self.assertEqual(r.restarts, [len(r.commands)])
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertNotIn("finish_move", self.events)
+
+    def test_recovery_budget_without_progress(self):
+        r = self.rig
+        r.drop_map = lambda: r.mode == 2
+        with self.assertRaisesRegex(RobotError, "定位连续 3 次恢复失败"), self.runtime:
+            self.outbound()
+        self.assertEqual(r.calls.count("sdk_mode"), 8)
+        self.assertFalse(any(v or w for v, w in r.commands))
+        self.assertFalse(r.restarts)
+
+    def test_velocity_ack_lost_never_replays(self):
+        r = self.rig
+        send = r.set_velocity
+
+        def lost(msg, timeout):
+            response = send(msg, timeout)
+            if msg.vel_x or msg.vel_yaw:
+                raise TimeoutError("unknown velocity delivery")
+            return response
+
+        with patch.object(r, "set_velocity", lost), self.assertRaisesRegex(TimeoutError, "velocity"), self.runtime:
+            self.outbound()
+        self.assertEqual(sum(bool(v or w) for v, w in r.commands), 1)
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertFalse(r.restarts)
+
+    def test_stop_while_released_revokes_grant_and_prevents_acquisition(self):
+        with self.assertRaisesRegex(RobotError, "action_interrupted"), self.runtime:
+            with self.travel.checks(self.runtime.grasp()):
+                self.assertFalse(self.runtime.status.lease_active)
+                self.runtime.stop(reason="operator_stop")
+        self.assertEqual(self.leases, ["acquire", "release"])
+        self.assertFalse(self.rig.commands)
+        self.assertEqual(self.runtime.stop_result.reason, "operator_stop")
+
+    def test_read_interruption_stops_and_recovers_without_restart(self):
+        r = self.rig
+        original = r._request_once
+        indexes = []
+
+        def lost(path, body):
+            if (not indexes and r.mode == 2 and path == "status?page=arms"
+                    and sum(v > 0 for v, w in r.commands) >= 12):
+                indexes.append(len(r.commands))
+                raise TimeoutError("arms")
+            return original(path, body)
+
+        with patch.object(r, "_request_once", lost), self.assertRaises(StopUnconfirmed), self.runtime:
+            self.outbound()
+            self.assertEqual(r.commands[indexes[0]], (0., 0.))
+            self.assertFalse(r.restarts)
+            self.assertTrue(any("模式复核通过" in msg for msg in self.events))
+            self.assertIn("finish_move", self.events)
+
+    def test_pivot_opening_drift_is_relative_to_pivot_entry(self):
+        self.pick.grips["left"] = .533
+        self.pick._token = "owned"
+        driver = live_pivot.LiveDriver(self.pick, {}, None, None, self.pick.readings(), frozenset(),
+                                       carry=self.travel.carry)
+        self.pick.grips["left"] = .584
+        with self.assertRaisesRegex(RobotError, "开度异常"):
+            driver._held(self.pick.readings())
+
+    def test_bad_sdk_flags_block_an_otherwise_healthy_console(self):
+        self.fake.round_data["start"]["msg"]["motion"]["is_path_blocked"] = True
+        with self.assertRaisesRegex(RobotError, "unverified_velocity_feedback"), self.runtime:
+            self.outbound()
+        self.assertFalse(self.rig.commands)
+        self.assertNotIn("finish_move", self.events)
+
+    def test_token_lost_after_claim_never_reacquires(self):
+        request = self.connection._console_client
+
+        def lost(path, method, token, body):
+            result = request(path, method, token, body)
+            if len(self.leases) >= 3 and path.startswith("status"):
+                result["mine"] = False
+            return result
+
+        self.connection._console_client = lost
+        with self.assertRaisesRegex(RobotError, "控制权已丢失"), self.runtime:
+            self.outbound()
+        self.assertEqual(self.leases.count("acquire"), 2)
+        self.assertFalse(self.rig.commands or self.rig.jobs)
+
+    def test_start_localization_ack_lost_does_not_replay(self):
+        request = self.connection._console_client
+        self.rig.drop_map = lambda: True
+
+        def lost(path, method, token, body):
+            result = request(path, method, token, body)
+            if path == "rpc" and body["key"] == "Navigation/StartLocalization":
+                raise TimeoutError("lost")
+            return result
+
+        self.connection._console_client = lost
+        with self.assertRaisesRegex(RobotError, "启动应答缺失"), self.runtime:
+            self.outbound()
+        self.assertEqual(self.rig.restarts, [0])
+        self.assertFalse(self.rig.commands)

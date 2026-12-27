@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import TIMEOUT_MAX
 from urllib.parse import urlsplit
 
+from robot.feedback import RobotFeedback
 from robot.supervision import SupervisionLimits, SupervisionPolicy
 from robot.x1_offline import AdapterLimits, PinchPose
 from robot.x1_runtime import InverseKinematics, X1Runtime, X1RuntimeConfig
@@ -29,7 +30,7 @@ from .interfaces import VolumeReader
 from .live_status import LiveOutput, ReportingReader
 from .monitor import monitor_progress
 from .records import result_record, stop_record
-from .state_machine import Operator, TaskLog, TaskResult
+from .state_machine import Operator, TaskLog, TaskResult, TaskState
 from .types import Scenario, Task
 
 
@@ -44,21 +45,23 @@ class LiveBindings:
     reset_factory: ResetFactory
     pour_factory: PourFactory | None = None
     confirm_no_flow: Callable[[], bool] | None = None
+    check_load: Callable[[RobotFeedback], None] | None = None
 
     @classmethod
     def round_trip(cls, *, pinch_pose: PinchPose, ik: InverseKinematics, trip: RoundTrip,
                    hold_factory: HoldFactory, pour_factory: PourFactory,
-                   confirm_no_flow: Callable[[], bool] | None = None) -> LiveBindings:
+                   confirm_no_flow: Callable[[], bool] | None = None,
+                   check_load: Callable[[RobotFeedback], None] | None = None) -> LiveBindings:
         """Require an explicit pour implementation for the two-tray assembly."""
         if not callable(pour_factory):
             raise TypeError("Missing round trip pour_factory")
         transfer = trip.transfer()
         return cls(pinch_pose, ik, transfer.grasp_factory, hold_factory,
-                   transfer.reset_factory, pour_factory, confirm_no_flow)
+                   transfer.reset_factory, pour_factory, confirm_no_flow, check_load)
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if name in ("pour_factory", "confirm_no_flow") and value is None:
+            if name in ("pour_factory", "confirm_no_flow", "check_load") and value is None:
                 continue
             if not callable(value):
                 raise TypeError(f"Missing callable {name}")
@@ -78,6 +81,7 @@ class LiveConfig:
     supervision: SupervisionLimits
     adapter: AdapterLimits
     flow_url: str = "http://127.0.0.1:8446/read"
+    verified_warnings: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path) -> LiveConfig:
@@ -87,6 +91,8 @@ class LiveConfig:
         for key in ("runtime", "supervision", "adapter"):
             if not isinstance(data.get(key), dict):
                 raise TypeError(f"Missing JSON object {key}")
+        if isinstance(data.get("verified_warnings"), list):
+            data["verified_warnings"] = tuple(data["verified_warnings"])
         adapter = data.pop("adapter")
         for key in ("joint_lower", "joint_upper", "benign_component_faults", "accepted_missing_health"):
             if isinstance(adapter.get(key), list):
@@ -112,6 +118,11 @@ class LiveConfig:
         if self.site_module is not None and (not isinstance(self.site_module, str)
                 or not all(part.isidentifier() for part in self.site_module.split("."))):
             raise ValueError("Invalid site_module")
+        if not isinstance(self.verified_warnings, tuple) or any(
+            not isinstance(key, str) or key not in self.adapter.benign_component_faults
+            for key in self.verified_warnings
+        ):
+            raise ValueError("Invalid verified_warnings")
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("Invalid max_attempts")
         for key in ("status_interval_s", "read_timeout_s", "settle_s"):
@@ -126,7 +137,8 @@ class LiveConfig:
             raise ValueError("Invalid joint or gripper limits")
 
 
-def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None]) -> LiveBindings:
+def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
+              scenario: Scenario) -> LiveBindings:
     module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
@@ -135,18 +147,18 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None]) -
         if hasattr(site, "build_bindings"):
             raise ValueError("Choose either build_pulses or build_bindings")
         from .x1_site import build_visual_bindings
-        return build_visual_bindings(config, task, progress, site.build_pulses)
+        return build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario)
     bindings = site.build_bindings(task, progress)
     if not isinstance(bindings, LiveBindings):
         raise TypeError("Expected build_bindings() to return LiveBindings")
     return bindings
 
 
-def check_bindings(config: LiveConfig, task: Task) -> None:
+def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment") -> None:
     """Load trusted factories without constructing any devices or clients."""
     from pouring.integration import AdaptivePourConfig
 
-    hooks = _bindings(config, task, print)
+    hooks = _bindings(config, task, print, scenario=scenario)
     if hooks.pour_factory:
         settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
                                       retry_read_errors=False)
@@ -162,7 +174,8 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: 
             output = LiveOutput(stream)
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
-                        site_module=config.site_module, measured_only=True, settle_s=config.settle_s,
+                        site_module=config.site_module, verified_warnings=config.verified_warnings,
+                        measured_only=True, settle_s=config.settle_s,
                         max_attempts=config.max_attempts, status_interval_s=config.status_interval_s,
                         supervision=asdict(config.supervision),
                         runtime=asdict(config.runtime), adapter=asdict(config.adapter))
@@ -180,12 +193,21 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
     runtime: X1Runtime | None = None
     result: TaskResult | None = None
     error = None
+
+    def site_progress(message: str) -> None:
+        # The site checks the prepared pose before a task or SDK session exists.
+        if log.state == TaskState.IDLE:
+            output.emit("event", f"[IDLE] {message}", state=TaskState.IDLE.value, progress=message)
+        else:
+            log.progress(message)
+
     try:
-        hooks = _bindings(config, task, log.progress)
+        hooks = _bindings(config, task, site_progress, scenario=scenario)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,
-            supervision_limits=config.supervision, policy=SupervisionPolicy(measured_only=True),
+            supervision_limits=config.supervision,
+            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
             config=config.runtime, reader=ReportingReader(reader, output, task.target_ml),
             settle_s=config.settle_s, max_attempts=config.max_attempts,
             grasp_factory=hooks.grasp_factory, hold_factory=hooks.hold_factory,

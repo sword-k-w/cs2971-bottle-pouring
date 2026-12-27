@@ -11,6 +11,14 @@ from robot.errors import RobotError
 
 
 class ChassisConsole(PourConsole):
+    def report(self, message):
+        print(message, flush=True)
+
+    def authorize_drive(self):
+        """Standalone trials rely on the console lease. A staged runtime also checks its grant."""
+        if not self._token:
+            raise RobotError("底盘未取得控制权")
+
     def rpc(self, key, *, timeout_s=1., **data):
         return self._call("rpc", {"key": key, "data": data}, timeout_s=timeout_s)
 

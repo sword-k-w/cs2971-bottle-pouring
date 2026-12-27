@@ -247,10 +247,52 @@ class VisionTests(unittest.TestCase):
     def test_visual_route_from_team_pose(self):
         self.visual_route(flow_ok=True)
 
+    def test_visual_route_with_locally_verified_warnings(self):
+        self.visual_route(flow_ok=True, warnings=("body", "left_gripper", "right_gripper"))
+
+    def test_unverified_warning_blocks_pick_before_model_or_motion(self):
+        readings = self.http.readings
+
+        def warning():
+            status = readings()
+            status["readings"]["health"]["safety"]["component_health"]["body"] = "error"
+            return status
+
+        with patch.object(self.http, "readings", side_effect=warning), self.assertRaisesRegex(
+            RobotError, "未经核实的组件告警"
+        ), self.runtime:
+            self.vision.pick(self.runtime.grasp(), "red")
+        self.client.chat.completions.create.assert_not_called()
+        self.assertFalse(self.http.calls)
+
+    def test_trip_sampling_rejects_missing_signal_after_console_contact(self):
+        from grab_and_move.console_feedback import CarryMonitor
+        from robot.supervision import SupervisionPolicy
+
+        carry = CarryMonitor("left")
+        runtime, _ = build(self.fake, policy=SupervisionPolicy(measured_only=True, check_load=carry.supervise))
+        self.http.grips["left"] = .543
+        status = self.http.readings()
+        status["readings"]["health"]["execution"]["is_holding_object"] = True
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"), runtime:
+            self.fake.set_gripper("left", .543, 1)
+            carry.start(status)
+            runtime.grasp().get_state(timeout_s=1)
+
+    def test_formal_route_skips_pick_and_place_reviews(self):
+        with patch("grab_and_move.test.pick_console.LivePick.review",
+                   side_effect=AssertionError("unexpected GPT confirmation")) as review:
+            self.visual_route(flow_ok=True, scenario="test",
+                              warnings=("body", "left_gripper", "right_gripper"))
+        review.assert_not_called()
+
+    def test_formal_route_still_requires_no_flow(self):
+        self.visual_route(flow_ok=False, scenario="test")
+
     def test_visual_route_unverified_flow_blocks_return(self):
         self.visual_route(flow_ok=False)
 
-    def visual_route(self, flow_ok):
+    def visual_route(self, flow_ok, warnings=(), scenario="experiment"):
         from contextlib import nullcontext
 
         from controller.adapters.round_trip import RoundTrip
@@ -266,6 +308,7 @@ class VisionTests(unittest.TestCase):
         from pouring.integration import VolumeAngleSearchConfig
         from pouring.source_level import FixedStartAnglePlanner
         from robot.errors import StopUnconfirmed
+        from robot.supervision import SupervisionPolicy
 
         task = Task("red", 40.)
         self.configure_pick()
@@ -273,7 +316,19 @@ class VisionTests(unittest.TestCase):
         place.reset()
         common = self.vision._common()
         site = LiveConfig.load(EXAMPLE)
-        site = replace(site, runtime=replace(site.runtime, calibration_id=common["id"]))
+        site = replace(site, runtime=replace(site.runtime, calibration_id=common["id"]),
+                       verified_warnings=warnings)
+        if warnings:
+            request = self.sdk._console_client
+
+            def with_warnings(*args, **kwargs):
+                response = request(*args, **kwargs)
+                if "readings" in response:
+                    components = response["readings"]["health"]["safety"]["component_health"]
+                    components.update(dict.fromkeys(warnings, "error"))
+                return response
+
+            self.sdk._console_client = with_warnings
         q = pivot.POUR_POSE_DEG["left"]
         bottle = pivot.Reference.load(pivot.DEFAULT_REFERENCE, common).bottle
         preview = pivot.preview_j6(pivot.ARM, bottle, q)
@@ -288,9 +343,11 @@ class VisionTests(unittest.TestCase):
                 self.client.chat.completions.create.side_effect = place.model
                 return
             scene = self.prepared_scene(bottle)
-            scene.http.grips["left"] = held.opening_rad
+            # Grip settles after pickup. A change > .04 is valid during ordinary transport.
+            current_opening = held.opening_rad + .07
+            scene.http.grips["left"] = current_opening
             self.fake.set_joints("left", tuple(scene.http.q.tolist()))
-            self.fake.set_gripper("left", held.opening_rad, 1)
+            self.fake.set_gripper("left", current_opening, 1)
 
             def respond(**request):
                 data = pivot.unpack(request)
@@ -319,15 +376,16 @@ class VisionTests(unittest.TestCase):
         load = self.enterContext(patch("controller.x1_site.import_module"))
         load.return_value.OpenAI.return_value = nullcontext(self.client)
         self.enterContext(patch("controller.x1_site.RoundTrip",
-                                side_effect=lambda *args: RoundTrip(*args, transport=transport)))
-        hooks = build_visual_bindings(site, task, print, lambda task: plan)
+                                side_effect=lambda *args, **kw: RoundTrip(*args, transport=transport)))
+        messages = []
+        hooks = build_visual_bindings(site, task, messages.append, lambda task: plan, scenario=scenario)
         confirm = Mock(return_value=flow_ok)
         runtime, controller = build(
-            self.fake, reader=DemoReader(samples(task)), pinch_pose=hooks.pinch_pose, ik=hooks.ik,
+            self.fake, reader=DemoReader(samples(task)), pinch_pose=hooks.pinch_pose, ik=hooks.ik, scenario=scenario,
             adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526),
             grasp_factory=hooks.grasp_factory, reset_factory=hooks.reset_factory,
             hold_factory=hooks.hold_factory, pour_factory=hooks.pour_factory,
-            confirm_no_flow=confirm,
+            confirm_no_flow=confirm, policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
         )
         # The fixture console does not confirm a stop left behind by a failed
         # pour handoff, so the session exit reports it instead.
@@ -335,6 +393,7 @@ class VisionTests(unittest.TestCase):
         with exit_check, runtime:
             result = controller.run(task, initial_volume_ml=0.)
         self.assertIsNotNone(result.before_pour, result.error)
+        self.assertEqual(sum("持物标志未知（UNKNOWN）" in msg for msg in messages), 1)
         self.assertFalse(result.ready.robot.upright)
         self.assertAlmostEqual(result.before_pour.angle_deg, result.ready.preparation.tilt_deg)
         self.assertAlmostEqual(result.before_pour.angle_deg, 22.56, places=2)
@@ -357,7 +416,8 @@ class VisionTests(unittest.TestCase):
         self.assertEqual([route for route, _ in routes], ["to_tray_2", "return_home"])
         self.assertIs(routes[0][1], routes[1][1])
         self.assertEqual(routes[0][1].initial_detection.position, "right_near")
-        self.assertTrue(place.checks)
+        self.assertTrue(place.moves)
+        self.assertEqual(bool(place.checks), scenario == "experiment")
         self.assertEqual(pulse.tilt_to.call_count, 2)
         self.assertEqual(self.fake.calls.count("acquire"), 1)
         self.assertEqual(self.fake.calls.count("release"), 1)

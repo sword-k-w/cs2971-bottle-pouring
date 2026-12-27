@@ -12,12 +12,13 @@ from uuid import uuid4
 
 from grab_and_move import (
     AutomaticConfirmation,
+    ConfirmationFree,
     GPTPlacePlanner,
     HeldBottle,
     pick_bottle,
     place_bottle,
 )
-from grab_and_move.console_feedback import SITE_WARNINGS, holding_opening
+from grab_and_move.console_feedback import SITE_WARNINGS, CarryMonitor, holding_opening
 from grab_and_move.pick_gpt import POSITION_SIDES, gpt_pose_planner
 from grab_and_move.place import original_target
 from grab_and_move.place_gpt import references
@@ -119,6 +120,8 @@ class Vision:
     model: str
     directory: Path = DEFAULT_CALIBRATION_DIR
     verified_warnings: frozenset[str] = frozenset()
+    confirmation_free: bool = False
+    carry: CarryMonitor | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or not self.verified_warnings <= SITE_WARNINGS:
@@ -147,8 +150,12 @@ class Vision:
     @contextmanager
     def _trial(self, devices, color, cal, planner, *, placing=False):
         http = SharedVision(devices)
-        confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
-        trial = (LivePlace if placing else LivePick)(http, cal, confirmation=confirmation)
+        if self.confirmation_free:
+            confirmation = ConfirmationFree()
+        else:
+            confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
+        trial = (LivePlace(http, cal, confirmation=confirmation, carry=self.carry) if placing
+                 else LivePick(http, cal, confirmation=confirmation))
         trial.session_id = devices.session_id
         with http.control():
             status = http.ready(required=REQUIRED)
@@ -161,6 +168,8 @@ class Vision:
             final = http.ready(required=REQUIRED)
             stationary(final, trial.cal, warnings=trial.warnings)
             trial._check_held(final)
+            if not placing and self.carry is not None:
+                self.carry.start(final)
 
     def pick(self, devices: Robot, color: Color) -> HeldBottle:
         require(devices.phase == "grasp", "抓瓶阶段授权无效")
@@ -199,7 +208,9 @@ class Vision:
         stationary(status, cal, warnings=warnings)
         verify_prepared(status)
         # Approach only uses SDK joint feedback. No SDK sending capability.
-        with monitored(http, cal, http, None, warnings=warnings) as driver:
+        if self.carry is not None:
+            self.carry.console(status)
+        with monitored(http, cal, http, None, warnings=warnings, carry=self.carry) as driver:
             verify_prepared(driver.anchor)
             head = driver.anchor["readings"]["head"]
             arm = ArmModel(vector(cal["neutral_origin_m"]["left"]), vector(cal["tcp_offset_m"]["left"]),
@@ -235,7 +246,7 @@ class Vision:
             _, joints = driver.measure()
             driver.recheck()
             grip_rad = opening(status, "left")
-            require(abs(grip_rad - held.opening_rad) <= .04, "运输后左爪开度变化")
+            require(holding_opening(grip_rad, "left", status), "运输后左爪开度异常")
         after = devices.get_observation(required=(), timeout_s=1)
         state = after.state
         physical = physical_hold(state, held.session_id, bottle.axis_local)
@@ -321,8 +332,8 @@ class J6Hold:
         validate_binding(StageSession(self.devices), self.ready, "pour")
         state = self.devices.get_state(timeout_s=1)
         pose = self.ready.preparation
-        require(pose is not None and abs(state.grippers["left"].opening_rad - pose.opening_rad) <= .04,
-                "交接后左爪开度变化")
+        require(pose is not None and holding_opening(state.grippers["left"].opening_rad, "left"),
+                "交接后左爪开度异常")
         if self._reference is not None:
             require(max(abs(a-b) for a, b in zip(state.arms["left"].positions_rad, self._reference, strict=True))
                     <= radians(.5), "倾倒结束后未回到粗调起点")

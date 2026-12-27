@@ -91,6 +91,19 @@ class LiveRunnerTests(unittest.TestCase):
             with self.subTest(flow_url=bad), self.assertRaisesRegex(ValueError, "Invalid flow_url"):
                 LiveConfig.load(self.site)
 
+    def test_verified_warnings_require_explicit_adapter_entries(self):
+        from controller.live_runner import LiveConfig
+
+        self.assertEqual(LiveConfig.load(EXAMPLE).verified_warnings, ())
+        for value in ("body", None, ["chassis"], [True]):
+            self.config["verified_warnings"] = value
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                self.invoke("--check-config")
+        self.config["verified_warnings"] = ["body"]
+        self.assertEqual(self.invoke("--check-config"), 0)
+        self.assertEqual(LiveConfig.load(self.site).verified_warnings, ("body",))
+        self.sdk.assert_not_called()
+
     def test_check_bindings_loads_factories_only(self):
         factory = Mock(return_value=Mock())
         self.module.build_bindings.return_value = replace(self.bindings, pour_factory=factory)
@@ -99,6 +112,24 @@ class LiveRunnerTests(unittest.TestCase):
         self.sdk.assert_not_called()
         self.read.assert_not_called()
         self.assertFalse(self.log.exists())
+
+    def test_site_can_report_preparation_before_task_and_progress_during_grasp(self):
+        def build(task, progress):
+            progress("prepared_pose")
+
+            def grasp(devices):
+                progress("pick bottle")
+                return self.bindings.grasp_factory(devices)
+
+            return replace(self.bindings, grasp_factory=grasp)
+
+        self.module.build_bindings.side_effect = build
+        self.assertEqual(self.invoke(), 0, self.stdout.getvalue())
+        rows = self.rows()
+        events = [(row["state"], row["progress"]) for row in rows if row["kind"] == "event"]
+        self.assertEqual(events[:3], [("IDLE", None), ("IDLE", "prepared_pose"), ("INITIALIZING", None)])
+        self.assertIn(("GRASPING", "pick bottle"), events)
+        self.assertTrue(rows[-1]["success"])
 
     def test_pulse_only_module_is_assembled_before_connecting(self):
         self.load.return_value = SimpleNamespace(build_pulses=Mock())
@@ -109,6 +140,14 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertIn("incompatible_pose", self.rows()[-1]["runtime_error"])
         self.sdk.assert_not_called()
         self.read.assert_not_called()
+
+    def test_visual_site_gets_test_scenario_for_preflight_and_live_run(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings) as assemble:
+            self.assertEqual(self.invoke("--scenario", "test", "--check-bindings"), 0)
+            self.sdk.assert_not_called()
+            self.assertEqual(self.invoke("--scenario", "test"), 0, self.stdout.getvalue())
+        self.assertEqual([call.kwargs["scenario"] for call in assemble.call_args_list], ["test", "test"])
 
     def test_invalid_settings_fail_before_site_import(self):
         for changes, extra in (

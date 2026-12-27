@@ -198,11 +198,11 @@ def route_probe(console, base, log, *, auto_localize=False, recovering=False):
             log.setdefault("failed_probes", []).append(log["samples"])
             log["samples"] = []
             if missing_map == 2 and not log.get("localization_restart"):
-                print("持续未收到新位姿，自动启动 tray_map_01 定位。", flush=True)
+                console.report("持续未收到新位姿，自动启动 tray_map_01 定位。")
                 log["localization_restart"] = True
                 start_localization(console, read_pose=base._read)
             else:
-                print(f"恢复 {attempt}/{MAX_RECOVERY_ATTEMPTS}，停稳后重新读取 3 帧。{exc}", flush=True)
+                console.report(f"恢复 {attempt}/{MAX_RECOVERY_ATTEMPTS}，停稳后重新读取 3 帧。{exc}")
             console.stationary()
 
 
@@ -263,6 +263,10 @@ class Guard(VelocityGuard):
         if not self.worker.is_alive():
             raise RobotError("新的速度监测线程未运行，禁止续跑")
         self.rechecking = False
+
+    def check(self):
+        super().check()
+        self.console.authorize_drive()
 
     def _motion(self):
         if monotonic() >= self.next_heartbeat:
@@ -354,8 +358,8 @@ def execute(console, server, log, *, resume=None, auto_localize=False, manual_re
             progress_m=resume.progress_m if resume else 0.)
         events.append(event)
         event["attempt"] = recovery.retry(interruption)
-        print(f"阶段 {index} {label}中断，{interruption}。已停稳并释放控制权，"
-              f"恢复 {event['attempt']}/{MAX_RECOVERY_ATTEMPTS}，复核通过后继续。", flush=True)
+        console.report(f"阶段 {index} {label}中断，{interruption}。已停稳并释放控制权，"
+                       f"恢复 {event['attempt']}/{MAX_RECOVERY_ATTEMPTS}，复核通过后继续。")
 
 
 def _verify_stop_channel(console, log):
@@ -407,6 +411,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
         if auto_localize or manual_resume:
             # 持瓶联测还需要为夹持反馈及停车留出时间。
             base.pose_timeout_s = .10
+        if resume and auto_localize:
+            console.report(f"断点复核通过，续跑阶段 {resume.stage}，进度 {resume.progress_m:.3f} m。")
         log.update(stopped=False, released=False)
         with trial_control(console, log):
             try:
