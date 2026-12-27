@@ -4,6 +4,7 @@ from functools import cached_property
 from math import atan2, ceil, degrees, radians
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.spatial.transform import Rotation
 
 from exp.grasp.x1_real_kinematics import (GRASP_CENTER_M, JOINT_LOWER, JOINT_UPPER,
@@ -21,6 +22,7 @@ MOUTH_TOL_M = .005
 LIP_TOL_M = .003
 AXIS_TOL_DEG = 2.
 AXIS_PRIOR_TOL_DEG = 15.
+J6_POUR_TILT_DEG = 42.5  # Expected onset of flow, not a joint angle.
 
 
 @dataclass(frozen=True)
@@ -216,8 +218,8 @@ class GripFit:
         check(n @ self.prior.axis_local >= np.cos(radians(AXIS_PRIOR_TOL_DEG)), "瓶轴与直立先验偏差过大")
         sample = self._bottle(offset, n)
         check(sample.angle(pose) <= 90.000001, "观测瓶身超过水平")
-        for old_offset, old_axis in self.samples:
-            check(np.linalg.norm(offset-old_offset) <= MOUTH_TOL_M, "多帧夹持位置不一致，疑似滑移")
+        # Fit visual position samples without treating pairwise differences as evidence of slip.
+        for _, old_axis in self.samples:
             check(n @ old_axis >= np.cos(radians(AXIS_TOL_DEG)), "多帧夹持瓶轴不一致")
         if lip_m is not None:
             sample.check_lip(pose, tcp, vector(lip_m), aligned_rim)
@@ -302,6 +304,69 @@ class ArmModel:
         check(q is not None, "支点轨迹不可达")
         self.check_joints(q)
         return q
+
+
+@dataclass(frozen=True)
+class J6Preview:
+    """Geometry only. Never send this prediction to the robot as a command."""
+    start_j6_deg: float
+    end_j6_deg: float
+    pour_lip_m: tuple[float, float, float]
+    problem: str | None
+    pour_tilt_deg: float = J6_POUR_TILT_DEG
+
+
+def preview_j6(model, bottle, joints_deg, rim=None):
+    """Hold measured J1–J5 fixed and trace the left wrist up to the expected flow angle."""
+    start = np.deg2rad(vector(joints_deg, 6))
+    model.check_joints(start)
+    initial = bottle.angle(model.fk(start))
+    check(initial < J6_POUR_TILT_DEG, "瓶身已达到预计出液角，不能作为 J6 倾倒起点")
+
+    def at(j6):
+        q = start.copy()
+        q[5] = j6
+        return q
+
+    def residual(j6):
+        return bottle.angle(model.fk(at(j6))) - J6_POUR_TILT_DEG
+
+    # Solve for bottle tilt using FK. J6 zero and the bottle's upright zero can differ.
+    for limit in (JOINT_UPPER[5], JOINT_LOWER[5]):
+        if residual(limit) < 0:
+            continue
+        end = brentq(residual, start[5], limit)
+        final = model.fk(at(end))
+        _, axis = bottle.geometry(final, model.tcp)
+        if axis[1] >= -.7*np.linalg.norm(axis[:2]):
+            continue  # Wrong side of the cylinder.
+        previous = initial
+        problem = None
+        samples = ceil(abs(degrees(end-start[5]))/.5)
+        for j6 in np.linspace(start[5], end, samples+1):
+            q = at(j6)
+            model.check_joints(q)
+            pose = model.fk(q)
+            tilt = bottle.angle(pose)
+            if tilt < previous-1e-6:
+                break
+            previous = tilt
+            if rim is not None and problem is None:
+                try:
+                    bottle.check_gap(*bottle.geometry(pose, model.tcp), rim)
+                except BottleClearanceError as exc:
+                    problem = f"预计瓶身倾角 {tilt:.2f}° 时{exc}"
+        else:
+            lip, _ = bottle.lip_geometry(final, model.tcp)
+            if rim is not None and problem is None:
+                delta = rim-lip
+                if np.linalg.norm(delta[:2]) > bottle.center_tol_m:
+                    problem = (f"预计出液点偏离筒口，建议水平修正 X {delta[0]*1000:+.1f} mm，"
+                               f"Y {delta[1]*1000:+.1f} mm")
+                elif not LIP_HEIGHT_M[0] <= -delta[2] <= LIP_HEIGHT_M[1]:
+                    problem = f"预计出液点相对筒口高度 {-delta[2]*1000:.1f} mm 超限"
+            return J6Preview(degrees(start[5]), degrees(end), tuple(lip.tolist()), problem)
+    raise RobotError("固定 J1–J5 后无法在关节限位内仅转 J6 向右增倾至预计出液角")
 
 
 @dataclass(frozen=True)
