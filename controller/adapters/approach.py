@@ -44,8 +44,8 @@ class J6Setup:
 
     def __call__(self, devices: ArmRobot, ready: PourReady) -> PourExecutor:
         validate_binding(StageSession(devices), ready, "pour")
-        if ready.arm != "left" or devices.mode != "live":
-            raise ValueError("expected_live_left_hold")
+        if devices.mode != "live":
+            raise ValueError("expected_live_hold")
         result = self.approach(devices, ready)
         validate_binding(StageSession(devices), ready, "pour")
         if result is None or result.preview.problem:

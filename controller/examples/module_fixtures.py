@@ -6,7 +6,7 @@ from uuid import uuid4
 from robot.fixtures import sample_feedback
 from robot.interfaces import ArmRobot, Robot
 from robot.mock import MockRobot
-from robot.types import ActionContext
+from robot.types import ActionContext, Arm
 
 from controller.adapters.grasp import GraspAdapter
 from controller.adapters.stage import StageSession
@@ -38,15 +38,16 @@ class HeldBottle:
     """Fixed post-grasp fixture. No planner, model or physical grasp is required."""
 
     devices: Robot
+    arm: Arm = "left"
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport:
         before = self.devices.get_observation(required=(), timeout_s=1)
         after = self.devices.get_observation(required=("head_rgb", "head_depth"), timeout_s=1)
         if (robot.mode != "mock" or robot.session_id != after.session_id
-                or after.state.grippers["left"].contact != "CANDIDATE"):
+                or after.state.grippers[self.arm].contact != "CANDIDATE"):
             raise ValueError("missing_mock_hold")
         return sample_hold_report(after.session_id, color, uuid4().hex,
-                                  before.observation_id, after.observation_id)
+                                  before.observation_id, after.observation_id, self.arm)
 
 
 def prepare_pour(task: Task = TASK) -> tuple[MockRobot, ArmRobot, PourReady]:

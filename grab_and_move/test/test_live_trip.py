@@ -73,14 +73,15 @@ class TripRig(RoundTripRig, live.TripConsole):
         result = super()._call(path, body, timeout_s=timeout_s)
         if "readings" in result:
             result["readings"]["health"]["execution"]["is_holding_object"] = self.contact
-            result["readings"]["left_grip"] = dict(position=self.pick.grips["left"])
-            result["reading_times"]["left_grip"] = self.now
+            for arm in ("left", "right"):
+                result["readings"][arm+"_grip"] = dict(position=self.pick.grips[arm])
+                result["reading_times"][arm+"_grip"] = self.now
         return result
 
     def command(self, backend, v, w):
         super().command(backend, v, w)
         if self.drive_opening is not None and (v or w):
-            self.pick.grips["left"] = self.drive_opening
+            self.pick.grips[self.arm] = self.drive_opening
 
 
 class TripTests(TestCase):
@@ -116,8 +117,6 @@ class TripTests(TestCase):
     def model(self, **request):
         data = unpack(request)
         self.assertNotIn("checkpoint", data)
-        if "after_regrasp" in data:
-            return answer(dict(capture_seq=data["capture_seq"], secure=True, middle=True, parallel=True))
         if "target_color" in data:
             color = data["target_color"]
             slot = "right_near" if color == "red" else "left_near"
@@ -128,8 +127,6 @@ class TripTests(TestCase):
             pose["position_m"][2] += .05
         else:
             pose["position_m"][0] += -.04 if data["subtask"]["action"] == "retreat" else .03
-        if data["subtask"]["action"] == "receive":
-            pose["blocked"] = False
         return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **pose))
 
     def cli(self, direction, *options):
@@ -189,18 +186,26 @@ class TripTests(TestCase):
             live.main(["--server", "offline:8088", "--check"])
         self.connect.assert_not_called()
 
+    def test_wrong_position_aborts_before_opening_gripper(self):
+        with patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"):
+            result = self.cli("outbound", "--color", "red", "--position", "left_near", "--execute")
+        self.assertEqual(result, 1)
+        self.assertIn("识别瓶位与指定原瓶位不一致", self.output.getvalue())
+        self.assertFalse(any(key in ("pose", "gripper") for key, _ in self.pick.calls))
+        self.assertFalse(self.rig.jobs or self.rig.commands)
+
     def test_right_outbound_free_then_final_pose(self):
         self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
         log = self.log()
         self.assertTrue(log["ok"])
         self.assertEqual([s["trial"] for s in log["steps"]], ["pick", "prepare", "to_tray_2", "finish", "pour_pose"])
         self.assertEqual(log["steps"][0]["position"], "right_near")
-        self.assertFalse(log["steps"][0]["table_regrasp"])
-        self.assertEqual(log["left_opening_rad"], .42)
+        self.assertTrue(log["steps"][0]["table_regrasp"])
+        self.assertEqual(log["right_opening_rad"], .42)
         self.assertEqual(len(log["steps"][2]["stages"]), 5)
-        self.assertEqual(self.pick.grips, {"left": .42, "right": 0.})
+        self.assertEqual(self.pick.grips, {"left": 1.526, "right": .42})
         self.assertEqual([j.get("target") or j.get("side") or j["sides"][0] for j in self.rig.jobs],
-                         [.5, "right", "left", .4, "left", "right"])
+                         [.5, "right", "left", .4, "right", "left"])
         self.assertEqual(self.rig.height, .4)
         self.assertIsNone(self.rig._token)
 
@@ -238,60 +243,21 @@ class TripTests(TestCase):
         self.assertEqual([s["trial"] for s in self.log()["steps"]],
                          ["pick", "prepare", "to_tray_2", "finish", "pour_pose"])
 
-    def test_unknown_handoff_continues_outbound_and_logs_nulls(self):
-        def model(**request):
-            data = unpack(request)
-            if "after_regrasp" in data:
-                self.assertFalse(data["after_regrasp"])
-                return answer(dict(capture_seq=data["capture_seq"], secure=None, middle=None, parallel=False))
-            return self.model(**request)
-
-        self.client.chat.completions.create.side_effect = model
-        self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
-        steps = self.log()["steps"]
-        self.assertEqual(steps[0]["handoff_quality"], dict(secure=None, middle=None, parallel=False))
-        self.assertFalse(steps[0]["table_regrasp"])
-        self.assertEqual([s["trial"] for s in steps], ["pick", "prepare", "to_tray_2", "finish", "pour_pose"])
-
     def test_right_regrasp_before_single_move_preparation(self):
-        shared = json.loads((live.live_pick.DEFAULT_CALIBRATION_DIR/"common.json").read_text())
-        refs = {k: v for k, v in shared.items() if k.startswith("left_table_")}
-        (self.directory/"common.json").write_text(json.dumps({**CAL, **refs}))
-        actions = []
-        self.pick.closures = iter([.38, .46, .53])
-
-        def model(**request):
-            data = unpack(request)
-            seq = data["capture_seq"]
-            self.assertFalse(self.rig.jobs or self.rig.commands)
-            if "after_regrasp" in data:
-                actions.append("check")
-                return answer(dict(capture_seq=seq, secure=data["after_regrasp"], middle=True, parallel=None))
-            if "checkpoint" in data:
-                self.assertEqual(data["checkpoint"], "handoff_table_support")
-                actions.append("support")
-                return answer(dict(capture_seq=seq, approved=True, checkpoint=data["checkpoint"]))
-            if "handoff_quality" not in data:
-                return self.model(**request)
-            action = data["subtask"]["action"]
-            actions.append(action)
-            pose = data["arms"]["left"]["endpoint"]
-            if action in ("lower", "lift"):
-                pose["position_m"][2] += -.095 if action == "lower" else .10
-            else:
-                pose["position_m"][0] += -.04 if action == "retreat" else .03
-            return answer(dict(capture_seq=seq, blocked=False, is_final_step=True, **pose))
-
-        self.client.chat.completions.create.side_effect = model
+        self.pick.closures = iter([.38, .53])
         self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
         step = self.log()["steps"][0]
-        self.assertEqual(actions, ["check", "stage", "lower", "support", "retreat", "regrasp", "lift", "check"])
-        self.assertEqual((step["position"], step["opening_rad"]), ("right_near", .53))
+        self.assertEqual((step["position"], step["opening_rad"], step["arm"]), ("right_near", .53, "right"))
         self.assertTrue(step["table_regrasp"])
-        self.assertIs(step["handoff_quality"]["secure"], False)
-        self.assertIsNone(step["handoff_quality"]["parallel"])
+        self.assertFalse(any(b["side"] != "right" for k, b in self.pick.calls if k in ("pose", "gripper")))
         self.assertEqual([j.get("target") or j.get("side") or j["sides"][0] for j in self.rig.jobs],
-                         [.5, "right", "left", .4, "left", "right"])
+                         [.5, "right", "left", .4, "right", "left"])
+
+    def test_wrong_position_stops_before_open(self):
+        with patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"):
+            self.assertEqual(self.cli("outbound", "--execute", "--color", "red", "--position", "left_near"), 1)
+        self.assertFalse(any(k in ("pose", "gripper") for k, _ in self.pick.calls))
+        self.assertFalse(self.rig.jobs)
 
     def test_missing_map_check_stays_read_only_execute_starts_before_pick(self):
         r = self.rig
@@ -999,7 +965,7 @@ class TripTests(TestCase):
         r.on_restart = slip
         self.assertEqual(self.outbound("green"), 1)
         self.assertEqual(r.restarts, [len(r.commands)])
-        self.assertIn("左爪开度异常", self.log()["error"])
+        self.assertIn("爪开度异常", self.log()["error"])
         self.assertIsNone(r._token)
 
     def test_repeated_interruptions_are_bounded(self):
@@ -1236,7 +1202,7 @@ class TripTests(TestCase):
         self.pick.grips["left"] = .517
         r.drive_opening = .099
         self.assertEqual(self.cli("carry", "--execute"), 1)
-        self.assertIn("左爪开度异常", self.log()["error"])
+        self.assertIn("爪开度异常", self.log()["error"])
         self.assertEqual(r.commands[-1], (0., 0.))
         self.assertIsNone(r._token)
         self.assertFalse(r.jobs or self.pick.calls)
@@ -1253,6 +1219,15 @@ class TripTests(TestCase):
         self.assertEqual(self.pick.grips["left"], .489)
         self.pick_connect.assert_not_called()
         self.openai.assert_not_called()
+
+    def test_right_return_monitors_only_holding_gripper(self):
+        self.rig.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=1.526, right=.42)
+        self.rig.drive_opening = .41
+        self.rig.contact = True
+        self.assertEqual(self.cli("return", "--arm", "right", "--execute"), 0, self.output.getvalue())
+        self.assertEqual(self.pick.grips, {"left": 1.526, "right": .41})
+        self.assertEqual(self.log()["arm"], "right")
 
     def test_empty_return_via_sdk(self):
         self.rig.p = load_standard_route("return_home").start
@@ -1330,7 +1305,7 @@ class TripTests(TestCase):
     def test_grip_loss_during_drive_stops_before_lowering(self):
         self.rig.drive_opening = .099
         self.assertEqual(self.outbound("red"), 1)
-        self.assertIn("左爪开度异常", self.log()["error"])
+        self.assertIn("爪开度异常", self.log()["error"])
         self.assertEqual(len(self.rig.jobs), 3)
         self.assertEqual(self.rig.commands[-1], (0., 0.))
         self.assertIsNone(self.rig._token)

@@ -57,19 +57,20 @@ class Step:
 
 
 def check_move(model, bottle, view, target, rim, limits, *, approach_only=False):
-    start = view.left
+    start = view.pose
+    check(start.frame == target.frame, "粗调坐标系与持瓶臂不符")
     step = Step.measure(start, target, model.tcp, bottle)
     problem = step.problem(limits)
     if problem:
         raise PosePlanRejected(problem)
     max_tilt = min(90., step.start_tilt_deg + limits.tilt_increase_deg)
-    q = np.deg2rad(view.joints_deg)
+    q = np.deg2rad(view.active_joints)
     model.check_joints(q)
     check_pose(model.fk(q), start, model.tcp)
     interp = Slerp([0., 1.], Rotation.concatenate([rotation(start), rotation(target)]))
     samples = max(5, ceil(max(step.pinch_m, step.endpoint_m)/.002), ceil(step.rotation_deg/.4))
     for t in np.linspace(0., 1., samples+1):
-        pose = make_pose((1-t)*np.array(start.position_m)+t*np.array(target.position_m), interp(t))
+        pose = make_pose((1-t)*np.array(start.position_m)+t*np.array(target.position_m), interp(t), start.frame)
         tilt = bottle.angle(pose)
         if approach_only and tilt >= J6_POUR_TILT_DEG:
             raise PosePlanRejected(f"粗调不得达到预计出液角 {J6_POUR_TILT_DEG}°")
@@ -127,7 +128,7 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
     initial = driver.capture(seq)
     reply = planner.plan(initial, stage="grip")
     driver.recheck()
-    bottle = fit.observe(initial.left, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"])
+    bottle = fit.observe(initial.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"])
     first_rim = previous_rim = None
     stages = (("approach", "j6_ready"),) if approach_only else (("approach", "near"), ("fine", "aligned"))
     for stage, done in stages:
@@ -140,17 +141,17 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             seq += 1
             view = driver.capture(seq)
             if rejected:
-                check_pose(view.left, rejected[0].start, model.tcp, .001, .3)
+                check_pose(view.pose, rejected[0].start, model.tcp, .001, .3)
             preview = None
             if approach_only:
-                check_pose(model.fk(np.deg2rad(view.joints_deg)), view.left, model.tcp)
-                check(bottle.angle(view.left) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
-                preview = preview_j6(model, bottle, view.joints_deg, previous_rim)
+                check_pose(model.fk(np.deg2rad(view.active_joints)), view.pose, model.tcp)
+                check(bottle.angle(view.pose) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
+                preview = preview_j6(model, bottle, view.active_joints, previous_rim)
             reply = planner.plan(view, stage=stage, bottle=bottle, previous_rim=previous_rim, j6_preview=preview,
                                  rejections=tuple(rejected), last_move=last_move)
             driver.recheck()
             observed = vector(reply["rim_m"])
-            bottle = fit.observe(view.left, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
+            bottle = fit.observe(view.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
                                  lip_m=reply["pivot_m"] if stage == "fine" else None,
                                  aligned_rim=observed if reply["action"] == "aligned" else None)
             target = EndPose(reply["frame"], tuple(reply["position_m"]), tuple(reply["rpy_deg"]))
@@ -159,11 +160,11 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             check(np.linalg.norm(observed-first_rim) <= .005, "量筒口估计不稳定")
             previous_rim = observed
             # Check before any retryable rejection, including an invalid first target or a 'near' reply.
-            bottle.check_gap(*bottle.geometry(view.left, model.tcp), observed)
+            bottle.check_gap(*bottle.geometry(view.pose, model.tcp), observed)
             if approach_only:
-                check(bottle.angle(view.left) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
+                check(bottle.angle(view.pose) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
             if reply["action"] == done:
-                check_pose(view.left, target, model.tcp, .001, .2)
+                check_pose(view.pose, target, model.tcp, .001, .2)
                 if not approach_only:
                     break
             else:
@@ -175,11 +176,11 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             try:
                 if reply["action"] == "j6_ready":
                     # Recompute with this frame's new grip fit and rim, not the hint sent to GPT.
-                    result = preview_j6(model, bottle, view.joints_deg, observed)
+                    result = preview_j6(model, bottle, view.active_joints, observed)
                     if result.problem:
                         raise PosePlanRejected(f"J6 起点未通过，{result.problem}")
-                    return ApproachResult(view.left, bottle.angle(view.left), moves, result,
-                                          tuple(observed.tolist()), tuple(view.joints_deg))
+                    return ApproachResult(view.pose, bottle.angle(view.pose), moves, result,
+                                          tuple(observed.tolist()), tuple(view.active_joints))
                 planned = check_move(model, bottle, view, target, observed, limits, approach_only=approach_only)
                 if (distance+planned.pinch_m > limits.total_m+.00001
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):
@@ -188,12 +189,12 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             except PosePlanRejected as exc:
                 check(replans < MAX_REPLANS_PER_STAGE, f"[{stage}] 重规划次数耗尽，未下发。{exc}")
                 replans += 1
-                rejected.append(RejectedPlan(seq, view.left, target, str(exc)))
+                rejected.append(RejectedPlan(seq, view.pose, target, str(exc)))
                 print(f"[{stage}] 未下发，{exc}。重新采图规划 {replans}/{MAX_REPLANS_PER_STAGE}", flush=True)
                 continue
             print(f"[{stage}] 第 {moves+1} 步目标 {target}", flush=True)
             actual, joints = driver.move(target)
-            measured = check_adjustment(model, bottle, view.left, target, actual, joints, observed, stage)
+            measured = check_adjustment(model, bottle, view.pose, target, actual, joints, observed, stage)
             if approach_only:
                 check(measured.end_tilt_deg < J6_POUR_TILT_DEG, "粗调实测已达到预计出液角")
             moves += 1
@@ -202,19 +203,19 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             rotation_deg += max(planned.rotation_deg, measured.rotation_deg)
             check(distance <= limits.total_m+.00001 and rotation_deg <= limits.total_deg+.001,
                   "对准阶段实测累计位移或旋转超限")
-            last_move = dict(capture_seq=seq, motion_sent=True, start=asdict(view.left),
+            last_move = dict(capture_seq=seq, motion_sent=True, start=asdict(view.pose),
                              target=asdict(target), actual=asdict(actual), planned=asdict(planned),
                              measured=asdict(measured), tracking_note=measured.problem(limits))
 
     fresh = driver.capture(seq+1)
-    check_pose(fresh.left, view.left, model.tcp, .001, .3)
+    check_pose(fresh.pose, view.pose, model.tcp, .001, .3)
     reply = planner.plan(fresh, stage="pivot")
     driver.recheck()
     rim = vector(reply["rim_m"])
     check(all(np.linalg.norm(rim-r) <= .005 for r in (first_rim, previous_rim)), "建立支点时量筒位置变化")
-    fit.check_sample(fresh.left, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
+    fit.check_sample(fresh.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
                      lip_m=reply["pivot_m"], aligned_rim=rim)
-    return Pivot.establish(bottle, model.tcp.tolist(), fresh.left,
+    return Pivot.establish(bottle, model.tcp.tolist(), fresh.pose,
                            **{k: reply[k] for k in ("pivot_m", "direction_xy", "rim_m", "mouth_m")})
 
 
@@ -267,7 +268,7 @@ class TiltController:
             path = plan_tilt(self.pivot, self.model, q, angle_deg, speed_deg_s)
             before, current = self.driver.measure()
             check_pose(before, measured, self.model.tcp, .001, .25)
-            check(np.max(abs(np.subtract(q, current))) <= radians(.3), "规划期间左臂移动")
+            check(np.max(abs(np.subtract(q, current))) <= radians(.3), "规划期间持瓶臂移动")
             duration = float(path.times_s[-1])
             elapsed = self._play(path, duration) if duration > 1e-6 else 0.
             actual, joints = self.driver.measure(after_motion=bool(elapsed))

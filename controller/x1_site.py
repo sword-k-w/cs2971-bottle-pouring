@@ -77,7 +77,7 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         raise ValueError("unverified_component_warnings")
     # Adapter exceptions alone never authorize a visual motion.
     verified = plan.verified_warnings.union(config.verified_warnings)
-    carry = CarryMonitor("left", progress)
+    carry = CarryMonitor(None, progress)
     vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test", carry=carry)
     progress(f"scenario={scenario} 抓放确认模式={'free' if vision.confirmation_free else 'automatic'}")
     calibration = check_preparation(vision, task.color, progress)

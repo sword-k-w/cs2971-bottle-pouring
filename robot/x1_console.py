@@ -264,8 +264,8 @@ class X1VisionConsole(_ConsoleJobs):
         if not isinstance(devices, _ArmRobot):
             raise RobotError("requires_x1_stage")
         device: Device | None = None
-        if devices.phase == "pour" and devices._grant.arm == "left":
-            device = "left_arm"
+        if devices.phase == "pour" and devices._grant.arm in ("left", "right"):
+            device = "left_arm" if devices._grant.arm == "left" else "right_arm"
         elif devices.phase not in ("grasp", "reset") or not isinstance(devices, _Robot):
             raise RobotError("invalid_vision_phase")
         super().__init__(devices, timeout_s=timeout_s, device=device)
@@ -286,10 +286,12 @@ class X1VisionConsole(_ConsoleJobs):
             raise RobotError("console_lease_lost")
         return result
 
-    def left_joint_states(self, timeout_s: float) -> Any:
+    def arm_joint_states(self, side: str, timeout_s: float) -> Any:
         self._check()
         budget(timeout_s)
-        reply = self._vision.left_joint_states(min(self._io, timeout_s))
+        if side not in ("left", "right") or self._device not in (None, side+"_arm"):
+            raise RobotError("unauthorized_vision_action")
+        reply = self._vision.arm_joint_states(side, min(self._io, timeout_s))
         self._check()
         return reply
 

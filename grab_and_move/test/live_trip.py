@@ -1,8 +1,7 @@
-"""单向联测。outbound 抓瓶并准备倾倒，carry 左爪已持瓶，仅行驶到托盘 2，return 返回托盘 1。默认离线预览。"""
+"""单向联测。outbound 抓瓶并准备倾倒，carry 原侧夹爪已持瓶，仅行驶到托盘 2，return 返回托盘 1。默认离线预览。"""
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 from http.client import IncompleteRead
@@ -21,6 +20,7 @@ from grab_and_move.pick_gpt import gpt_pose_planner
 from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_compare, live_pick, live_round_trip as trip
 from grab_and_move.test.chassis_console import ChassisConsole
+from grab_and_move.pick_gpt import POSITION_SIDES
 from grab_and_move.test.route_recovery import manual_drive_position, read_drive_checkpoint
 from grab_and_move.test.pick_console import (PickHTTP, SITE_WARNINGS, check_calibration, check_resume,
                                              opening, stationary)
@@ -46,10 +46,11 @@ def retry_feedback(read):
 
 
 class TripConsole(ChassisConsole):
-    """姿态与底盘分段接管，持续检查左爪开度和持物信号。"""
+    """姿态与底盘分段接管，持续检查原侧夹爪开度和持物信号。"""
 
     def __init__(self, server):
         super().__init__(server)
+        self.arm = "left"
         self.baseline = None
         self.resume_opening = None
         self.contact_seen = False
@@ -104,13 +105,15 @@ class TripConsole(ChassisConsole):
             self._checking_stop = False
 
     def start_carry(self, bottle=None):
-        status = self.ready(required=("health", "left_grip"))
-        baseline = opening(status, "left") if bottle is None else bottle.opening_rad
-        if not holding_opening(baseline, "left", status):
-            raise RobotError(f"左爪开度 {baseline} 不满足持瓶移动条件")
+        if bottle is not None:
+            self.arm = bottle.arm
+        status = self.ready(required=("health", self.arm+"_grip"))
+        baseline = opening(status, self.arm) if bottle is None else bottle.opening_rad
+        if not holding_opening(baseline, self.arm, status):
+            raise RobotError(f"{self.arm} 爪开度 {baseline} 不满足持瓶移动条件")
         self.baseline = baseline
         self._check_carry(status)
-        print(f"左爪持瓶初始开度 {baseline:.3f} rad，跨阶段监测开度。", flush=True)
+        print(f"{self.arm} 爪持瓶初始开度 {baseline:.3f} rad，跨阶段监测开度。", flush=True)
         if not self.contact_seen:
             print("整机持物标志未知，无法通过开度识别开度不变的滑脱。", flush=True)
 
@@ -120,11 +123,11 @@ class TripConsole(ChassisConsole):
     def _check_carry(self, status):
         fresh_stamp(status, "health")
         self._contact(status["readings"]["health"]["execution"].get("is_holding_object"))
-        value = opening(status, "left")
-        if not holding_opening(value, "left", status):
-            raise RobotError(f"左爪开度异常 {self.baseline:.3f} → {value:.3f} rad")
+        value = opening(status, self.arm)
+        if not holding_opening(value, self.arm, status):
+            raise RobotError(f"{self.arm} 爪开度异常 {self.baseline:.3f} → {value:.3f} rad")
         if self.resume_opening is not None and abs(value-self.resume_opening) > .04:
-            raise RobotError(f"左爪开度偏离断点 {self.resume_opening:.3f} → {value:.3f} rad")
+            raise RobotError(f"{self.arm} 爪开度偏离断点 {self.resume_opening:.3f} → {value:.3f} rad")
 
     def status(self, *, lift=False):
         fetch = super().status
@@ -176,7 +179,7 @@ def check_pick(http, directory, *, resume=None):
         if status.get("owned") is not False:
             raise RobotError("恢复前须释放控制权")
         check_resume(status, resume, cal)
-        print("四路相机、左爪持瓶断点及原瓶位标定检查通过。", flush=True)
+        print("四路相机、原侧夹爪持瓶断点及原瓶位标定检查通过。", flush=True)
         return cal
     if (status.get("owned") is not False
             or status["readings"]["health"]["execution"].get("is_holding_object") is True):
@@ -188,28 +191,28 @@ def check_pick(http, directory, *, resume=None):
 def pick(console, http, args, cal, step, *, resume=None):
     from openai import OpenAI
 
-    label = "继续左爪持瓶平移" if resume else "抓取"
+    label = "继续原侧夹爪持瓶平移" if resume else "抓取"
     print(f"[1/5] {label} {args.color}，向 {args.model} 发送四路图像，产生 API 费用。", flush=True)
     if resume:
         step.update(resume_job=resume["job"]["id"], position=resume["position"])
     with OpenAI(max_retries=0, timeout=35.) as client:
         bottle = live_pick.run_pick(http, args.color, cal, args.calibration_dir,
                                     gpt_pose_planner(client, args.model), confirmation=ConfirmationFree(),
-                                    resume=resume)
-    if bottle.arm != "left" or bottle.color != args.color or bottle.initial_detection is None:
+                                    resume=resume, expected_position=args.position)
+    if (bottle.color != args.color or bottle.initial_detection is None
+            or bottle.arm != POSITION_SIDES.get(bottle.initial_detection.position)
+            or bottle.arm != bottle.initial_detection.side):
         raise RobotError("抓取结果与目标颜色或持瓶臂不符")
     step.update(color=bottle.color, position=bottle.initial_detection.position, opening_rad=bottle.opening_rad)
-    if bottle.handoff_quality is not None:
-        step.update(handoff_quality=asdict(bottle.handoff_quality),
-                    table_regrasp=bottle.handoff_quality.needs_regrasp)
+    step.update(arm=bottle.arm, table_regrasp=True)
     console.start_carry(bottle)
-    step["pose"] = trip.check_pose(console, held="left", height=cal["lift_m"])
+    step["pose"] = trip.check_pose(console, held=bottle.arm, height=cal["lift_m"])
     step.update(ok=True, duration_s=monotonic()-step["start"])
 
 
 def check_carry_pose(console, *, for_drive=False):
     # 独立启动时没有本次回零任务，按最新实测值核对移动姿态。
-    pose = trip.check_pose(console, held="left", height=.50, for_drive=for_drive)
+    pose = trip.check_pose(console, held=console.arm, height=.50, for_drive=for_drive)
     for side, angles in pose["joints_deg"].items():
         error = max(map(abs, angles))
         if error > trip.JOINT_TOL_DEG:
@@ -222,17 +225,17 @@ def run(args):
     carry = args.direction == "carry"
     steps = {"outbound": trip.OUTBOUND, "carry": trip.CARRY, "return": trip.RETURN}[args.direction]
     route = load_standard_route("return_home" if args.direction == "return" else "to_tray_2")
-    label = "续跑左爪持瓶平移" if args.resume_carry else "抓取"
+    label = "续跑原侧夹爪持瓶平移" if args.resume_carry else "抓取"
     labels = ([f"{label} {args.color}（ConfirmationFree）"] if outbound else []) + [label for _, label in steps]
     print(route.map_name, "sdk", " → ".join(labels))
-    print("回程空爪" if args.empty else "左爪持瓶移动", flush=True)
+    print("回程空爪" if args.empty else "原侧夹爪持瓶移动", flush=True)
     drive_resume = None
     if args.resume_drive:
         console = TripConsole(args.server)
         server = f"{console.host}:50051"
-        drive_resume, console.resume_opening, color = read_drive_checkpoint(args.resume_drive, server)
+        drive_resume, console.resume_opening, color = read_drive_checkpoint(args.resume_drive, server, arm=args.arm)
         stage = route.stages[drive_resume.stage-1]
-        print(f"{server}，瓶色 {color or '未记录'}，左爪记录开度 {console.resume_opening:.3f} rad，"
+        print(f"{server}，瓶色 {color or '未记录'}，原侧夹爪记录开度 {console.resume_opening:.3f} rad，"
               f"断点阶段 {drive_resume.stage}，{stage.kind}，进度 {drive_resume.progress_m:.3f} m。")
         print("只继续底盘行驶，到托盘 2 后停稳。不会抓瓶、升降、调整双臂或松爪。", flush=True)
     if not (args.execute or args.check):
@@ -242,7 +245,8 @@ def run(args):
     if not drive_resume:
         console = TripConsole(args.server)
         server = f"{console.host}:50051"
-    held = None if args.empty else "left"
+    console.arm = args.arm
+    held = None if args.empty else console.arm
     resume = None
     if outbound:
         http = PickHTTP(args.server)
@@ -250,10 +254,12 @@ def run(args):
             resume = json.loads(args.resume_carry.read_text(encoding="utf-8"))
             if (not isinstance(resume, dict) or resume.get("action") != "carry"
                     or resume.get("server") != f"{http.host}:{http.port}" or resume.get("color") != args.color
-                    or resume.get("position") not in ("left_near", "left_far")):
-                raise RobotError("恢复记录的操作、设备、目标颜色或左侧原瓶位不符")
+                    or resume.get("position") not in POSITION_SIDES
+                    or args.position and resume["position"] != args.position):
+                raise RobotError("恢复记录的操作、设备、目标颜色或原瓶位不符")
         cal = check_pick(http, args.calibration_dir, resume=resume)
         if resume:
+            console.arm = POSITION_SIDES[resume["position"]]
             console.start_carry()
         console.stationary(for_drive=args.check)
     elif carry:
@@ -279,7 +285,7 @@ def run(args):
     if not drive_resume:
         print("行驶中看门狗超时会请求停车，原控制权下复核通过后将自动续跑。全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
     if drive_resume:
-        print("请确认原故障已排除、独立停车通道可用、定位稳定、停稳后未被移车、左爪仍夹稳原瓶、"
+        print("请确认原故障已排除、独立停车通道可用、定位稳定、停稳后未被移车、原侧夹爪仍夹稳原瓶、"
               "当前定位地图为 tray_map_01、内置规划已关闭、余程和转身范围净空，现场有人值守实体急停。")
         if input("确认后将接管、试发停车并复核，通过后立即续行。输入 RESUME，其他输入取消 > ").strip() != "RESUME":
             raise RobotError("取消恢复，未接管")
@@ -300,7 +306,10 @@ def run(args):
                 step = dict(trial="pick", confirmation="free", start=monotonic(), ok=False)
                 log["steps"].append(step)
                 pick(console, http, args, cal, step, resume=resume)
-            log["left_opening_rad"] = console.baseline
+                held = console.arm
+            log["arm"] = held
+            if held:
+                log[held+"_opening_rad"] = console.baseline
             trip.run(console, server, log, steps=steps, held=held,
                      auto_localize=drive_resume is None, drive_resume=drive_resume)
             log["ok"] = True
@@ -313,7 +322,7 @@ def run(args):
     if carry:
         print("已到托盘 2，底盘已停稳并释放控制权。保持移动姿态，未操作夹爪。")
     elif outbound:
-        print("已到托盘 2 并完成倾倒姿态准备，仍由左爪持瓶，未倾倒。")
+        print(f"已到托盘 2 并完成倾倒姿态准备，仍由 {held} 爪持瓶，未倾倒。")
     else:
         print("已回到托盘 1 并完成移动结束动作，未操作夹爪。")
 
@@ -329,8 +338,10 @@ def main(argv=None):
     parser.add_argument("direction", nargs="?", choices=("outbound", "carry", "return"), help="仅启动定位时可省略")
     parser.add_argument("--server", help="机器人 HOST、HOST:50051 或 HOST:8088，底盘 SDK 固定使用 50051")
     parser.add_argument("--backend", choices=("sdk",), help="底盘固定通过 SDK 执行")
+    parser.add_argument("--arm", choices=("left", "right"), help="carry / return 的持瓶侧，默认 left")
+    parser.add_argument("--position", choices=POSITION_SIDES, help="去程抓取前核对指定原瓶位")
     parser.add_argument("--color", choices=get_args(Color), help="去程抓取颜色")
-    parser.add_argument("--resume-carry", type=Path, help="去程从左爪已抬升、水平移瓶尚未完成的记录续跑")
+    parser.add_argument("--resume-carry", type=Path, help="去程从原侧夹爪已抬升、水平移瓶尚未完成的记录续跑")
     parser.add_argument("--resume-drive", type=Path, help="carry 从已复核停稳的去程故障日志人工恢复底盘")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
     parser.add_argument("--calibration-dir", type=Path, default=live_pick.DEFAULT_CALIBRATION_DIR)
@@ -359,6 +370,11 @@ def main(argv=None):
         except (Exception, KeyboardInterrupt) as exc:
             print("定位启动或验证中止", describe_error(exc), file=sys.stderr)
             return 130 if isinstance(exc, KeyboardInterrupt) else 1
+    if args.position and args.direction != "outbound":
+        parser.error("--position 仅用于 outbound，carry 和 return 请用 --arm 指定持瓶侧")
+    if args.direction == "outbound" and args.arm:
+        parser.error("outbound 按识别瓶位选择手臂，请用 --position 核对原瓶位")
+    args.arm = args.arm or "left"
     if args.direction == "outbound":
         if args.empty or not args.color:
             parser.error("去程必须指定 --color，不能使用 --empty")
@@ -366,7 +382,7 @@ def main(argv=None):
             parser.error("去程执行需要 OPENAI_API_KEY 及 --model 或 OPENAI_MODEL")
     elif args.direction == "carry":
         if args.empty or args.color:
-            parser.error("carry 仅用于左爪已持瓶、已准备移动的去程，不接受 --empty 或 --color")
+            parser.error("carry 仅用于原侧夹爪已持瓶、已准备移动的去程，不接受 --empty 或 --color")
     elif args.color:
         parser.error("回程不抓瓶，请移除 --color")
     try:

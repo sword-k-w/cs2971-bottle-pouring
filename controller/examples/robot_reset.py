@@ -24,7 +24,7 @@ class ExampleReset:
         arm = self.ready.arm
         pose = state.arms[arm].tcp_pose
         # Synthetic fixture only. The placement surface is assumed at this exact pose.
-        if (arm != "left" or pose.position_m != (0.5, 0.1, 0.92)
+        if (pose.position_m != (0.5, 0.1 if arm == "left" else -0.1, 0.92)
                 or pose.quaternion_xyzw != (0, 0, 0, 1)
                 or state.grippers[arm].contact != "CANDIDATE"
                 or state.base.is_moving is not False or state.base.is_navigating is not False):

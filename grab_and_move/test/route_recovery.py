@@ -139,7 +139,7 @@ def _slow_map_precheck(error, drive):
             and event.get("progress_m") == last["progress_m"])
 
 
-def read_drive_checkpoint(path, server):
+def read_drive_checkpoint(path, server, *, arm="left"):
     """核对原始持瓶去程的停车故障或定位复核慢帧记录，不自动授权恢复。"""
     data = json.loads(path.read_text(encoding="utf-8"))
     route = load_standard_route("to_tray_2")
@@ -156,8 +156,10 @@ def read_drive_checkpoint(path, server):
                    and drive.get("trial_error") == error)
     if drive["map_name"] != route.map_name or not (stop_failed or _slow_map_precheck(error, drive)):
         raise ValueError("仅支持独立停车请求失败或行驶中断后定位复核慢帧的持瓶去程日志")
-    opening = data["left_opening_rad"]
-    if not holding_opening(opening, "left"):
+    if arm != data.get("arm", "left"):
+        raise ValueError("持瓶侧与断点记录不一致")
+    opening = data[arm+"_opening_rad"]
+    if not holding_opening(opening, arm):
         raise ValueError("缺少有效的原始持瓶开度")
     checkpoint = _route_checkpoint(drive, server, route.name)
     last = drive["samples"][-1]

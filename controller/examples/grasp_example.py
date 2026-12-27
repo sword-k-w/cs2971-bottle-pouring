@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
 
+from robot.types import Arm
 from controller.adapters.grasp import GraspAdapter
 from controller.adapters.session import MockSession
 from controller.interfaces import GraspController, GraspFailure, HoldReport, RobotSession
@@ -39,9 +40,9 @@ class DemoGraspBackend:
 
 def sample_hold_report(
     session_id: str, color: Color, hold_request_id: str,
-    hold_observation_id: str, observation_id: str,
+    hold_observation_id: str, observation_id: str, arm: Arm = "left",
 ) -> HoldReport:
-    """Synthetic verified left-arm hold shared by both offline execution paths."""
+    """Synthetic verified single-arm hold shared by both offline execution paths."""
     return {
         "session_id": session_id,
         "hold_request_id": hold_request_id,
@@ -61,7 +62,7 @@ def sample_hold_report(
                 "scene": {
                     "holding": True,
                     "payload": {
-                        "arm": "left", "height": 0.12, "radius": 0.03, "offset": 0.04,
+                        "arm": arm, "height": 0.12, "radius": 0.03, "offset": 0.04,
                         "axis_local": [0.0, 0.0, 1.0], "trial_verified": True,
                     },
                 },
@@ -70,7 +71,7 @@ def sample_hold_report(
         # 此处为合成数据。分阶段后端使用 hold 后同一帧的测量和反馈。
         "measurements": {
             "observation_id": observation_id, "bottle_color": color,
-            "mouth_xyz_m": [0.5, 0.1, 1.0], "rim_xyz_m": [0.5, 0.0, 0.97],
+            "mouth_xyz_m": [0.5, 0.1 if arm == "left" else -0.1, 1.0], "rim_xyz_m": [0.5, 0.0, 0.97],
             "outer_radius_m": 0.02, "grip_verified": True, "upright": True,
         },
     }

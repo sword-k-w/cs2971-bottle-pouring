@@ -32,6 +32,7 @@ from .robot import (
     X2JointConfig,
     X2JointPourer,
     connect_x2robot,
+    pour_direction,
 )
 from .source_level import FixedStartAnglePlanner
 from .standalone_motion import describe_failure
@@ -91,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     pour.add_argument("--flow-url")
     pour.add_argument("--volume-url", required=True)
     pour.add_argument("--joint-index", type=int, default=5)
-    pour.add_argument("--direction", type=int, choices=(-1, 1), default=1)
+    pour.add_argument("--direction", type=int, choices=(-1, 1), help="default -1 for right J6, +1 otherwise")
     pour.add_argument("--start-angle", type=float, default=20.0)
     pour.add_argument("--angle-step", type=float, default=1.0)
     pour.add_argument("--max-angle", type=float, default=35.0)
@@ -219,9 +220,10 @@ def main(argv: list[str] | None = None) -> int:
         gripper = getattr(robot, f"{args.arm}_gripper")
         baseline = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
         session = _LiveSession(ready)
+        direction = pour_direction(args.arm, args.joint_index, args.direction)
         pourer = X2JointPourer(
             robot,
-            X2JointConfig(args.arm, args.joint_index, args.direction),
+            X2JointConfig(args.arm, args.joint_index, direction),
             trajectory_hz=args.trajectory_hz,
             return_motion_s=args.motion_time,
         )

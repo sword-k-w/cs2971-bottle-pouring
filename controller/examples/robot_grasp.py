@@ -40,9 +40,9 @@ class ExampleGrasp:
         request = {"request_id": request_id, "observation_id": before.observation_id, "color": color}
         with model_session(self.model) as sid:
             reply = self.model.request(sid, json.dumps(request), timeout_s=5)
-        if reply != {"request_id": request_id, "arm": "left"}:
+        if reply not in ({"request_id": request_id, "arm": "left"}, {"request_id": request_id, "arm": "right"}):
             return {"error": "invalid_mock_selection"}
-        grip = self.devices.gripper.close("left", context=ctx)
+        grip = self.devices.gripper.close(reply["arm"], context=ctx)
         if grip.status != "SUCCEEDED" or grip.state is None or grip.state.contact != "CANDIDATE":
             return {"error": "mock_close_failed"}
         # The test fixture supplies trial verification and geometry, not the contact signal.
@@ -50,7 +50,7 @@ class ExampleGrasp:
         hold_request_id = uuid4().hex
         after = self.devices.get_observation(required=("head_rgb", "head_depth"), timeout_s=1)
         report = sample_hold_report(robot.session_id, color, hold_request_id,
-                                    hold.observation_id, after.observation_id)
+                                    hold.observation_id, after.observation_id, reply["arm"])
         if self.progress:
             self.progress("grip_verified")
             self.progress("holding_at_cylinder")

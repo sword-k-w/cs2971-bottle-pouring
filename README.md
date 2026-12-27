@@ -53,11 +53,11 @@ python -m unittest discover -s controller/tests -v
 COLOR=red POSITION=right_far ./scripts/live-round-trip
 ```
 
-脚本依次执行抓瓶去程、视觉粗调、左臂倾倒 40 mL、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出，后续返程和放瓶也会跳过。请勿与真机总控同时运行。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。
+脚本依次执行抓瓶去程、视觉粗调、持瓶臂倾倒 40 mL、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出，后续返程和放瓶也会跳过。请勿与真机总控同时运行。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。
 
 | 环境变量 | 用途与默认值 |
 | --- | --- |
-| `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于最后放瓶 |
+| `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于核对首帧瓶位、选择持瓶臂和放回原位。右侧全程由右手操作，暂用左侧镜像参考，尚未真机验证 |
 | `COLOR` | 默认 `red`，也可用 `green`、`blue`、`yellow`，抓、倒、放使用相同颜色 |
 | `ROBOT_IP` | 默认 `192.168.31.125`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
 | `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |

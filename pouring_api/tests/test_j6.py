@@ -199,7 +199,7 @@ class WristTests(ConsoleCase):
         self.assertAlmostEqual(result.actual_deg, 24.)
 
     def test_approach_uses_measured_baseline_and_limits_preview_segment(self):
-        approach = SimpleNamespace(joints_deg=self.start, preview=SimpleNamespace(
+        approach = SimpleNamespace(pose=SimpleNamespace(frame="left_zero"), joints_deg=self.start, preview=SimpleNamespace(
             problem=None, start_j6_deg=32., end_j6_deg=39.))
         self.positions["left"][5] = radians(32.1)
         wrist = J6Controller("offline", approach=approach)
