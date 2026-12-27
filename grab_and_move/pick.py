@@ -44,6 +44,13 @@ class ModeReadConflict(RobotError):
     """控制台场景检查读模式冲突，已核实运动未开始、任务未替换且模式已刷新。"""
 
 
+class ObservationChanged(RobotError):
+    """下发前原观测已失效。本次动作确定未发送，必须先取得新观测。"""
+
+
+MAX_OBSERVATION_RETRIES = 3
+
+
 class ReceiveGapTooSmall(RobotError):
     """左臂已经接近，左爪尚未闭合。只允许回到接瓶规划。"""
 
@@ -120,6 +127,8 @@ def _check_target(current: EndPose, target: EndPose, offset: Vector3, *, rejecti
 
 
 class Planner(Protocol):
+    def review_open(self, color: Color, sample: Snapshot, arm: Arm, requirement: str) -> bool: ...
+
     def inspect_left_grip(self, detection: BottleDetection, sample: Snapshot, *,
                           after_regrasp: bool) -> GripQuality: ...
 
@@ -153,13 +162,13 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
                     failure=None, rejected=None, vertical_lower=False, receive_failed_gap_m=None) -> Snapshot:
-    """抓放共用单个移动子任务。只有明确未下发的目标可以重规划。"""
+    """抓放共用单个移动子任务。废弃失效观测上的计划，已执行动作不重发。"""
     arm = task.arm
     descending = task.action in ("table_down", "tray_down")
     check_tray = task.action in ("grasp", "tray_down", "above_tray", "tray_retreat")
     start, previous = current, None
     rejections = [rejected] if rejected is not None else []
-    mode_retries = 0
+    mode_retries = observation_retries = 0
     for turn in range(max_rounds+1):
         verify(current)
         if task.action == "lift":
@@ -168,7 +177,9 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         elif descending:
             if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
                 break
-        elif previous is not None and not rejections and not mode_retries:
+        # 接近后重采时，不能沿用旧图的末步预测。下降完成后只复核支撑，不能重复下压。
+        elif (previous is not None and not rejections and not mode_retries and not observation_retries
+              and (not current.observation_change or task.action == "lower")):
             result = checker(CheckContext(detection, task, start, current,
                                           previous.target, previous.is_final_step))
             if not devices.confirms_observation(current.observation.observation_id):
@@ -203,6 +214,15 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                 if reason:
                     raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
             console.move_and_wait(arm, target, current)
+        except ObservationChanged as exc:
+            if observation_retries >= MAX_OBSERVATION_RETRIES or turn+1 >= max_rounds:
+                raise PlanError(f"观测持续变化，已达重规划上限，未发送本次目标。{exc}") from exc
+            observation_retries += 1
+            print(f"{exc}。丢弃旧目标，重采四图并重新规划当前步骤 "
+                  f"{observation_retries}/{MAX_OBSERVATION_RETRIES}。", flush=True)
+            # 不把过期计划记为不可达，也不重置抬升起点或推进子任务。
+            current = capture(current)
+            continue
         except ModeReadConflict as exc:
             if mode_retries >= 3 or turn+1 >= max_rounds:
                 raise PlanError(f"控制模式读取冲突，已重试 {mode_retries} 次，停止当前子任务") from exc
@@ -218,7 +238,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                                            target, str(exc)))
             current = capture(current)
             continue
-        mode_retries = 0
+        mode_retries = observation_retries = 0
         rejections.clear()
         current = capture(current)
         if check_tray:
@@ -297,6 +317,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         handoff = None
         receive_failed_gap_m = None
         receive_retries = 0
+        grip_retries = 0
 
         def inspect():
             if holding != {"left"}:
@@ -318,31 +339,64 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                 vertical_lower=handoff is not None and tasks[index].action == "lower",
                 rejected=resume_regrasp if index == first and not retried else None)
 
+        def open_gripper(arm, requirement):
+            nonlocal current
+            for attempt in range(MAX_OBSERVATION_RETRIES+1):
+                verify(current)
+                if arm == "left" and arm in holding and handoff is not None:
+                    if (planner.table_supported(color, current) is not True
+                            or not devices.confirms_observation(current.observation.observation_id)):
+                        raise PlanError("未确认交接后暂放的瓶底已受桌面支撑，禁止松爪")
+                elif current.observation_change:
+                    if (planner.review_open(color, current, arm, requirement) is not True
+                            or not devices.confirms_observation(current.observation.observation_id)):
+                        raise PlanError("重新观测后未能确认张爪条件，保持原夹持")
+                try:
+                    console.grip_and_wait(arm, "open", current)
+                    return
+                except ObservationChanged as exc:
+                    if attempt == MAX_OBSERVATION_RETRIES:
+                        raise PlanError(f"张爪前观测持续变化，已达恢复上限。{exc}") from exc
+                    print(f"{exc}。未发送张爪指令，重采四图核对张爪条件 "
+                          f"{attempt+1}/{MAX_OBSERVATION_RETRIES}。", flush=True)
+                    current = capture(current)
+
         index = first
         while index < len(tasks):
             task = tasks[index]
             arm = task.arm
-            if task.action in ("open", "close", "close_empty"):
+            if task.action == "open":
+                if arm in holding:
+                    if arm == "right" and "left" not in holding:
+                        raise PlanError("左爪尚未接稳")
+                    if arm == "left" and not lower_finished:
+                        raise PlanError("暂放下降步骤未完成")
+                open_gripper(arm, task.requirement)
+                holding.discard(arm)
+                current = capture(current)
+                verify(current)
+            elif task.action in ("close", "close_empty"):
                 verify(current)
                 if task.action == "close_empty" and (
                         arm != "right" or holding != {"left"} or index == 0
                         or tasks[index-1].action != "retreat" or tasks[index-1].arm != "right"):
                     raise PlanError("只有右臂完成撤离且左爪独立持瓶时才能闭合空载右爪")
-                if arm in holding and task.action == "open":
-                    if arm == "right" and "left" not in holding:
-                        raise PlanError("左爪尚未接稳")
-                    if arm == "left" and not lower_finished:
-                        raise PlanError("暂放下降步骤未完成")
-                    if arm == "left" and handoff is not None:
-                        if (planner.table_supported(color, current) is not True
-                                or not devices.confirms_observation(current.observation.observation_id)):
-                            raise PlanError("未确认交接后暂放的瓶底已受桌面支撑，禁止松爪")
                 receiving = (arm == "left" and task.action == "close" and index > 0
                              and tasks[index-1].action == "receive" and holding == {"right"})
                 try:
                     if receiving:
                         check_receive_gap(current, current.left, current.right)
                     console.grip_and_wait(arm, task.action, current)
+                except ObservationChanged as exc:
+                    if grip_retries >= MAX_OBSERVATION_RETRIES:
+                        raise PlanError(f"闭爪前观测持续变化，已达恢复上限。{exc}") from exc
+                    grip_retries += 1
+                    print(f"{exc}。未发送夹爪指令，重采四图重新评估 "
+                          f"{grip_retries}/{MAX_OBSERVATION_RETRIES}。", flush=True)
+                    current = capture(current)
+                    # 闭爪前重新规划接近或撤离，不重复上一次开爪。
+                    index -= 1
+                    continue
                 except ReceiveGapTooSmall as exc:
                     if not receiving:
                         raise
@@ -354,14 +408,13 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                     current = capture(current)
                     index -= 1
                     continue
+                grip_retries = 0
                 if task.action == "close":
                     holding.add(arm)
                     if index+1 < len(tasks) and tasks[index+1].action == "lift":
                         # 从 held 确认后的第一组读数开始监测，交接闭爪仍走双爪核验。
                         index += 1
                         continue
-                elif task.action == "open":
-                    holding.discard(arm)
                 current = capture(current)
                 verify(current)
                 if task.action == "close_empty":
@@ -396,7 +449,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                     current = capture(current)
                     failure = GripFailure(arm, grasp.action, start.pose(arm), loss.opening_at_close_rad,
                                           loss.opening_rad, current.pose(arm))
-                    console.grip_and_wait(arm, "open", current)
+                    open_gripper(arm, "确认滑脱后的空爪能够安全张开，瓶底已得到支撑")
                     current = capture(current)
                     fresh = planner.identify(color, replace(current, grip_failure=failure), on_table=on_table)
                     if not isinstance(fresh, BottleDetection):

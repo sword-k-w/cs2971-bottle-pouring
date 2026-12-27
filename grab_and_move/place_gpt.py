@@ -7,7 +7,7 @@ from controller.types import Color
 from robot.types import Arm
 
 from .pick_gpt import (MOTION_INSTRUCTION, EndPose, GPTPickPlanner, Snapshot, Subtask,
-                       arm_readings, pose_request, tray_side)
+                       arm_readings, pose_request, reobserve_instruction, tray_side)
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M
 from .pick_plan import PlanError
 
@@ -187,7 +187,7 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
         data["vertical_delta_m"] = LIFT_M[arm] * (1 if action == "lift" else -1)
     if rejections:
         data["rejected_plans"] = [dict(asdict(r), motion_sent=False) for r in rejections]
-    instruction = INSTRUCTION
+    instruction = INSTRUCTION + reobserve_instruction(sample, data)
     if target.mouth_grasp and action in ("above_tray", "tray_down", "tray_retreat"):
         instruction += """
 本次按交接后右爪开度选用右远瓶口夹持示范。以实测夹持和四图为准，开度不能证明夹稳。
