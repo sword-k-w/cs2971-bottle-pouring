@@ -41,7 +41,7 @@ def verify_prepared(status):
     return error
 
 
-def precheck(http, cal, *, prepared, confirmation: ConfirmationPolicy = HumanConfirmation()):
+def precheck(http, cal, *, prepared, confirmation: ConfirmationPolicy = HumanConfirmation(), carry=None):
     """Confirm only reported site warnings before taking control, then re-read the robot."""
     required = REQUIRED if prepared else BEFORE_CONTROL
     status = http.ready(required=required)
@@ -51,6 +51,8 @@ def precheck(http, cal, *, prepared, confirmation: ConfirmationPolicy = HumanCon
         stationary(status, cal, warnings=warnings, before_control=not prepared)
         if prepared:
             error = verify_prepared(status)
+            if carry is not None:
+                carry.console(status)
         if not warnings or attempt:
             break
         confirm_site_warnings(warnings, confirmation)
@@ -79,11 +81,12 @@ def capture_reference(http, cal, directory):
 
 
 class LiveDriver:
-    def __init__(self, http, cal, arm, command, baseline, warnings):
+    def __init__(self, http, cal, arm, command, baseline, warnings, carry=None):
         self.http, self.cal, self.arm, self.command = http, cal, arm, command
         self.warnings = warnings
         self.anchor = baseline
         self.baseline = opening(baseline, "left")
+        self.carry = carry
         self.contact = False
         self.failed = Event()
         self.closed = False
@@ -101,6 +104,8 @@ class LiveDriver:
         if not self.adjusting:
             check((status.get("job") or {}).get("state") not in ("pending", "running"),
                   "检测到其他控制台任务")
+        if self.carry is not None:
+            self.carry.console(status)
         value = opening(status, "left")
         check(holding_opening(value, "left", status) and abs(value-self.baseline) <= .04,
               "左爪开度异常")
@@ -238,12 +243,12 @@ class LiveDriver:
 
 
 @contextmanager
-def monitored(http, cal, arm, command, *, warnings=frozenset()):
+def monitored(http, cal, arm, command, *, warnings=frozenset(), carry=None):
     # The driver owns emergency stop, including failures while a caller is idle.
     with http.control(motion=False, lease_timeout_s=4.):
         initial = http.ready(required=REQUIRED)
         stationary(initial, cal, warnings=warnings)
-        driver = LiveDriver(http, cal, arm, command, initial, warnings)
+        driver = LiveDriver(http, cal, arm, command, initial, warnings, carry)
         done = Event()
         thread = Thread(target=driver.monitor, args=(done,), daemon=True)
         thread.start()
