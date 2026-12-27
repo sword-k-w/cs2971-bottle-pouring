@@ -10,8 +10,9 @@ from scipy.spatial.transform import Slerp, Rotation
 from .pick import PosePlanRejected
 from .pick_gpt import EndPose, RejectedPlan
 from .pick_motion import pose_error
-from .pivot import (ALIGNMENT_LIMITS, MAX_REPLANS_PER_STAGE, PLAN_LIMITS, BottleClearanceError,
-                    GripFit, Pivot, check, make_pose, plan_tilt, rotation, validate_motion, vector)
+from .pivot import (ALIGNMENT_LIMITS, J6_POUR_TILT_DEG, MAX_REPLANS_PER_STAGE, PLAN_LIMITS,
+                    BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
+                    preview_j6, rotation, validate_motion, vector)
 
 
 def pinch_error(measured, target, tcp):
@@ -55,7 +56,7 @@ class Step:
         return None
 
 
-def check_move(model, bottle, view, target, rim, limits):
+def check_move(model, bottle, view, target, rim, limits, *, approach_only=False):
     start = view.left
     step = Step.measure(start, target, model.tcp, bottle)
     problem = step.problem(limits)
@@ -69,7 +70,10 @@ def check_move(model, bottle, view, target, rim, limits):
     samples = max(5, ceil(max(step.pinch_m, step.endpoint_m)/.002), ceil(step.rotation_deg/.4))
     for t in np.linspace(0., 1., samples+1):
         pose = make_pose((1-t)*np.array(start.position_m)+t*np.array(target.position_m), interp(t))
-        if bottle.angle(pose) > max_tilt+1e-6:
+        tilt = bottle.angle(pose)
+        if approach_only and tilt >= J6_POUR_TILT_DEG:
+            raise PosePlanRejected(f"粗调不得达到预计出液角 {J6_POUR_TILT_DEG}°")
+        if tilt > max_tilt+1e-6:
             raise PosePlanRejected(f"插值倾角超限，本步最高 {max_tilt:.3f}°")
         try:
             bottle.check_gap(*bottle.geometry(pose, model.tcp), rim)
@@ -106,7 +110,16 @@ def check_adjustment(model, bottle, start, target, actual, joints, rim, stage):
     return step
 
 
-def align(driver, planner, model):
+@dataclass(frozen=True)
+class ApproachResult:
+    pose: EndPose
+    angle_deg: float
+    moves: int
+    preview: J6Preview
+    rim_m: tuple[float, float, float]
+
+
+def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:
     """Fit this hold before motion. Reserve the last fresh observation for validation."""
     fit = GripFit(planner.ref.bottle)
     seq = 1
@@ -115,7 +128,8 @@ def align(driver, planner, model):
     driver.recheck()
     bottle = fit.observe(initial.left, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"])
     first_rim = previous_rim = None
-    for stage, done in (("approach", "near"), ("fine", "aligned")):
+    stages = (("approach", "j6_ready"),) if approach_only else (("approach", "near"), ("fine", "aligned"))
+    for stage, done in stages:
         limits = PLAN_LIMITS[stage]
         distance = rotation_deg = 0.
         moves = replans = 0
@@ -126,7 +140,12 @@ def align(driver, planner, model):
             view = driver.capture(seq)
             if rejected:
                 check_pose(view.left, rejected[0].start, model.tcp, .001, .3)
-            reply = planner.plan(view, stage=stage, bottle=bottle, previous_rim=previous_rim,
+            preview = None
+            if approach_only:
+                check_pose(model.fk(np.deg2rad(view.joints_deg)), view.left, model.tcp)
+                check(bottle.angle(view.left) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
+                preview = preview_j6(model, bottle, view.joints_deg, previous_rim)
+            reply = planner.plan(view, stage=stage, bottle=bottle, previous_rim=previous_rim, j6_preview=preview,
                                  rejections=tuple(rejected), last_move=last_move)
             driver.recheck()
             observed = vector(reply["rim_m"])
@@ -140,16 +159,26 @@ def align(driver, planner, model):
             previous_rim = observed
             # Check before any retryable rejection, including an invalid first target or a 'near' reply.
             bottle.check_gap(*bottle.geometry(view.left, model.tcp), observed)
+            if approach_only:
+                check(bottle.angle(view.left) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
             if reply["action"] == done:
                 check_pose(view.left, target, model.tcp, .001, .2)
-                break
-            check(reply["action"] == "move" and moves < limits.max_moves, "对准阶段动作无效或轮数超限")
-            for failure in rejected:
-                d, a = pinch_error(target, failure.target, model.tcp)
-                check(d > 1e-9 or a > 1e-7, f"GPT 重复了被拒绝的目标，未下发。{failure.error}")
+                if not approach_only:
+                    break
+            else:
+                check(reply["action"] == "move" and moves < limits.max_moves, "对准阶段动作无效或轮数超限")
+                for failure in rejected:
+                    d, a = pinch_error(target, failure.target, model.tcp)
+                    check(d > 1e-9 or a > 1e-7, f"GPT 重复了被拒绝的目标，未下发。{failure.error}")
             # Catch only a local planning rejection. Never retry a submitted motion here.
             try:
-                planned = check_move(model, bottle, view, target, observed, limits)
+                if reply["action"] == "j6_ready":
+                    # Recompute with this frame's new grip fit and rim, not the hint sent to GPT.
+                    result = preview_j6(model, bottle, view.joints_deg, observed)
+                    if result.problem:
+                        raise PosePlanRejected(f"J6 起点未通过，{result.problem}")
+                    return ApproachResult(view.left, bottle.angle(view.left), moves, result, tuple(observed.tolist()))
+                planned = check_move(model, bottle, view, target, observed, limits, approach_only=approach_only)
                 if (distance+planned.pinch_m > limits.total_m+.00001
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):
                     raise PosePlanRejected(f"累计行程超限，剩余指垫行程 {1000*(limits.total_m-distance):.3f} mm，"
@@ -163,6 +192,8 @@ def align(driver, planner, model):
             print(f"[{stage}] 第 {moves+1} 步目标 {target}", flush=True)
             actual, joints = driver.move(target)
             measured = check_adjustment(model, bottle, view.left, target, actual, joints, observed, stage)
+            if approach_only:
+                check(measured.end_tilt_deg < J6_POUR_TILT_DEG, "粗调实测已达到预计出液角")
             moves += 1
             rejected.clear()
             distance += max(planned.pinch_m, measured.pinch_m)

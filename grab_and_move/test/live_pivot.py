@@ -11,7 +11,7 @@ import numpy as np
 
 from grab_and_move.console_feedback import fresh_stamp, holding_opening
 from grab_and_move.pick_confirmation import HumanConfirmation
-from grab_and_move.pivot import ArmModel, check, validate_motion, vector
+from grab_and_move.pivot import J6_POUR_TILT_DEG, ArmModel, check, validate_motion, vector
 from grab_and_move.pivot_control import TiltController, align, check_pose
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
 from grab_and_move.prepare_pour import POUR_POSE_DEG, joint_degrees
@@ -268,8 +268,9 @@ DEFAULT_REFERENCE = DEFAULT_CALIBRATION_DIR/"pour"
 
 
 @contextmanager
-def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL, sdk_port=50051):
-    """Call after prepare_pour_pose has completed and released control. No automatic return."""
+def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL,
+              sdk_port=50051, approach_only=False):
+    """After preparation, yield a TiltController or just the final ApproachResult. No automatic return."""
     import grpc
     from x2robot import sdk
 
@@ -289,8 +290,8 @@ def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration
             arm = ArmModel(vector(cal["neutral_origin_m"]["left"]), vector(cal["tcp_offset_m"]["left"]),
                            cal["lift_m"], (r["pitch"], r["yaw"]))
             driver.measure()
-            pivot = align(driver, planner, arm)
-            yield TiltController(driver, arm, pivot)
+            result = align(driver, planner, arm, approach_only=approach_only)
+            yield result if approach_only else TiltController(driver, arm, result)
 
 
 def main(argv=None):
@@ -299,8 +300,11 @@ def main(argv=None):
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CAL)
     parser.add_argument("--server", help="控制台 HOST:8088")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
-    parser.add_argument("--tilt", nargs=2, type=float, action="append", metavar=("DEG", "DEG_PER_S"),
+    motion = parser.add_mutually_exclusive_group()
+    motion.add_argument("--tilt", nargs=2, type=float, action="append", metavar=("DEG", "DEG_PER_S"),
                         help="瓶身绝对倾角 30–90°，角速度 5–20°/s，可重复指定")
+    motion.add_argument("--approach-only", action="store_true",
+                        help=f"仅粗调至 J6 倾倒起点，按瓶身 {J6_POUR_TILT_DEG}° 预测出液位置，不执行倾倒")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只读复核准备姿态、健康和持瓶反馈，不接管或调用 GPT")
     mode.add_argument("--capture", action="store_true", help="只读记录参考位姿和四图")
@@ -308,12 +312,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.check or args.capture or args.execute) and not args.server:
         parser.error("检查、采集或执行需要 --server")
-    if (args.capture or args.check) and args.tilt:
-        parser.error("只读模式不接受 --tilt")
+    if (args.capture or args.check) and (args.tilt or args.approach_only):
+        parser.error("只读模式不接受 --tilt 或 --approach-only")
     if args.capture and args.reference.exists():
         parser.error("采集请用 --reference 指定新目录，避免覆盖已有参考")
-    if args.execute and not (args.model and os.getenv("OPENAI_API_KEY") and args.tilt):
-        parser.error("执行需要 --model、OPENAI_API_KEY 和 --tilt")
+    if args.execute and not (args.tilt or args.approach_only):
+        parser.error("执行需要指定 --approach-only 或 --tilt")
+    if args.execute and not (args.model and os.getenv("OPENAI_API_KEY")):
+        parser.error("执行需要 --model 或 OPENAI_MODEL，以及 OPENAI_API_KEY")
     for command in args.tilt or ():
         validate_motion(*command)
     cal = calibration(args.calibration)
@@ -327,7 +333,16 @@ def main(argv=None):
     elif args.execute:
         from openai import OpenAI
         with OpenAI(timeout=40., max_retries=0) as client, open_pour(
-                args.server, args.reference, client=client, model=args.model, calibration_path=args.calibration) as ctrl:
+                args.server, args.reference, client=client, model=args.model, calibration_path=args.calibration,
+                approach_only=args.approach_only) as ctrl:
+            if args.approach_only:
+                p = ctrl.preview
+                error = np.subtract(p.pour_lip_m, ctrl.rim_m)*1000
+                print(f"[approach] J6 起点几何预检通过，粗调 {ctrl.moves} 步，当前估算瓶身倾角 {ctrl.angle_deg:.2f}°，"
+                      f"左臂实测 {ctrl.pose}。\n固定 J1–J5，预测 J6 {p.start_j6_deg:.2f}° → {p.end_j6_deg:.2f}°"
+                      f" 时瓶身倾角 {p.pour_tilt_deg}°，瓶口最低点距筒口中心水平 {np.linalg.norm(error[:2]):.2f} mm，"
+                      f"高 {error[2]:.2f} mm。原位结束，未执行倾倒，未验证液流。", flush=True)
+                return
             b = ctrl.pivot.bottle
             print("本次夹持轴向距离 (mm)", round(b.grip_to_mouth_m*1000, 2),
                   "末端系偏心 (mm)", np.round(np.array(b.lateral_local_m)*1000, 2),
@@ -335,14 +350,15 @@ def main(argv=None):
             print("支点 left_zero (m)", ctrl.pivot.point, "各段预计秒数", ctrl.preflight(args.tilt), flush=True)
             for angle, speed in args.tilt:
                 print(ctrl.tilt_to(angle, speed), flush=True)
-    elif not args.tilt:
+    elif not args.tilt and not args.approach_only:
         view = View.load(args.reference, cal)
         print("离线视觉参考检查通过，未验证瓶身几何或运动。", args.reference)
         print(view.left, view.right)
         print({k: v.shape for k, v in view.images.frames.items()})
     else:
         ref = Reference.load(args.reference, cal)
-        print("仅离线检查参考与输入，未连接设备或调用 GPT。先验估算示教倾角", ref.bottle.angle(ref.view.left), args.tilt)
+        print("仅离线检查参考与输入，未连接设备或调用 GPT。先验估算示教倾角", ref.bottle.angle(ref.view.left),
+              f"仅预备 J6 倾倒，预计出液倾角 {J6_POUR_TILT_DEG}°" if args.approach_only else args.tilt)
 
 
 if __name__ == "__main__":

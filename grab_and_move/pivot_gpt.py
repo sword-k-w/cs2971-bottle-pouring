@@ -106,7 +106,7 @@ COMMON = """你负责左臂持瓶倾倒。先看当前四图，再看示教参�
 bottle.upper_sections_m 描述沿瓶轴从瓶口向瓶底连续排列的同轴圆柱，每项为终止深度和该段最大外半径，单位米。
 其余部分按 body_radius_m 检查，空数组表示全瓶按最大半径检查。
 需要 rim_m 时返回当前量筒口中心，pivot_m 为当前瓶口圆周最低点，均非期望目标。
-若遮挡、疑似滑移、已出液、存在碰撞风险或无法可靠推断，返回 stop，向量填零。
+不要仅凭瓶口位置估计与预测的差异判定滑移。若画面显示夹持不稳、遮挡、已出液、存在碰撞风险或无法可靠推断，返回 stop，向量填零。
 原样返回 capture_seq 和 frame。"""
 GRIP = """
 仅观测这次左爪的持瓶关系，不规划移动。瓶口中心和瓶轴均能可靠辨认时返回 observed。"""
@@ -122,7 +122,17 @@ REPLAN = """
 上次规划被本地检查拒绝。rejected_plans 中的目标均未下发，error 记录具体原因和限制。
 请结合最新四图和 current 重新规划，避开已拒绝目标，减小平移或转角，必要时分步完成。
 若候选路径净空不足，结合出错位置和截面尺寸，优先考虑先抬高或拉开水平距离，再分步接近。
-检查整段路径，不能通过改报观测、虚报 near 或 aligned 绕过检查。无法可靠规划时返回 stop。"""
+检查整段路径，不能通过改报观测、虚报完成绕过检查。无法可靠规划时返回 stop。"""
+J6_APPROACH = MOVE + """
+仅定位到将来能单转左臂 J6 倾倒的起始姿态。示教只用于识别器具和坐标，不追求复现示教或让当前瓶口对准量筒。
+粗调可平移、调整朝向和预倾。留出侧向间距，保持或抬高瓶口，建议分步预倾至 35° 后再靠近。
+不得在粗调时达到预计出液角或提前出液。未来倾倒时 J1–J5 固定，仅 J6 转动，瓶口会沿弧线移动。
+j6_preview 是从当前实测关节出发的预测。pour_tilt_deg 为预计出液时的瓶身绝对倾角，
+start_j6_deg 和 end_j6_deg 为对应的起止关节角。pour_lip_m 是预计出液时瓶口最低点，不是实际液流落点。
+用当前画面估计 rim_m，按 rim_m 减去 pour_lip_m 的水平差分步修正，预留整段旋转净空和下降空间。
+预测随抓取与姿态变化，problem 仅基于上一帧筒口，空值不表示验收通过。若净空不足，优先抬高或拉开距离。
+只在预计出液点位于筒口中心上方、满足 j6_tolerance，且确认手指、夹爪和瓶身沿途可避开量筒和尖嘴时，
+原样返回当前位姿及 j6_ready。否则返回 move 或 stop。本阶段不执行后续 J6 倾倒。"""
 APPROACH = MOVE + """
 第一步，结合头部和右腕画面判断瓶口是否已到达量筒口附近，且夹爪有足够净空进行小步精调。满足时返回 near。
 仍需接近时，小倾角下夹爪容易碰到量筒。建议在留有侧向间距时，保持或抬高瓶口最低点，
@@ -155,7 +165,7 @@ class PivotPlanner:
         self.cal = {k: cal[k] for k in ("id", "neutral_origin_m", "tcp_offset_m", "cameras")}
         self.reference_images = {k: _image(reference.view.images.frames[k]) for k in VIEWS}
 
-    def plan(self, view, *, stage, bottle=None, previous_rim=None, rejections=(), last_move=None):
+    def plan(self, view, *, stage, bottle=None, previous_rim=None, rejections=(), last_move=None, j6_preview=None):
         seq = view.images.capture_seq
         offset = self.cal["tcp_offset_m"]["left"]
         pinch = view.left.pinch(offset)
@@ -174,6 +184,11 @@ class PivotPlanner:
             "fine": (FINE, ["move", "aligned", "stop"]),
             "pivot": (PIVOT, ["ready", "stop"]),
         }[stage]
+        if j6_preview is not None:
+            check(stage == "approach", "仅粗调可使用 J6 预测")
+            prompt, actions = J6_APPROACH, ["move", "j6_ready", "stop"]
+            data["j6_preview"] = asdict(j6_preview)
+            data["j6_tolerance"] = dict(center_m=prior.center_tol_m, height_range_m=LIP_HEIGHT_M)
         fields = dict(capture_seq={"type": "integer"}, frame={"type": "string", "enum": ["left_zero"]},
                       action={"type": "string", "enum": actions}, mouth_m=_array(3), axis=_array(3))
         if stage != "grip":
@@ -197,7 +212,9 @@ class PivotPlanner:
                         gap_margin_m=GAP_MARGIN_M)
             if stage == "fine":
                 data["plane_normal"] = normal.tolist()
-            if previous_rim is not None:
+            if previous_rim is not None and j6_preview is not None:
+                data["previous_rim_minus_pour_lip_m"] = (previous_rim-j6_preview.pour_lip_m).tolist()
+            elif previous_rim is not None:
                 data["previous_rim_minus_lip_m"] = (previous_rim-lip).tolist()
             data["limits"] = asdict(PLAN_LIMITS[stage])
             if last_move is not None:
