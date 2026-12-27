@@ -6,7 +6,7 @@ from math import dist
 from typing import Protocol, get_args
 
 from controller.types import Color
-from robot.errors import RobotError
+from robot.errors import RobotError, RobotTimeout
 from robot.feedback import Observation
 from robot.interfaces import RobotView
 from robot.types import Arm, Vector3
@@ -49,6 +49,12 @@ class ObservationChanged(RobotError):
 
 
 MAX_OBSERVATION_RETRIES = 3
+MAX_RIGHT_RELEASE_RETRIES = 4
+HANDOFF_DROP_M = .010
+
+
+class RightReleaseTimeout(RobotTimeout):
+    """交接张爪任务已结束，右爪开度稳定但不足。此时只有左爪确认持瓶。"""
 
 
 class ReceiveGapTooSmall(RobotError):
@@ -318,6 +324,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
         receive_failed_gap_m = None
         receive_retries = 0
         grip_retries = 0
+        release_retries = 0
 
         def inspect():
             if holding != {"left"}:
@@ -361,6 +368,56 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                           f"{attempt+1}/{MAX_OBSERVATION_RETRIES}。", flush=True)
                     current = capture(current)
 
+        def retry_right_release():
+            """重新建立右爪持瓶，再调整左爪。每次修正只发一次下降指令。"""
+            nonlocal current
+            holding.remove("right")
+            current = capture(current)
+
+            def send(action):
+                nonlocal current
+                for attempt in range(MAX_OBSERVATION_RETRIES+1):
+                    verify(current)
+                    try:
+                        return action(current)
+                    except ObservationChanged as exc:
+                        if attempt == MAX_OBSERVATION_RETRIES:
+                            raise PlanError(f"交接修正前观测持续变化。{exc}") from exc
+                        print(f"{exc}。交接修正尚未下发，重新观测。", flush=True)
+                        current = capture(current)
+
+            send(lambda sample: console.grip_and_wait("right", "close", sample))
+            holding.add("right")
+            current = capture(current)
+            open_gripper("left", "确认右爪已重新夹稳直立瓶子，允许张开左爪")
+            holding.remove("left")
+            current = capture(current)
+
+            def lower(sample):
+                # 只在明确未下发时才允许依据新观测重新计算。
+                x, y, z = sample.left.position_m
+                target = replace(sample.left, position_m=(x, y, z-HANDOFF_DROP_M))
+                _check_target(sample.left, target, sample.offset("left"))
+                check_receive_gap(sample, target, sample.right)
+                console.move_and_wait("left", target, sample)
+                return z, target
+
+            start_z, target = send(lower)
+            current = capture(current)
+
+            def close_left(sample):
+                offset = sample.offset("left")
+                error, angle = pose_error(sample.left.pinch(offset), target.pinch(offset))
+                if error > .005 or angle > 1. or sample.left.position_m[2] >= start_z:
+                    raise PlanError("交接修正未确认左爪下移到位，保持右爪夹持")
+                check_receive_gap(sample, sample.left, sample.right)
+                console.grip_and_wait("left", "close", sample)
+
+            send(close_left)
+            holding.add("left")
+            current = capture(current)
+            verify(current)
+
         index = first
         while index < len(tasks):
             task = tasks[index]
@@ -371,7 +428,19 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         raise PlanError("左爪尚未接稳")
                     if arm == "left" and not lower_finished:
                         raise PlanError("暂放下降步骤未完成")
-                open_gripper(arm, task.requirement)
+                try:
+                    open_gripper(arm, task.requirement)
+                except RightReleaseTimeout as exc:
+                    if (arm != "right" or holding != {"left", "right"} or detection.side != "right"
+                            or handoff is not None or tasks[index-1].action != "close"):
+                        raise
+                    if release_retries >= MAX_RIGHT_RELEASE_RETRIES:
+                        raise RobotTimeout(f"{exc}，已完成 {release_retries} 次下移重试，保持左爪夹持，禁止右臂撤离") from exc
+                    release_retries += 1
+                    print(f"{exc}。重新夹稳右爪，再张开左爪并下移 1 cm，"
+                          f"交接重试 {release_retries}/{MAX_RIGHT_RELEASE_RETRIES}。", flush=True)
+                    retry_right_release()
+                    continue  # 仍在本次右爪松开步骤，不回到初次接瓶规划。
                 holding.discard(arm)
                 current = capture(current)
                 verify(current)

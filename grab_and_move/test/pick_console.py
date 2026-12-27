@@ -12,7 +12,7 @@ from uuid import uuid4
 from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WARNINGS, TelemetryUnavailable,
                                             finite_number, fresh_stamp, healthy, holding_opening)
 from grab_and_move.pick import (MAX_OBSERVATION_RETRIES, LiftGripLost, ModeReadConflict, ObservationChanged,
-                                PosePlanRejected, _check_target, check_receive_gap)
+                                PosePlanRejected, RightReleaseTimeout, _check_target, check_receive_gap)
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
@@ -444,6 +444,7 @@ class LivePick:
         self.reobserve = None
         self.held = {}
         self.receiving = False
+        self.handoff_retry_job = None  # 仅右爪张开超时后的修正流程使用，记录上一条已结束的任务。
         self.right_after_handoff = None
         self.lift_arm = None
         self.retry_empty_arm = None
@@ -714,6 +715,10 @@ class LivePick:
         self._active()
         require(self.reobserve is None, "原观测已作废，须先重采四图")
         status = self.http.ready(required=REQUIRED)
+        if self.handoff_retry_job is not None:
+            job = status.get("job") or {}
+            require(job.get("id") == self.handoff_retry_job and job.get("state") == "succeeded"
+                    and not job.get("error"), "交接修正期间任务被替换或未成功结束")
         if sample.observation_change:
             self._check_reobserve(self.status, status)
         self._check_held(status)
@@ -796,16 +801,16 @@ class LivePick:
             require(status["readings"]["health"]["execution"].get("is_holding_object") is not False,
                     "整机反馈已丢失持物")
         for arm in self.held:
-            if self.receiving and arm == "right":
+            if self.receiving and arm == "right" and self.handoff_retry_job is None:
                 continue
             pos = opening(status, arm)
             require(holding_opening(pos, arm, status),
                     f"{arm} 夹持开度异常 {pos:.3f} rad")
 
     def grip_verified(self, arm, sample):
-        # 交接期间右爪仅保留已持瓶记录和整机持物反馈，不推断其开度应保持不变。
+        # 普通交接不限制右爪漂移。重新闭合后右爪将独立持瓶，必须重新检查开度。
         return (arm in self.held and sample is self.current
-                and ((self.receiving and arm == "right")
+                and ((self.receiving and arm == "right" and self.handoff_retry_job is None)
                      or holding_opening(opening(self.status, arm), arm, self.status))
                 and self.status["readings"]["health"]["execution"].get("is_holding_object") is not False)
 
@@ -906,13 +911,18 @@ class LivePick:
             reason = sample.tray_height_error(arm, target)
             if reason:
                 raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
-        print(f"当前 {sample.pose(arm)}\nGPT 目标 {target}", flush=True)
+        label = "交接下移目标" if self.handoff_retry_job is not None else "GPT 目标"
+        print(f"当前 {sample.pose(arm)}\n{label} {target}", flush=True)
         if self.right_after_handoff == "open":
             require(arm == "right", "交接后撤离只允许移动右臂")
             confirm(self.confirmation, "核实左爪独立夹稳、瓶身直立、右爪张开且整段撤离路径不会勾碰瓶子或左臂", "move", arm=arm, target=target)
         else:
             confirm(self.confirmation, "核实瓶子未动、目标正确、双臂及整段路径净空、持瓶时夹稳且直立", "move", arm=arm, target=target)
         before = self._fresh(sample)
+        if self.handoff_retry_job is not None:
+            require(arm == "left" and set(self.held) == {"right"}
+                    and abs(opening(before, "left")-grip_limits(before, "left")[1]) <= .04,
+                    "交接修正下移前未确认右爪持瓶和左爪全开")
         _check_target(endpoint(before, arm), target, offset)
         if self.resume is not None:
             require(not self.resume_release, "尚未完成松爪，禁止移动")
@@ -947,6 +957,8 @@ class LivePick:
                 allow_replan = False
             if job["state"] != "pending" and finite_number(progress) and progress == 1.:
                 self.last_move = arm, target, job_id
+                if self.handoff_retry_job is not None:
+                    self.handoff_retry_job = job_id
                 print(f"{arm} 臂末端任务进度 100%，进入下一轮观测", flush=True)
                 return
         raise RobotTimeout(f"{arm} 臂控制台任务进度超时（{POSE_TIMEOUT_S:g} 秒），最后进度 {progress!r}")
@@ -964,6 +976,15 @@ class LivePick:
         empty_close = action == "close_empty"
         closing = action in ("close", "close_empty")
         releasing = action == "open" and arm in self.held
+        right_release = not self.placing and self.receiving and releasing and arm == "right"
+        correcting = self.handoff_retry_job is not None
+        reclose = correcting and arm == "right" and action == "close"
+        if correcting:
+            require(self.receiving and not self.placing and (
+                (reclose and set(self.held) == {"left"})
+                or (releasing and set(self.held) == {"left", "right"})
+                or (arm == "left" and action == "close" and set(self.held) == {"right"})),
+                "交接修正夹持顺序异常")
         if empty_close:
             self._confirm_empty_close(arm)
         elif releasing and self.placing:
@@ -972,6 +993,9 @@ class LivePick:
         elif releasing and arm == "right":
             require("left" in self.held, "左爪未接瓶")
             confirm(self.confirmation, "确认左爪已独立接稳，允许松开右爪", "release", arm=arm)
+        elif releasing and correcting:
+            confirm(self.confirmation, "确认右爪重新夹稳瓶身且可独立持瓶，左爪张开路径净空，允许松开左爪",
+                    "release", arm="left")
         elif releasing:
             confirm(self.confirmation, "确认瓶底已由桌面支撑且距盘左缘至少 7 cm，允许松开左爪", "release", arm=arm)
         elif closing:
@@ -1000,26 +1024,54 @@ class LivePick:
         if self.retry_empty_arm:
             require(arm == self.retry_empty_arm and action == "open", "滑脱后须先确认空爪并张开")
             self.retry_empty_arm = None
-        if closing:
+        if reclose:
+            # 只允许在已确认右爪张开不足的交接中，从部分张开状态重新闭合。
+            pos = opening(before, "right")
+            require(0 <= pos < grip_limits(before, "right")[1]-.04
+                    and abs(pos-opening(self.status, "right")) <= .04,
+                    "右爪开度已恢复或状态异常，禁止再次闭合")
+        elif closing:
             require(abs(opening(before, arm)-grip_command(before, arm, "open")["target"]) <= .04,
                     "闭合前未确认夹爪张开")
         if self.receiving and arm == "left" and action == "close":
             # 确认期间右臂读数可能变化。仅检查最新相对高度，不限制右臂相对示范的漂移。
             gap = check_receive_gap(sample, endpoint(before, "left"), endpoint(before, "right"))
             print(f"接瓶闭爪前实测右、左指垫垂直间距 {gap*100:.2f} cm", flush=True)
-        self.http._submit_job("gripper", body)
+        job_id = self.http._submit_job("gripper", body)
         if empty_close and not self.placing:
             # 撤离已结束，允许右爪从张开向闭限位运动，左爪仍持续监测。
             self.right_after_handoff = "closing"
         deadline = monotonic()+9.
         last, stamp, count = None, before["time"], 0
+        previous_id = (before.get("job") or {}).get("id")
+        stalled = []
         while monotonic() < deadline:
             sleep(.2)
             status = self._action_status(deadline, grip=arm)
+            job = status.get("job") or {}
+            if correcting or right_release:
+                require(job.get("state") not in ("failed", "cancelled") and not job.get("error"),
+                        "交接夹爪任务失败或取消")
+                if job.get("id") != previous_id:
+                    if job_id is None:
+                        job_id = job.get("id")
+                    require(job_id and job.get("id") == job_id and job.get("kind") == "gripper-"+arm,
+                            "交接夹爪任务被替换")
             t = fresh_stamp(status, arm+"_grip")
             if t <= stamp:
                 continue
             pos = opening(status, arm)
+            if correcting or right_release:
+                finished = (job_id and job.get("id") == job_id and job_id != previous_id
+                            and job.get("state") == "succeeded" and finite_number(job.get("finished"))
+                            and t > job["finished"])
+                if right_release:
+                    if finished and 0 <= pos < body["target"]-.04:
+                        stalled = [*stalled[-2:], pos]
+                    else:
+                        stalled.clear()
+                if correcting and not finished:
+                    continue
             valid = in_grip_range(status, self.cal, arm, pos) if action == "close" else abs(pos-body["target"]) <= .04
             # 仅放回交接允许判定抓空。夹持区间之外的其他读数仍走超时中止。
             missed = (self.placing and action == "close" and arm == "right" and set(self.held) == {"left"}
@@ -1031,6 +1083,8 @@ class LivePick:
             count = count+1 if last is not None and abs(last-pos) <= .01 else 1
             last = pos
             if count >= 3:
+                if correcting:
+                    self.handoff_retry_job = job_id
                 if missed:
                     job = status.get("job") or {}
                     require(job.get("state") not in ("failed", "cancelled") and not job.get("error"),
@@ -1048,9 +1102,27 @@ class LivePick:
                     self.awaiting_tray_grasp = False
                 elif releasing and not self.placing and arm == "right":
                     self.receiving = False
+                    self.handoff_retry_job = None
                     self.right_after_handoff = "open"
                 return
+        if right_release and len(stalled) == 3 and max(stalled)-min(stalled) <= .01:
+            self._blocked_right_release(job_id, stalled[-1], body["target"])
         if empty_close:
             raise RobotTimeout("撤离后空载左爪未闭合到位" if arm == "left" else "撤离后空载右爪未闭合到位")
         raise RobotTimeout(f"{arm} 爪未确认稳定夹持，请核查是否空夹、未闭合或开度超出可选区间"
                            if closing else f"{arm} 爪未确认张开到位")
+
+    def _blocked_right_release(self, job_id, last, target):
+        """只在原任务结束、开度仍稳定不足且左爪保持夹持时允许反向闭合。"""
+        status = self.http.ready(required=REQUIRED)
+        self._active()
+        stationary(status, self.cal, warnings=self.warnings)
+        self._check_held(status)
+        job = status.get("job") or {}
+        pos = opening(status, "right")
+        require(job.get("id") == job_id and job.get("kind") == "gripper-right"
+                and job.get("state") == "succeeded" and not job.get("error")
+                and set(self.held) == {"left"} and abs(pos-last) <= .01
+                and 0 <= pos < target-.04, "右爪张开超时后任务或开度变化，禁止重新闭合")
+        self.handoff_retry_job = job_id
+        raise RightReleaseTimeout(f"right 爪未确认张开到位，实测 {pos:.3f} rad，目标 {target:.3f} rad")

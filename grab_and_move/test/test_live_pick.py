@@ -364,6 +364,127 @@ class LivePickTest(TestCase):
                     self.assertAlmostEqual(poses[0]["angular_speed"], radians(10))
                     self.assertEqual(len(poses), 7)
 
+    def simulate_blocked_right_release(self, failures, *, reclose=.42, state="succeeded"):
+        self.enterContext(patch("grab_and_move.test.pick_console.monotonic", side_effect=lambda: self.http.t))
+        original = self.http._call
+        attempts = 0
+
+        def call(path, body=None, **kwargs):
+            nonlocal attempts
+            result = original(path, body, **kwargs)
+            if path != "gripper":
+                return result
+            arm = body["side"]
+            blocked = False
+            if arm == "right" and self.http.grips["left"] < 1.:
+                if body["target"] > 0:
+                    attempts += 1
+                    if attempts <= failures:
+                        self.http.grips["right"] = .96
+                        blocked = True
+                elif attempts <= failures:
+                    self.http.grips["right"] = reclose
+            self.http.job = dict(id=len(self.http.calls), kind="gripper-"+arm, progress=1.,
+                                 state=state if blocked else "succeeded", finished=self.http.t)
+            return dict(job_id=self.http.job["id"])
+
+        self.http._call = call
+
+    def test_right_release_retries_up_to_four_times_then_retreats(self):
+        for self.row, failures in (("near", 1), ("far", 2), ("near", 3), ("far", 4)):
+            with self.subTest(row=self.row, failures=failures):
+                self.http = Console()
+                self.simulate_blocked_right_release(failures)
+                self.assertEqual(self.run_trial().arm, "left")
+                commands = [(k, b["side"], b.get("target")) for k, b in self.http.calls if k in ("pose", "gripper")]
+                retry = [("gripper", "right", 1.526), ("gripper", "right", 0.),
+                         ("gripper", "left", 1.526), ("pose", "left", None), ("gripper", "left", 0.)]
+                finish = [("gripper", "right", 1.526), ("pose", "right", None), ("gripper", "right", 0.)]
+                first_close = commands.index(("gripper", "left", 0.))
+                self.assertEqual(commands[first_close+1:], retry*failures + finish)
+                targets = [b for k, b in self.http.calls if k == "pose" and b["side"] == "left"]
+                self.assertEqual(len(targets), failures+1)
+                for a, b in zip(targets, targets[1:]):
+                    self.assertEqual(a["xyz"][:2], b["xyz"][:2])
+                    self.assertAlmostEqual(a["xyz"][2]-b["xyz"][2], .01)
+                    for x, y in zip(a["rpy"], b["rpy"]):
+                        self.assertAlmostEqual(x, y)
+
+    def test_free_right_release_stops_after_four_corrections_without_retreat(self):
+        self.simulate_blocked_right_release(5)
+        self.position_cli(self.confirmation_directory(), "--execute", "--confirmation-mode", "free", expected=1)
+        self.inputs.assert_not_called()
+        self.assertAlmostEqual(self.http.positions["left"].position_m[2], .06)
+        self.assertEqual(self.http.grips, dict(left=.42, right=.96))
+        self.assertEqual(self.http.pose_count, 10)
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 21)
+
+    def test_unfinished_right_open_never_reverses(self):
+        self.simulate_blocked_right_release(1, state="running")
+        with self.assertRaisesRegex(RobotTimeout, "right 爪未确认张开到位"):
+            self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 5)
+
+    def test_failed_right_reclose_keeps_left_closed(self):
+        self.simulate_blocked_right_release(1, reclose=.02)
+        with self.assertRaisesRegex(RobotTimeout, "right 爪未确认稳定夹持"):
+            self.run_trial()
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 6)
+        self.assertEqual(self.http.grips["left"], .42)
+        self.assertEqual(self.http.pose_count, 6)
+
+    def test_right_release_correction_uses_latest_left_height_once(self):
+        self.simulate_blocked_right_release(1)
+        changed = False
+
+        def respond(prompt):
+            nonlocal changed
+            word = self.respond(prompt)
+            if word == "move" and self.http.pose_count == 6 and not changed:
+                changed = True
+                pose = self.http.positions["left"]
+                self.http.positions["left"] = replace(pose, position_m=(.137, .002, .093))
+            return word
+
+        self.inputs.side_effect = respond
+        self.assertEqual(self.run_trial().arm, "left")
+        self.assertTrue(changed)
+        self.assertEqual(self.http.pose_count, 8)
+        for actual, expected in zip(self.http.positions["left"].position_m, (.137, .002, .083)):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_right_grip_loss_during_left_reopening_stops_before_lowering(self):
+        self.simulate_blocked_right_release(1)
+        original = self.http._call
+
+        def call(path, body=None, **kwargs):
+            result = original(path, body, **kwargs)
+            if path == "gripper" and body["side"] == "left" and body["target"] > 0 and self.http.pose_count == 6:
+                self.http.grips["right"] = .01
+            return result
+
+        self.http._call = call
+        with self.assertRaisesRegex(RobotError, "right 夹持开度异常"):
+            self.run_trial()
+        self.assertEqual(self.http.pose_count, 6)
+
+    def test_unmoved_left_correction_never_recloses_left_or_releases_right(self):
+        self.simulate_blocked_right_release(1)
+        original = self.http._call
+
+        def call(path, body=None, **kwargs):
+            previous = self.http.positions["left"]
+            result = original(path, body, **kwargs)
+            if path == "pose" and self.http.pose_count == 7:
+                self.http.positions["left"] = previous
+            return result
+
+        self.http._call = call
+        with self.assertRaisesRegex(PlanError, "未确认左爪下移到位"):
+            self.run_trial()
+        self.assertEqual(self.http.grips, dict(left=1.526, right=.42))
+        self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 7)
+
     def test_planner_uses_only_successful_predictions_and_measured_lift(self):
         self.http.pose_failures[1] = dict(state="failed", phase="planning", progress=0.,
                                           error="路径不可达，未下发运动")
