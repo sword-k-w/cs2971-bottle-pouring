@@ -1,0 +1,297 @@
+"""Exercise the public J6 interface without connecting to hardware."""
+
+from math import radians
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pouring_api import J6Controller
+from grab_and_move.test.test_prepare import ConsoleCase
+from robot.errors import RobotError, RobotTimeout
+
+
+def holding_status(status):
+    status.setdefault("drive", {})["enabled"] = False
+    r = status["readings"]
+    h = r["health"]
+    h["motion"]["is_moving"] = (status.get("job") or {}).get("state") == "running"
+    h["execution"].update(arm_state_left="idle", arm_state_right="idle")
+    h["energy"] = dict(has_power_fault=False)
+    h["safety"]["component_health"] = dict.fromkeys(
+        ("body", "head", "chassis", "left_arm", "right_arm", "left_gripper", "right_gripper"), "ok")
+    for side in ("left", "right"):
+        r[side + "_joints"]["velocity"] = [0.] * 6
+
+
+class WristTests(ConsoleCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch("pouring_api.j6.monotonic", lambda: self.t))
+        self.enterContext(patch("pouring_api.j6.sleep", self.advance))
+        self.start = (1., 60., -50., 20., 5., 32.)
+        self.positions["left"] = list(map(radians, self.start))
+        self.hook = holding_status
+
+    def test_all_methods_return_before_motion_and_reject_overlap(self):
+        wrist = J6Controller("offline")
+        for submit in (lambda: wrist.rotate_j6(3, 5), lambda: wrist.rotate_j6_to(37, 5),
+                       lambda: wrist.return_to_ready(5)):
+            entered, resume = Event(), Event()
+
+            def pause(s):
+                holding_status(s)
+                if s["job"].get("state") == "running":
+                    entered.set()
+                    self.assertTrue(resume.wait(2))
+
+            self.hook = pause
+            task = submit()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(task.done())
+                self.assertTrue(self.owned)
+                with self.assertRaisesRegex(RobotError, "正在执行"):
+                    wrist.rotate_j6(1, 5)
+            finally:
+                resume.set()
+            task.result(timeout=2)
+            self.assertFalse(self.owned)
+        self.assertEqual(len(self.jobs), 3)
+
+    def test_refused_submission_rechecks_and_replays_fixed_absolute_angle(self):
+        wrist = J6Controller("offline")
+        submissions = []
+
+        def refused(method, path, body, headers):
+            if path == "/api/joints":
+                submissions.append(body)
+                if len(submissions) == 1:
+                    self.positions["left"][5] = radians(32.1)
+                    raise ConnectionRefusedError("offline")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = refused
+        self.assertAlmostEqual(wrist.rotate_j6(2, 5).result(timeout=2).actual_deg, 34)
+        self.assertEqual(len(submissions), 2)
+        self.assertEqual(submissions[0], submissions[1])
+        self.assertEqual(len(self.jobs), 1)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_retry_before_acquire_never_creates_two_leases(self):
+        wrist = J6Controller("offline")
+        attempts = []
+
+        def reconnect(method, path, body, headers):
+            if path == "/api/control/acquire" and not attempts:
+                attempts.append(self.t)
+                raise ConnectionRefusedError("connect refused")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = reconnect
+        wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(self.posts.count("/api/control/acquire"), 1)
+
+    def test_grip_change_while_reconnecting_blocks_resend(self):
+        wrist = J6Controller("offline")
+        attempts = []
+
+        def reconnect(method, path, body, headers):
+            if path == "/api/joints":
+                attempts.append(self.t)
+                self.grip += .1
+                raise ConnectionRefusedError("connect refused")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = reconnect
+        with self.assertRaisesRegex(RobotError, "开度"):
+            wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.jobs)
+        self.assertEqual(self.posts[-2:], ["/api/stop", "/api/control/release"])
+
+    def test_poll_reconnects_without_duplicate_motion(self):
+        wrist = J6Controller("offline")
+        attempts = []
+
+        def reconnect(method, path, body, headers):
+            if method == "GET" and self.job and len(attempts) < 2:
+                attempts.append(self.t)
+                raise ConnectionResetError("poll failed")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = reconnect
+        self.assertAlmostEqual(wrist.rotate_j6(2, 5).result(timeout=2).actual_deg, 34)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(self.jobs), 1)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_refused_submission_has_finite_retry_budget(self):
+        wrist = J6Controller("offline")
+        attempts = []
+
+        def refused(method, path, body, headers):
+            if path == "/api/joints":
+                attempts.append(self.t)
+                raise ConnectionRefusedError("offline")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = refused
+        with self.assertRaises(ConnectionRefusedError):
+            wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(attempts), 4)
+        self.assertAlmostEqual(attempts[-1]-attempts[0], .7)
+        self.assertEqual(self.posts[-2:], ["/api/stop", "/api/control/release"])
+
+    def test_lost_response_with_no_identifiable_job_cannot_replay(self):
+        wrist = J6Controller("offline")
+        attempts = []
+
+        def timeout(method, path, body, headers):
+            if path == "/api/joints":
+                attempts.append(self.t)
+                raise TimeoutError("unknown submission outcome")
+            self.request(method, path, body, headers)
+
+        self.http.return_value.request.side_effect = timeout
+        with self.assertRaisesRegex(RobotError, "无法确认"):
+            wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.posts[-2:], ["/api/stop", "/api/control/release"])
+
+    def test_relative_absolute_return_and_zero(self):
+        self.ack_only = True
+        wrist = J6Controller("offline")
+        self.assertEqual(wrist.ready_deg, 32)
+        self.positions["left"][5] = radians(31.8)
+        result = wrist.rotate_j6(delta_deg=10., speed_deg_s=5.).result(timeout=2)
+        self.assertAlmostEqual(result.start_deg, 31.8)
+        self.assertAlmostEqual(result.actual_deg, 41.8)
+        self.assertGreater(self.polls, 6)
+        self.assertEqual(result.job_id, "1")
+        self.assertGreater(result.elapsed_s, 1.)
+        self.assertIsNone(wrist.rotate_j6(0, 10).result(timeout=2).job_id)
+        wrist.rotate_j6_to(target_deg=45., speed_deg_s=20.).result(timeout=2)
+        self.assertAlmostEqual(wrist.return_to_ready(speed_deg_s=10.).result(timeout=2).actual_deg, 32.)
+        self.assertEqual(len(self.jobs), 3)
+        for job, target, speed in zip(self.jobs, (41.8, 45., 32.), (5, 20, 10)):
+            self.assertEqual(job["side"], "left")
+            self.assertEqual(job["speed"], radians(speed))
+            for q, expected in zip(job["targets"][0], (*self.start[:5], target), strict=True):
+                self.assertAlmostEqual(q, radians(expected))
+        self.assertNotIn("/api/stop", self.posts)
+        self.assertFalse(self.owned)
+
+    def test_right_arm_named_joints(self):
+        self.positions["right"] = self.positions["left"]
+
+        def reversed_order(s):
+            holding_status(s)
+            s["readings"]["right_grip"]["position"] = .5
+            joints = s["readings"]["right_joints"]
+            joints["name"] = [f"right_arm_joint{i}" for i in range(6, 0, -1)]
+            joints["position"] = joints["position"][::-1]
+
+        self.hook = reversed_order
+        result = J6Controller("offline", "right").rotate_j6(-8, 10).result(timeout=2)
+        self.assertEqual(self.jobs[0]["side"], "right")
+        self.assertAlmostEqual(result.actual_deg, 24.)
+
+    def test_approach_uses_measured_baseline_and_limits_preview_segment(self):
+        approach = SimpleNamespace(joints_deg=self.start, preview=SimpleNamespace(
+            problem=None, start_j6_deg=32., end_j6_deg=39.))
+        self.positions["left"][5] = radians(32.1)
+        wrist = J6Controller("offline", approach=approach)
+        for target in (31., 39.1, 42.5):
+            with self.assertRaises(ValueError):
+                wrist.rotate_j6_to(target, 5).result(timeout=2)
+        self.assertFalse(self.posts)
+        wrist.rotate_j6_to(39, 5).result(timeout=2)
+        self.assertAlmostEqual(wrist.return_to_ready(10).result(timeout=2).actual_deg, 32.)
+        self.positions["left"][0] += .1
+        with self.assertRaisesRegex(RobotError, "J1"):
+            J6Controller("offline", approach=approach)
+
+    def test_validation(self):
+        wrist = J6Controller("offline")
+        for angle, speed in ((True, 5), (2, False), (float("nan"), 5), (1, float("inf")),
+                             (1, 4.999), (1, 20.1), (99, 10), (-99, 10)):
+            with self.subTest(angle=angle, speed=speed), self.assertRaises(ValueError):
+                wrist.rotate_j6_to(angle, speed).result(timeout=2)
+        self.assertFalse(self.posts)
+        with self.assertRaises(ValueError):
+            wrist.rotate_j6(80, 5).result(timeout=2)
+        self.assertFalse(self.jobs)
+        self.assertNotIn("/api/stop", self.posts)
+        self.assertAlmostEqual(wrist.rotate_j6(3, 5).result(timeout=2).actual_deg, 35)
+
+    def test_lost_reply_binds_new_job_without_replaying(self):
+        wrist = J6Controller("offline")
+        def drop_reply(method, path, body, headers):
+            self.request(method, path, body, headers)
+            if path == "/api/joints":
+                raise TimeoutError("lost response")
+
+        self.http.return_value.request.side_effect = drop_reply
+        self.assertAlmostEqual(wrist.rotate_j6(2, 5).result(timeout=2).actual_deg, 34)
+        self.assertEqual(len(self.jobs), 1)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_drift_or_grip_loss_prevents_dispatch(self):
+        wrist = J6Controller("offline")
+        self.grip += .05
+        with self.assertRaisesRegex(RobotError, "开度"):
+            wrist.rotate_j6(3, 5).result(timeout=2)
+        self.grip -= .05
+        wrist = J6Controller("offline")
+        self.positions["left"][4] += .02
+        with self.assertRaisesRegex(RobotError, "J5"):
+            wrist.rotate_j6(3, 5).result(timeout=2)
+        self.assertFalse(self.jobs)
+
+    def test_known_warning_requires_explicit_confirmation(self):
+        def warning(s):
+            holding_status(s)
+            s["readings"]["health"]["safety"]["component_health"]["body"] = "error"
+
+        self.hook = warning
+        with self.assertRaisesRegex(RobotError, "body"):
+            J6Controller("offline")
+        J6Controller("offline", verified_warnings={"body"}).rotate_j6(1, 5).result(timeout=2)
+        with self.assertRaises(ValueError):
+            J6Controller("offline", verified_warnings={"left_arm"})
+
+    def assert_abort(self, mutate, reason, error=RobotError):
+        def fail(s):
+            holding_status(s)
+            if self.job:
+                mutate(s)
+
+        self.hook = fail
+        wrist = J6Controller("offline")
+        with self.assertRaisesRegex(error, reason):
+            wrist.rotate_j6(5, 10).result(timeout=2)
+        with self.assertRaisesRegex(RobotError, "失效"):
+            wrist.return_to_ready(10).result(timeout=2)
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(self.posts[-2:], ["/api/stop", "/api/control/release"])
+
+    def test_job_replaced(self):
+        self.assert_abort(lambda s: s["job"].update(id="other"), "替换")
+
+    def test_failed(self):
+        self.assert_abort(lambda s: s["job"].update(state="failed"), "failed")
+
+    def test_lost_lease(self):
+        self.assert_abort(lambda s: s.update(mine=False), "控制权")
+
+    def test_expired_gripper(self):
+        self.assert_abort(lambda s: s["reading_times"].update(left_grip=self.t - 3), "过期")
+
+    def test_timeout_waiting_for_new_feedback(self):
+        self.assert_abort(lambda s: s.update(arm_poll_paused=True), "超时", RobotTimeout)
+
+    def test_off_target_after_success(self):
+        self.assert_abort(lambda s: s["readings"]["left_joints"].update(position=[*self.positions["left"][:5], 0.]),
+                          "J6 实测")

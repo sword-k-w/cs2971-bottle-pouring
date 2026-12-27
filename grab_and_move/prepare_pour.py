@@ -23,7 +23,7 @@ _JOB_MARGIN_S = 10.
 _TRACE = logging.getLogger(__name__)
 
 
-def joint_degrees(status, side):
+def joint_radians(status, side):
     key = side + "_joints"
     fresh_stamp(status, key)
     data = status["readings"][key]
@@ -34,7 +34,11 @@ def joint_degrees(status, side):
     if names:
         by_name = dict(zip(names, values, strict=True))
         values = [by_name[f"{side}_arm_joint{i}"] for i in range(1, 7)]
-    return tuple(map(degrees, values))
+    return tuple(values)
+
+
+def joint_degrees(status, side):
+    return tuple(map(degrees, joint_radians(status, side)))
 
 
 def _errors(status, side):

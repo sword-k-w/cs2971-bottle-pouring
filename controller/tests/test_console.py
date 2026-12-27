@@ -7,7 +7,7 @@ from math import radians
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from controller.adapters.console import RuntimeConsoleAdapter
+from controller.adapters.console import RuntimeConsoleAdapter, RuntimeJ6Adapter
 from controller.adapters.grasp import GraspAdapter
 from controller.examples.module_fixtures import TASK
 from controller.tests.test_live import LiveGrasp, upright_round
@@ -15,6 +15,8 @@ from controller.tests.test_live import build as build_controller
 from grab_and_move import HeldBottle, finish_move, prepare_move, prepare_pour_pose
 from grab_and_move.pour_console import JointJobConflict
 from grab_and_move.prepare_pour import POUR_POSE_DEG
+from pouring_api import J6Controller
+from pouring_api.tests.test_j6 import holding_status
 from robot.errors import RobotError, RobotTimeout
 from robot.tests.test_x1_offline import make_round
 from robot.tests.test_x1_runtime import FakeX1, build
@@ -394,6 +396,83 @@ class ConsoleTests(ConsoleCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.requests.count("/api/stop"), 1)
         self.assertEqual(self.requests[-1], "/api/control/release")
+
+    def test_pour_j6_reuses_lease_and_waits_for_actual_success(self):
+        def feedback(status):
+            holding_status(status)
+            if self.job and self.job["state"] == "succeeded":
+                status["readings"]["left_joints"]["position"] = self.posts[-1]["targets"][0]
+
+        self.hook = feedback
+        self.ack_only = True
+        with self.runtime, patch("pouring_api.j6.sleep", self.advance):
+            with self.assertRaisesRegex(RobotError, "requires_pour"):
+                RuntimeJ6Adapter(self.runtime.grasp())
+            adapter = RuntimeJ6Adapter(self.handoff())
+            with self.assertRaisesRegex(RobotError, "持瓶侧"):
+                J6Controller(adapter, arm="right")
+            wrist = J6Controller(adapter)
+            self.assertAlmostEqual(wrist.rotate_j6(10, 5).result(timeout=2).actual_deg, 10)
+            self.assertGreater(self.polls, 3)
+            self.assertAlmostEqual(wrist.return_to_ready(10).result(timeout=2).actual_deg, 0)
+            self.assertNotIn("/api/control/release", self.requests)
+            self.runtime.reset()
+            with self.assertRaisesRegex(RobotError, "inactive_grant"):
+                adapter.status()
+            self.runtime.finish()
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.requests.count("/api/control/acquire"), 1)
+        self.assertEqual(self.requests.count("/api/control/release"), 1)
+        self.assertNotIn("/api/stop", self.requests)
+
+    def test_j6_runtime_retries_refusal_then_recovers_lost_ack_under_one_lease(self):
+        def feedback(status):
+            holding_status(status)
+            if self.job and self.job["state"] == "succeeded":
+                status["readings"]["left_joints"]["position"] = self.posts[-1]["targets"][0]
+
+        self.hook = feedback
+        self.lost_reply = True
+        submit = self.connection.submit_joints
+        attempts = []
+
+        def flaky(*args):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise ConnectionRefusedError("connect refused")
+            return submit(*args)
+
+        with self.runtime, patch("pouring_api.j6.sleep", self.advance), \
+                patch.object(self.connection, "submit_joints", side_effect=flaky):
+            wrist = J6Controller(RuntimeJ6Adapter(self.handoff()))
+            self.assertAlmostEqual(wrist.rotate_j6(8, 5).result(timeout=2).actual_deg, 8)
+            self.runtime.reset()
+            self.runtime.finish()
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0][:3], attempts[1][:3])
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.requests.count("/api/control/acquire"), 1)
+        self.assertNotIn("/api/stop", self.requests)
+
+    def test_pour_adapter_rejects_unrelated_commands(self):
+        with self.runtime:
+            adapter = RuntimeJ6Adapter(self.handoff())
+            with adapter.control():
+                status = adapter.status()
+                status["readings"]["left_joints"]["position"][0] = .1
+                with self.assertRaises(RobotError):
+                    adapter.joints("left", (.1, 0., 0., 0., 0., .1), .1)
+                with self.assertRaises(RobotError):
+                    adapter.joints("right", (0.,) * 6, .1)
+                with self.assertRaises(RobotError):
+                    adapter.joints("left", (0.,) * 6, 1.)
+                with self.assertRaises(RobotError):
+                    adapter.joint_home("left")
+                with self.assertRaises(RobotError):
+                    adapter.lift(.5)
+            self.runtime.reset()
+            self.runtime.finish()
+        self.assertFalse(self.posts)
 
     def test_stage_authority_and_reset(self):
         with self.runtime:

@@ -2,6 +2,8 @@
 
 真机分阶段测试和验收流程见 [`docs/real-robot-pouring-test.md`](../docs/real-robot-pouring-test.md)。
 
+需要按关节角控制持瓶腕部时，参见 [J6 旋转接口与控制台接入示例](../pouring_api/README.md)。默认执行器仍按瓶身倾角控制。
+
 本模块采用混合闭环：VLA可用于回正状态下的小范围预倾倒姿态修正；机械臂随后执行受限短试流，由顶部相机验证液流是否进入量筒。正式定量倾倒仍由确定性的J6脉冲、回正、静置和量筒读数闭环完成。
 
 VLA不能自行宣布对准成功，也不负责决定最终液量。每次VLA修正后必须更新经实测反馈确认的直立参考姿态，并由`ExecutorFlowAligner`重新短试流验证。VLA后端需要实现`VlaMotionBackend.adjust_pour_pose()`；Wall-X或Dream的网络协议和动作播放仍由机器人侧适配器负责。

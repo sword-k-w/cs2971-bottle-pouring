@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from robot.errors import RobotError
 from grab_and_move.pick import PosePlanRejected
-from grab_and_move.pivot import (PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
+from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
                                  preview_j6, rotation, validate_motion)
 from grab_and_move.pivot_control import TiltController, align, check_adjustment, check_move
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
@@ -31,7 +31,7 @@ POSE = ARM.fk(Q)
 MOUTH, _ = BOTTLE.geometry(POSE, ARM.tcp)
 LIP = MOUTH + .01*np.array([0., -np.cos(np.pi/6), -.5])
 RIM = LIP+[0, 0, -.09]
-J6_END = ARM.fk(np.r_[Q[:5], np.deg2rad(42.5)])
+J6_END = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG)])
 J6_RIM = BOTTLE.lip_geometry(J6_END, ARM.tcp)[0]-[0., 0., .09]
 PLAN = dict(direction_xy=[0, -1], pivot_m=LIP.tolist(), rim_m=RIM.tolist(), mouth_m=MOUTH.tolist())
 
@@ -43,29 +43,29 @@ def establish(**updates):
 class PivotTests(TestCase):
     def test_j6_prediction_uses_fitted_bottle_and_fixed_first_five_joints(self):
         bottle = replace(BOTTLE, upright_rpy_deg=(5., 0., 0.), lateral_local_m=(.003, 0., 0.))
-        goal = ARM.fk(np.r_[Q[:5], np.deg2rad(47.5)])
+        goal = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + 5.)])
         lip, _ = bottle.lip_geometry(goal, ARM.tcp)
         with patch.object(ArmModel, "check_joints", wraps=ARM.check_joints) as checks:
             prediction = preview_j6(ARM, bottle, np.rad2deg(Q).tolist(), lip-[0., 0., .09])
         self.assertIsNone(prediction.problem)
-        self.assertAlmostEqual(prediction.end_j6_deg, 47.5)
+        self.assertAlmostEqual(prediction.end_j6_deg, J6_POUR_TILT_DEG + 5.)
         np.testing.assert_allclose(prediction.pour_lip_m, lip, atol=1e-9)
         samples = np.array([call.args[0] for call in checks.call_args_list])
         np.testing.assert_allclose(samples[:, :5], np.tile(Q[:5], (len(samples), 1)))
         self.assertLessEqual(np.max(np.abs(np.diff(samples[:, 5]))), np.deg2rad(.5)+1e-9)
-        self.assertAlmostEqual(np.rad2deg(samples[-1, 5]), 47.5)
+        self.assertAlmostEqual(np.rad2deg(samples[-1, 5]), J6_POUR_TILT_DEG + 5.)
 
     def test_j6_prediction_checks_sweep_clearance_and_start_tilt(self):
-        rim = J6_RIM+[0., 0., .06]
+        rim = J6_RIM+[0., 0., .07]
         BOTTLE.check_gap(*BOTTLE.geometry(POSE, ARM.tcp), rim)
         self.assertIn("净空不足", preview_j6(ARM, BOTTLE, np.rad2deg(Q).tolist(), rim).problem)
         with self.assertRaisesRegex(RobotError, "已达到预计出液角"):
-            preview_j6(ARM, BOTTLE, [0., 125., -73., -52., 0., 44.], J6_RIM)
+            preview_j6(ARM, BOTTLE, [0., 125., -73., -52., 0., J6_POUR_TILT_DEG + 1.5], J6_RIM)
 
     def test_j6_setup_cannot_command_the_pour_itself(self):
-        joints = [0., 125., -73., -52., 0., 41.]
+        joints = [0., 125., -73., -52., 0., J6_POUR_TILT_DEG - 1.5]
         view = SimpleNamespace(left=ARM.fk(np.deg2rad(joints)), joints_deg=joints)
-        target = ARM.fk(np.r_[Q[:5], np.deg2rad(43.)])
+        target = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + .5)])
         with self.assertRaisesRegex(PosePlanRejected, "不得达到预计出液角"):
             check_move(ARM, BOTTLE, view, target, J6_RIM, PLAN_LIMITS["approach"], approach_only=True)
 
@@ -835,7 +835,7 @@ class SessionTests(TestCase):
             data = unpack(request)
             reply = self.observation(data, rim=J6_RIM)
             if data["stage"] == "approach":
-                self.assertEqual(data["j6_preview"]["pour_tilt_deg"], 42.5)
+                self.assertEqual(data["j6_preview"]["pour_tilt_deg"], J6_POUR_TILT_DEG)
                 self.assertIn("J1–J5 固定", request["messages"][0]["content"])
                 reply.update(data["current"]["left"], action="j6_ready")
             return answer(reply)
@@ -844,7 +844,8 @@ class SessionTests(TestCase):
         with self.session as driver:
             result = align(driver, self.planner, ARM, approach_only=True)
         self.assertEqual(result.moves, 0)
-        self.assertAlmostEqual(result.preview.end_j6_deg, 42.5)
+        np.testing.assert_allclose(result.joints_deg, np.rad2deg(Q), atol=1e-8)
+        self.assertAlmostEqual(result.preview.end_j6_deg, J6_POUR_TILT_DEG)
         self.assertAlmostEqual(result.angle_deg, BOTTLE.angle(POSE))
         self.assertEqual(self.api.chat.completions.create.call_count, 2)
         self.assertEqual(self.http.pose_count, 0)

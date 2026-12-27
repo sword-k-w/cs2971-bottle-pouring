@@ -9,6 +9,7 @@
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
+| [单独旋转持瓶臂 J6](../pouring_api/README.md) | `wrist = J6Controller(console, arm="left")` | 相对旋转、绝对定位或返回起点，立即返回 Future，后台复核实测关节角 |
 | [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(...)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 左臂绕虚拟支点调整瓶身绝对倾角，30–90°、5–20°/s，待真机验证 |
 | [放回原瓶位](PLACE.md) | `place_bottle(devices, held, console=console, planner=planner)` | 左侧桌面换抓或右侧空中交接，落盘松爪、撤离复核后闭合空爪，同侧手臂关节回零 |
 

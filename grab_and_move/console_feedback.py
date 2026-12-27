@@ -11,6 +11,7 @@ from .pick import HeldBottle
 
 RETRY_DELAYS = (.1, .2, .4)
 HOLD_MIN_RAD = .10
+SITE_WARNINGS = frozenset(("body", "left_gripper", "right_gripper"))
 
 
 class TelemetryUnavailable(TransientReadError):
@@ -49,6 +50,31 @@ def fresh_stamp(status, key):
     else:
         return stamp
     raise TelemetryUnavailable(f"控制台 {key} 反馈缺失或过期（{reason}）")
+
+
+def healthy(status, *, warnings=frozenset(), before_control=False):
+    def require(condition, message):
+        if not condition:
+            raise RobotError(message)
+
+    fresh_stamp(status, "health")
+    r = status["readings"]
+    health = r["health"]
+    require(status.get("connected") is True and not status.get("telemetry_paused")
+            and status["drive"].get("enabled") is False
+            and health["motion"].get("is_navigating") is False, "设备未就绪或底盘正在导航")
+    safety = health["safety"]
+    require(status.get("estopped") is False and safety["emergency_stop_active"] is False and not safety["fault_alerts"]
+            and health["health"]["active_error_count"] == 0
+            and health["energy"]["has_power_fault"] is False, "急停、机器人健康或供电异常")
+    components = safety["component_health"]
+    for key in ("body", "chassis", "head", "left_arm", "right_arm", "left_gripper", "right_gripper"):
+        if key in SITE_WARNINGS and key in warnings and components.get(key) == "error":
+            continue
+        require(components.get(key) == "ok", f"{key} 健康状态未确认，请现场排查")
+    if not before_control:
+        fresh_stamp(status, "mode")
+        require(r["mode"]["mode"] == 1, "请在控制台切换到关节模式")
 
 
 def pose_observer(held: HeldBottle | Arm | None, logger: logging.Logger):
