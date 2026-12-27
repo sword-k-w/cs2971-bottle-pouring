@@ -48,6 +48,10 @@ def _parse_pose(data, now_s, last_stamp):
     return MapPose(x, y, atan2(2*(d*c+a*b), d*d+a*a-b*b-c*c), stamp_ns)
 
 
+class VelocityUpdateTimeout(RobotError):
+    """The velocity deadline expired. This alone does not confirm a stop."""
+
+
 class VelocityGuard:
     """单独线程监测控制循环。失效后锁定本次操作并独立请求停车。"""
 
@@ -61,8 +65,10 @@ class VelocityGuard:
         self.worker = Thread(target=self._watch, daemon=True)
 
     def check(self):
-        if self.fault or self.quit.is_set() or self._clock() >= self.deadline:
-            raise RobotError(self.fault or "速度控制周期超时")
+        if self.quit.is_set():
+            raise RobotError(self.fault or "速度监测已退出")
+        if self.fault or self._clock() >= self.deadline:
+            raise VelocityUpdateTimeout(self.fault or "速度控制周期超时")
 
     def arm(self, timeout_s: float):
         self.check()

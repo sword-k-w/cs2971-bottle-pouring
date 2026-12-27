@@ -8,6 +8,7 @@ from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_
 from grab_and_move.route_execution import Checkpoint, point, stationary, verify_end, verify_start
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.tracking import pose_error, track_drive
+from robot.base_velocity import VelocityUpdateTimeout
 from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 
 
@@ -46,16 +47,22 @@ class RouteRecovery:
 
 
 def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, auto_localize=False):
-    """调用前已确认零速指令应答。只在原租约和原速度模式下重新读取反馈。"""
+    """普通读故障已有零速应答。看门狗超时须另验独立停车和 SDK 零速，始终使用原租约。"""
     if auto_localize and isinstance(error, MapStreamUnavailable):
         raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
     events = log.setdefault("recoveries", [])
-    start = monotonic()
+    watchdog = isinstance(error, VelocityUpdateTimeout)
+    start = min(guard.deadline, monotonic()) if watchdog else monotonic()
     event = dict(stage=checkpoint.stage, progress_m=checkpoint.progress_m,
                  pose=point(checkpoint.pose), error=str(error), t=start-log["start"],
                  attempts=[], verified=False)
     events.append(event)
-    print(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。", flush=True)
+    if watchdog:
+        event.update(watchdog=True, zero_ack=False)
+        guard.begin_watchdog_recheck(base, event)
+        print(f"阶段 {checkpoint.stage} 看门狗超时，独立停车与零速均已应答。保留控制权，复核通过后自动续跑。", flush=True)
+    else:
+        print(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。", flush=True)
     for delay in RETRY_DELAYS:
         number = recovery.retry(error)
         sleep(delay)
@@ -67,19 +74,30 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
             base.verify_velocity_mode()
             stopped = stationary(base, guard, timeout=min(3., 6.-(monotonic()-start)),
                                  reference=checkpoint.pose)
-            console.stationary()  # Independent odometry and motion flags, not just zero ACK.
+            if watchdog:
+                # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
+                console.stationary(retry=False)
+            else:
+                console.stationary()
             base.verify_velocity_mode()
-        except TransientReadError as exc:
-            if auto_localize and isinstance(exc, MapStreamUnavailable):
+        except (TransientReadError, MapStreamUnavailable) as exc:
+            # 看门狗复核期间地图断流也只在原租约内重读，不能转入释放、重启定位、重新接管流程。
+            if not watchdog and isinstance(exc, MapStreamUnavailable) and auto_localize:
+                raise
+            if not watchdog and not isinstance(exc, TransientReadError):
                 raise
             error = exc
             attempt["error"] = str(exc)
             continue
         if monotonic()-start >= 6.:
             break
+        if watchdog:
+            guard.finish_watchdog_recheck()
         event.update(verified=True, stopped_pose=point(stopped), pause_s=monotonic()-start)
         print(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。", flush=True)
         return stopped
+    if watchdog:
+        raise RobotError("看门狗停车复核超限，保持停车并退出") from error
     raise RobotError("只读重连超限，保持停车并退出") from error
 
 

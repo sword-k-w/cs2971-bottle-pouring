@@ -9,6 +9,7 @@ from math import ceil, cos, degrees, hypot, radians, sin
 from pathlib import Path
 from statistics import median
 import sys
+from threading import Thread
 from time import monotonic
 
 from grab_and_move.routes import BaseGoal, ROUTES, Stage, angle, load_standard_route
@@ -19,7 +20,7 @@ from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import read_ground_error
 from grab_and_move.route_execution import Checkpoint, follow_stages, point, verify_start, wait_period
 from robot.base_velocity import SdkVelocityBase, VelocityGuard, _parse_pose
-from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
+from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
 BACKENDS = ("sdk", "console")
 TRIALS = ("zero", "turn", "drive", *ROUTES)
@@ -205,12 +206,63 @@ def route_probe(console, base, log, *, auto_localize=False, recovering=False):
             console.stationary()
 
 
+def _stop_confirmed(reply, elapsed):
+    flags = [reply[key] for key in ("ok", "success", "is_success") if key in reply]
+    return (elapsed < .25 and not reply.get("error") and reply.get("errors", []) == []
+            and all(flag is True for flag in flags)
+            and (bool(flags) or reply.get("errors") == []))
+
+
 class Guard(VelocityGuard):
     def __init__(self, console):
         self.next_heartbeat = 0.
         self.console = console
-        super().__init__(stop=lambda: console._call("stop", {}, timeout_s=.25),
-                         read_motion=self._motion, clock=monotonic)
+        self.stop_ack = False
+        self.stop_ms = None
+        self.rechecking = False
+        super().__init__(stop=self._independent_stop, read_motion=self._motion, clock=monotonic)
+
+    def _independent_stop(self):
+        start = monotonic()
+        reply = self.console._call("stop", {}, timeout_s=.25)
+        elapsed = monotonic()-start
+        self.stop_ms = elapsed*1000
+        self.stop_ack = _stop_confirmed(reply, elapsed)
+
+    def arm(self, timeout_s):
+        if self.rechecking or (not self.worker.is_alive() and not self.fault):
+            raise StopUnconfirmed("复核未通过或速度监测未运行")
+        super().arm(timeout_s)
+
+    def begin_watchdog_recheck(self, base, event):
+        # 主循环可能先于监测线程发现超时。等原线程发完停车指令，不能与它并发续跑。
+        self.worker.join(timeout=.35)
+        event.update(stop_ms=self.stop_ms, stop_ack=self.stop_ack)
+        if self.worker.is_alive() or self.quit.is_set() or not self.fault or not self.stop_ack:
+            if self.fault and self.stop_ms is not None:
+                self.fault = "看门狗独立停车应答未确认，禁止续跑"
+            raise StopUnconfirmed("看门狗独立停车应答未确认，禁止续跑")
+        # 此时同步 SDK 写入均已返回。即使上条速度指令迟于独立停车才应答，也要再确认零速。
+        self.rechecking = True
+        try:
+            base.stop_base()
+        except Exception as exc:
+            self.fault = "看门狗停车后 SDK 零速应答未确认，禁止续跑"
+            raise StopUnconfirmed(self.fault) from exc
+        event["zero_ack"] = True
+        self.stop_ack, self.stop_ms = False, None
+        self.next_heartbeat = 0.
+        self.deadline = float("inf")
+        replacement = Thread(target=self._watch, daemon=True)
+        replacement.start()
+        self.worker = replacement
+        self.fault = None
+
+    def finish_watchdog_recheck(self):
+        self.check()
+        if not self.worker.is_alive():
+            raise RobotError("新的速度监测线程未运行，禁止续跑")
+        self.rechecking = False
 
     def _motion(self):
         if monotonic() >= self.next_heartbeat:
@@ -314,9 +366,7 @@ def _verify_stop_channel(console, log):
     reply = console._call("stop", {}, timeout_s=.25)
     elapsed = monotonic() - start
     log["stop_probe_ms"] = elapsed * 1000
-    flags = [reply[key] for key in ("ok", "success", "is_success") if key in reply]
-    if (elapsed >= .25 or reply.get("errors") or any(flag is not True for flag in flags)
-            or (not flags and reply.get("errors") != [])):
+    if not _stop_confirmed(reply, elapsed):
         raise RobotError("独立停车请求未明确成功，禁止续跑")
     console.stationary()
     log["stop_probe_ok"] = True
@@ -366,7 +416,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
                     try:
                         with console.drive_feedback(guard) if auto_localize or manual_resume else nullcontext():
                             follow_stages(base, guard, lambda origin: stages_for(log["trial"], origin),
-                                          log=log, recover=recover, resume=resume)
+                                          log=log, recover=recover, resume=resume,
+                                          recover_watchdog=recover if auto_localize else None)
                     except (MapStreamUnavailable, TransientReadError) as exc:
                         if not auto_localize:
                             raise
