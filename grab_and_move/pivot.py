@@ -20,7 +20,6 @@ PLANE_TOL_M = .002
 LIP_HEIGHT_M = (.005, .15)
 MOUTH_TOL_M = .005
 LIP_TOL_M = .003
-AXIS_TOL_DEG = 2.
 AXIS_PRIOR_TOL_DEG = 15.
 J6_POUR_TILT_DEG = 42.5  # Expected onset of flow, not a joint angle.
 
@@ -218,9 +217,6 @@ class GripFit:
         check(n @ self.prior.axis_local >= np.cos(radians(AXIS_PRIOR_TOL_DEG)), "瓶轴与直立先验偏差过大")
         sample = self._bottle(offset, n)
         check(sample.angle(pose) <= 90.000001, "观测瓶身超过水平")
-        # Fit visual position samples without treating pairwise differences as evidence of slip.
-        for _, old_axis in self.samples:
-            check(n @ old_axis >= np.cos(radians(AXIS_TOL_DEG)), "多帧夹持瓶轴不一致")
         if lip_m is not None:
             sample.check_lip(pose, tcp, vector(lip_m), aligned_rim)
         return offset, n

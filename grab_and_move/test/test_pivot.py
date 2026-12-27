@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from robot.errors import RobotError
 from grab_and_move.pick import PosePlanRejected
+from grab_and_move.pick_confirmation import ConfirmationFree
 from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
                                  preview_j6, rotation, validate_motion)
 from grab_and_move.pivot_control import TiltController, align, check_adjustment, check_move
@@ -400,8 +401,34 @@ class SessionTests(TestCase):
         self.assertEqual(self.http.pose_count, 0)
         self.assertFalse(self.http.commands)
 
+    def test_axis_scatter_does_not_abort_approach_or_full_alignment(self):
+        def respond(**request):
+            data = unpack(request)
+            reply = self.observation(data, rim=J6_RIM if only else RIM)
+            stage = data["stage"]
+            # Opposite 3° errors must both contribute to the fitted axis.
+            if stage in ("grip", "approach"):
+                error = 3 if stage == "grip" else -3
+                reply["axis"] = Rotation.from_euler("x", error, degrees=True).apply(reply["axis"]).tolist()
+            if stage == "approach":
+                reply.update(data["current"]["left"], action="j6_ready" if only else "near")
+            elif stage == "fine":
+                reply.update(data["current"]["left"], action="aligned")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = respond
+        for only in (True, False):
+            with self.subTest(approach_only=only), monitored(self.http, self.cal, self.http, SimpleNamespace) as driver:
+                result = align(driver, self.planner, ARM, approach_only=only)
+                if only:
+                    self.assertAlmostEqual(result.angle_deg, BOTTLE.angle(POSE))
+                else:
+                    np.testing.assert_allclose(result.bottle.axis_local, BOTTLE.axis_local, atol=1e-9)
+        self.assertEqual(self.http.pose_count, 0)
+        self.assertFalse(self.http.commands)
+
     def test_reject_bad_axis_or_bad_final_lip(self):
-        for stage, error in [("fine", "夹持瓶轴"), ("pivot", "视觉下沿")]:
+        for stage, error in [("fine", "瓶轴与直立先验偏差过大"), ("pivot", "视觉下沿")]:
             def respond(**request):
                 data = unpack(request)
                 reply = self.observation(data)
@@ -409,7 +436,7 @@ class SessionTests(TestCase):
                     reply.update(data["current"]["left"], action="near" if data["stage"] == "approach" else "aligned")
                 if data["stage"] == stage:
                     if stage == "fine":
-                        reply["axis"] = Rotation.from_euler("x", 3, degrees=True).apply(reply["axis"]).tolist()
+                        reply["axis"] = Rotation.from_euler("x", 16, degrees=True).apply(reply["axis"]).tolist()
                     else:
                         reply["pivot_m"] = (LIP + [0., 0., .004]).tolist()
                 return answer(reply)
@@ -823,6 +850,10 @@ class SessionTests(TestCase):
         with patch("grab_and_move.test.live_pivot.calibration") as load, patch("sys.stderr"), \
              patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"):
             for flags in (["--execute", "--approach-only", "--tilt", "42.5", "5"],
+                          ["--check", "--confirmation-mode", "free"],
+                          ["--capture", "--confirmation-mode", "free"],
+                          ["--execute", "--tilt", "42.5", "5", "--confirmation-mode", "free"],
+                          ["--approach-only", "--confirmation-mode", "free"],
                           ["--approach-only", "--check"], ["--approach-only", "--capture"], ["--execute"]):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit) as result:
                     main(["--server", "offline", *flags])
@@ -914,12 +945,14 @@ class SessionTests(TestCase):
              patch("grab_and_move.test.live_pivot.PickHTTP", return_value=self.http), \
              patch("grab_and_move.test.live_pivot.TiltController") as tilt, \
              patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"), \
-             patch("openai.OpenAI") as client, patch("builtins.input", return_value="verified"), \
+             patch("openai.OpenAI") as client, patch("builtins.input") as ask, \
              patch("grpc.insecure_channel"), patch("x2robot.sdk.SystemStub") as system, \
              patch("x2robot.sdk.LeftArmControllerStub", return_value=self.http):
             client.return_value.__enter__.return_value = self.api
             system.return_value.get_model_type.return_value.model_type = 2
-            main(["--reference", str(self.root), "--server", "offline", "--approach-only", "--execute"])
+            main(["--reference", str(self.root), "--server", "offline", "--approach-only", "--execute",
+                  "--confirmation-mode", "free"])
+            ask.assert_not_called()
             tilt.assert_not_called()
         self.assertEqual(stages, ["grip", "approach", "approach", "approach"])
         self.assertEqual(self.http.pose_count, 1)
@@ -959,6 +992,36 @@ class SessionTests(TestCase):
         with patch("builtins.input") as ask, self.assertRaisesRegex(RobotError, "健康"):
             precheck(self.http, self.cal, prepared=True)
         ask.assert_not_called()
+        self.assertFalse(self.http.calls)
+
+    def test_free_does_not_extend_to_virtual_pivot_rotation(self):
+        with patch("grab_and_move.test.live_pivot.PickHTTP") as http, self.assertRaisesRegex(RobotError, "仅适用于"):
+            with open_pour("offline.invalid", self.root, client=self.api, model="offline",
+                           confirmation=ConfirmationFree()):
+                self.fail("不应进入旋转会话")
+        http.assert_not_called()
+
+    def test_free_rechecks_before_takeover_and_rejects_new_faults(self):
+        self.prepared()
+        self.http.component_errors = {"body"}
+        initial = self.http.readings()
+        for fault in ("estopped", "active_error_count", "has_power_fault", "left_arm", "left_gripper"):
+            changed = self.http.readings()
+            health = changed["readings"]["health"]
+            if fault == "estopped":
+                changed["estopped"] = True
+            elif fault == "active_error_count":
+                health["health"][fault] = 1
+            elif fault == "has_power_fault":
+                health["energy"][fault] = True
+            else:
+                health["safety"]["component_health"][fault] = "error"
+            with self.subTest(fault=fault), patch("builtins.input") as ask, \
+                    patch.object(self.http, "ready", side_effect=[initial, changed]) as ready:
+                with self.assertRaisesRegex(RobotError, "健康"):
+                    precheck(self.http, self.cal, prepared=True, confirmation=ConfirmationFree())
+                self.assertEqual(ready.call_count, 2)
+                ask.assert_not_called()
         self.assertFalse(self.http.calls)
 
     def test_new_component_error_aborts_after_verification(self):
