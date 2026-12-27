@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from controller.interfaces import PourStopError
+from controller.models.wall_oss import load_api_key
 from controller.types import (
     BottleState,
     CylinderState,
@@ -139,7 +139,7 @@ def _request(args: argparse.Namespace, ready: PourReady) -> AlignmentRequest:
 
 
 def _api() -> WallOssApiClient:
-    return WallOssApiClient(os.environ.get("WALL_OSS_API_KEY", ""))
+    return WallOssApiClient(load_api_key())
 
 
 def _save(path: Path, value: object) -> None:
