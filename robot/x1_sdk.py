@@ -352,6 +352,31 @@ class X1SdkConnection:
     def lift_status(self, timeout_s: float) -> dict[str, Any]:
         return self._console("status?page=lift-head", "GET", self._console_token(), timeout_s=timeout_s)
 
+    def chassis_status(self, timeout_s: float) -> dict[str, Any]:
+        return self._console("status?page=chassis", "GET", self._console_token(), timeout_s=timeout_s)
+
+    def left_joint_states(self, timeout_s: float) -> Any:
+        self._console_token()
+        return self._stubs["left_arm"].get_joint_states(timeout=timeout_s)
+
+    def camera_reply(self, method: str, timeout_s: float) -> dict[str, Any]:
+        if method not in ("HeadCamera/GetRGBImage", "HeadCamera/GetDepthImage",
+                          "LeftArmCamera/GetRawImage", "RightArmCamera/GetRawImage"):
+            raise RobotError("unknown_camera_method")
+        return self._console("rpc", "POST", self._console_token(),
+                             {"key": method, "data": {}}, timeout_s=timeout_s)
+
+    def submit_pose(self, side: str, xyz: tuple[float, ...], rpy: tuple[float, ...],
+                    timeout_s: float) -> dict[str, Any]:
+        body = {"side": side, "frame": side + "_arm_neutral", "execution": "single_arm_ik",
+                "xyz": list(xyz), "rpy": list(rpy), "speed": .025, "angular_speed": radians(10)}
+        return self._console("pose", "POST", self._console_token(), body, timeout_s=timeout_s)
+
+    def submit_gripper(self, side: str, target: float, speed: float,
+                       timeout_s: float) -> dict[str, Any]:
+        return self._console("gripper", "POST", self._console_token(),
+                             {"side": side, "target": target, "speed": speed}, timeout_s=timeout_s)
+
     def submit_joints(self, side: str, positions: tuple[float, ...], speed: float,
                       timeout_s: float) -> dict[str, Any]:
         """Submit once. Only an explicit conflict is safe to handle as a refusal."""
@@ -498,7 +523,8 @@ class X1SdkConnection:
             response = connection.getresponse()
             if path == "joints" and response.status == 409:
                 raise ConsoleJointConflict("console_joints_conflict")
-            pose_request = path in ("joints", "lift", "status?page=arms", "status?page=lift-head")
+            pose_request = path in ("joints", "lift", "pose", "gripper", "status?page=arms",
+                                    "status?page=lift-head", "status?page=chassis")
             if response.status != 200 and not (pose_request and 200 <= response.status < 300):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())

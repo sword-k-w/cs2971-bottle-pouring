@@ -29,7 +29,13 @@ from .types import (
     SessionPhase,
     Task,
 )
-from .validation import validate_binding, validate_hold, validate_session
+from .validation import (
+    validate_binding,
+    validate_hold,
+    validate_session,
+    validate_start,
+    validate_reset_hold,
+)
 
 
 class TaskState(str, Enum):
@@ -165,6 +171,7 @@ class TaskController:
         reset_factory: Callable[[Robot, PourReady], ResetController],
         log: TaskLog | None = None, scenario: Scenario = "experiment",
         operator: Operator | None = None,
+        confirm_no_flow: Callable[[], bool] | None = None,
     ) -> None:
         self.robot = robot
         self.grasp_factory = grasp_factory
@@ -178,6 +185,7 @@ class TaskController:
             raise ValueError("unknown_scenario")
         self.scenario = scenario
         self.operator = operator
+        self.confirm_no_flow = confirm_no_flow
 
     @property
     def state(self) -> TaskState:
@@ -253,7 +261,7 @@ class TaskController:
             executor = self.executor_factory(self.robot.start_pour(ready), ready)
             self._check_binding(executor, ready, "pour")
             before_pour = executor.get_state()
-            validate_hold(before_pour)
+            validate_start(ready, before_pour)
             self._check_binding(executor, ready, "pour")
 
             self.log.transition(TaskState.POURING)
@@ -282,8 +290,24 @@ class TaskController:
             if after_pour is None:
                 self._check_binding(executor, ready, "pour")
                 after_pour = executor.get_state()
-                validate_hold(after_pour)
+                validate_reset_hold(ready, after_pour)
                 self._check_binding(executor, ready, "pour")
+
+            if ready.preparation is not None:
+                self.log.progress("checking_no_flow")
+                if self.confirm_no_flow is None or self.confirm_no_flow() is not True:
+                    raise ValueError("flow_stop_unverified")
+                # Re-sample after the camera wait. Never reuse a revoked pour
+                # view when the operator has chosen to finish from pause.
+                if self.robot.phase == "paused":
+                    view = self.robot.stage.view
+                    after_pour = self._verify_hold(self.hold_factory(view, ready), ready, "paused")
+                else:
+                    self._check_binding(executor, ready, "pour")
+                    after_pour = executor.get_state()
+                    validate_reset_hold(ready, after_pour)
+                    self._check_binding(executor, ready, "pour")
+                self.log.progress(f"reset_handoff no_flow=true tilt_deg={after_pour.angle_deg:.2f}")
 
             reset_devices = self.robot.start_reset()
             self.log.transition(TaskState.RETURNING)

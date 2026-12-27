@@ -11,7 +11,8 @@ from uuid import uuid4
 
 from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WARNINGS, TelemetryUnavailable,
                                             finite_number, fresh_stamp, healthy, holding_opening)
-from grab_and_move.pick import LiftGripLost, ModeReadConflict, PosePlanRejected, _check_target, check_receive_gap
+from grab_and_move.pick import (MAX_OBSERVATION_RETRIES, LiftGripLost, ModeReadConflict, ObservationChanged,
+                                PosePlanRejected, _check_target, check_receive_gap)
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
@@ -329,17 +330,11 @@ def stationary(status, cal, *, warnings=frozenset(), before_control=False):
     check_joint_speeds(status)
 
 
-def unchanged(a, b, cal, *, warnings=frozenset(), held=(), receiving=False):
-    for status in (a, b):
-        stationary(status, cal, warnings=warnings)
-    for arm in SIDES:
-        if receiving and arm == "right":
-            continue
-        d, angle = pose_error(*(endpoint(s, arm).pinch(cal["tcp_offset_m"][arm]) for s in (a, b)))
-        # 已持瓶侧由 _check_held 检查实际开度，空爪仍须保持原开度。
-        require(d <= .005 and angle <= 1. and
-                (arm in held or abs(opening(b, arm)-opening(a, arm)) <= .04),
-                "观测后机械臂或夹爪发生变化")
+class ArmDrift(RobotError):
+    """两次停稳读数不一致。仅采图和下发前检查可将其转为重观测。"""
+
+
+def unchanged_base_and_head(a, b):
     def base(s):
         p = s["readings"]["odom"]["pose"]["pose"]
         return tuple(p["position"][k] for k in "xy"), tuple(p["orientation"][k] for k in "xyzw")
@@ -347,6 +342,22 @@ def unchanged(a, b, cal, *, warnings=frozenset(), held=(), receiving=False):
     require(dist(xy, xy2) <= .005 and dist(q, q2) <= .005 and all(
         abs(a["readings"]["head"][k]-b["readings"]["head"][k]) <= .01 for k in ("yaw", "pitch")),
         "观测后底盘或头部发生变化")
+
+
+def unchanged(a, b, cal, *, warnings=frozenset(), held=(), receiving=False):
+    for status in (a, b):
+        stationary(status, cal, warnings=warnings)
+    unchanged_base_and_head(a, b)
+    for arm in SIDES:
+        if receiving and arm == "right":
+            continue
+        d, angle = pose_error(*(endpoint(s, arm).pinch(cal["tcp_offset_m"][arm]) for s in (a, b)))
+        # 已持瓶侧由 _check_held 检查实际开度，空爪仍须保持原开度。
+        delta = abs(opening(b, arm)-opening(a, arm)) if arm not in held else None
+        if d > .005 or angle > 1. or (delta is not None and delta > .04):
+            grip = "" if delta is None else f"，空爪开度变化 {delta:.4f} rad"
+            raise ArmDrift(f"观测后机械臂或夹爪发生变化，{arm} 指垫位移 {d*1000:.2f} mm，"
+                           f"转角 {angle:.2f}°{grip}")
 
 
 def in_grip_range(status, cal, arm, pos):
@@ -430,6 +441,7 @@ class LivePick:
         self.current = None
         self.last_move = None
         self.mode_retry = None
+        self.reobserve = None
         self.held = {}
         self.receiving = False
         self.right_after_handoff = None
@@ -441,6 +453,15 @@ class LivePick:
     def _unchanged(self, before, after):
         unchanged(before, after, self.cal, warnings=self.warnings,
                   held=self.held, receiving=self.receiving)
+
+    def _check_reobserve(self, anchor, status):
+        self._active()
+        job = status.get("job") or {}
+        require(job.get("id") == (anchor.get("job") or {}).get("id")
+                and job.get("state") not in ("failed", "cancelled") and not job.get("error"),
+                "重新观测期间任务失败或被替换")
+        unchanged_base_and_head(anchor, status)
+        self._check_held(status)
 
     def review(self, point: Checkpoint, planner, color) -> bool:
         """自动策略使用本地已核验的状态和同一个规划模型，未知检查点停止。"""
@@ -457,12 +478,17 @@ class LivePick:
                 "place_start", "handoff", "handoff_retry", "joint_home", "placed"):
             return False
         self._active()
+        anchor = None
+
         def guard(before, after):
+            nonlocal anchor
             self._active()
-            require((before.get("job") or {}).get("id") == (after.get("job") or {}).get("id"),
-                    "自动确认期间任务被替换")
-            self._unchanged(before, after)
+            if anchor is None:
+                anchor = before
             for state in (before, after):
+                require((anchor.get("job") or {}).get("id") == (state.get("job") or {}).get("id"),
+                        "自动确认期间任务被替换")
+                unchanged_base_and_head(anchor, state)
                 if point.word == "retry":
                     self._require_empty(state, point.arm)
                 else:
@@ -470,7 +496,18 @@ class LivePick:
                     require(holding_opening(opening(state, point.arm), point.arm, state)
                             and state["readings"]["health"]["execution"].get("is_holding_object") is not False,
                             "自动确认期间夹持反馈异常")
+            self._unchanged(before, after)
 
+        for attempt in range(MAX_OBSERVATION_RETRIES+1):
+            try:
+                return self._review_once(point, planner, color, guard)
+            except ArmDrift as exc:
+                if attempt == MAX_OBSERVATION_RETRIES:
+                    raise RobotError(f"自动确认时观测持续变化，{exc}") from exc
+                print(f"{exc}。重采四图，仅重新确认 {point.word}，不重复动作。", flush=True)
+                sleep(.1)
+
+    def _review_once(self, point, planner, color, guard):
         post_action = point.word in ("held", "retry")
         if post_action:
             # 闭爪或滑脱后不能用动作前的图像判断。
@@ -582,7 +619,7 @@ class LivePick:
 
     def get_observation(self, *, required, timeout_s):
         self._active()
-        self.seq += 1
+        deadline = monotonic()+timeout_s
 
         def guard(initial, status):
             self._active()
@@ -594,17 +631,40 @@ class LivePick:
             if self.mode_retry:
                 self._verify_mode_retry(initial)
                 self._verify_mode_retry(status)
+            if self.reobserve:
+                self._check_reobserve(self.reobserve[0], initial)
+                self._check_reobserve(self.reobserve[0], status)
             self._check_held(initial)
             self._check_held(status)
-            self._unchanged(initial, status)
+            try:
+                self._unchanged(initial, status)
+            except ArmDrift as exc:
+                if self.mode_retry:
+                    raise
+                self._check_reobserve(initial, status)
+                if not self.reobserve:
+                    self.reobserve = initial, str(exc)
+                raise ObservationChanged(str(exc)) from exc
 
-        if self.last_move:
-            arm, _, job_id = self.last_move
-            _, images, status = self._capture_after_pose(arm, job_id, timeout_s, guard)
-        else:
-            _, images, status = self.http.capture(self.seq, timeout_s, guard=guard)
+        for attempt in range(MAX_OBSERVATION_RETRIES+1):
+            self.seq += 1
+            remaining = deadline-monotonic()
+            if remaining <= 0:
+                raise RobotTimeout("等待机械臂和夹爪稳定后重采四图超时")
+            try:
+                if self.last_move:
+                    arm, _, job_id = self.last_move
+                    _, images, status = self._capture_after_pose(arm, job_id, remaining, guard)
+                else:
+                    _, images, status = self.http.capture(self.seq, remaining, guard=guard)
+                break
+            except ObservationChanged as exc:
+                if attempt == MAX_OBSERVATION_RETRIES:
+                    raise RobotError(f"采图期间观测持续变化，{exc}") from exc
+                print(f"{exc}。丢弃本组四图，重新观测 {attempt+1}/{MAX_OBSERVATION_RETRIES}。", flush=True)
+                sleep(.1)
         r = status["readings"]
-        if self.seq == 1:
+        if self.current is None:
             if self.resume is not None:
                 check_resume(status, self.resume, self.cal)
             else:
@@ -634,7 +694,9 @@ class LivePick:
                                  HeadState(r["head"]["yaw"], r["head"]["pitch"], **meta("head")), "OK")
         obs = Observation(self.session_id, f"{self.session_id}-{self.seq}", self.seq, now,
                           feedback, images.frames, self.cal["id"])
-        self.current = Snapshot(obs, poses["left"], poses["right"], self.cal)
+        self.current = Snapshot(obs, poses["left"], poses["right"], self.cal,
+                                observation_change=self.reobserve[1] if self.reobserve else None)
+        self.reobserve = None
         self.status = status
         return obs
 
@@ -645,12 +707,15 @@ class LivePick:
     def confirms_observation(self, observation_id):
         self._active()
         obs = self.current.observation
-        return obs.observation_id == observation_id and monotonic()-obs.captured_at_s < OBSERVATION_TTL_S
+        return (self.reobserve is None and obs.observation_id == observation_id
+                and monotonic()-obs.captured_at_s < OBSERVATION_TTL_S)
 
     def _fresh(self, sample):
         self._active()
+        require(self.reobserve is None, "原观测已作废，须先重采四图")
         status = self.http.ready(required=REQUIRED)
-        self._unchanged(self.status, status)
+        if sample.observation_change:
+            self._check_reobserve(self.status, status)
         self._check_held(status)
         if self.mode_retry:
             self._verify_mode_retry(status)
@@ -661,6 +726,14 @@ class LivePick:
         age = monotonic()-sample.observation.captured_at_s
         require(age < OBSERVATION_TTL_S,
                 f"观测超时，距本轮观测已过 {age:.1f} 秒（上限 {OBSERVATION_TTL_S:g} 秒，含规划和人工确认），本次指令未下发")
+        try:
+            self._unchanged(self.status, status)
+        except ArmDrift as exc:
+            if self.mode_retry:
+                raise
+            self._check_reobserve(self.status, status)
+            self.reobserve = self.status, str(exc)
+            raise ObservationChanged(str(exc)) from exc
         return status
 
     def set_lift_arm(self, arm):

@@ -11,7 +11,7 @@ from grab_and_move.pick_gpt import POSITION_SIDES
 from robot.interfaces import Robot
 
 from ..interfaces import GraspBackend, GraspController, ResetController, RobotSession
-from ..types import GraspResult, PourReady, Task
+from ..types import Color, GraspResult, PourReady, Task
 from ..validation import validate_binding
 from .grasp import GraspAdapter
 from .stage import StageSession
@@ -56,15 +56,28 @@ class _Grasp:
         if ready is None:
             return result
         held = self.backend.held
-        if held is None or held.initial_detection is None:
+        if held is None:
             return GraspResult(False, error="missing_original_slot")
-        detection = held.initial_detection
-        if (held.session_id != ready.robot.session_id or held.arm != ready.arm or held.arm != "left"
-                or held.color != ready.bottle.color or detection.target_color != held.color):
+        try:
+            validate_pick(held, ready.robot.session_id, ready.bottle.color)
+        except ValueError as exc:
+            return GraspResult(False, error=str(exc))
+        if held.arm != ready.arm:
             return GraspResult(False, error="held_bottle_mismatch")
-        if not detection.position:
-            return GraspResult(False, error="missing_original_slot")
-        if detection.position not in POSITION_SIDES or POSITION_SIDES[detection.position] != detection.side:
-            return GraspResult(False, error="original_slot_mismatch")
         self.transfer._record = (ready, held)
         return result
+
+
+def validate_pick(held: HeldBottle, session_id: str, color: Color) -> str:
+    """Reject a conflicting pick before transporting it and again at handoff."""
+    detection = held.initial_detection
+    if detection is None:
+        raise ValueError("missing_original_slot")
+    if (held.session_id != session_id or held.arm != "left"
+            or held.color != color or detection.target_color != color):
+        raise ValueError("held_bottle_mismatch")
+    if not detection.position:
+        raise ValueError("missing_original_slot")
+    if detection.position not in POSITION_SIDES or POSITION_SIDES[detection.position] != detection.side:
+        raise ValueError("original_slot_mismatch")
+    return detection.position

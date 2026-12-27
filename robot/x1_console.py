@@ -18,7 +18,7 @@ from .errors import ConsoleJointConflict, RobotError
 from .interfaces import ArmRobot, Robot
 from .results import Device
 from .types import ActionContext, Arm, JointPositions
-from .x1_backend import ArmConsoleConnection, MovePoseConnection
+from .x1_backend import ArmConsoleConnection, MovePoseConnection, VisionConnection
 from .x1_runtime import _ArmRobot, _Robot
 
 _Job = Literal["joints", "home", "lift"]
@@ -50,11 +50,11 @@ class _ConsoleJobs:
         self._pending: _Job | None = None
         self._expected_id: object = None
 
-    def _check(self) -> None:
+    def _check(self, *, read_only: bool = False) -> None:
         with self._control.lock:
             self._control.require(self._view._grant)
             self._runtime._session.check()
-            if self._ctx is not None and self._owner != get_ident():
+            if not read_only and self._ctx is not None and self._owner != get_ident():
                 raise RobotError("console_busy")
 
     @contextmanager
@@ -226,8 +226,8 @@ class X1J6Console(_ConsoleJobs):
         if self._ctx is not None and not self._pending and not status.get("arm_poll_paused"):
             key = self.arm + "_joints"
             reading = (status.get("readings") or {}).get(key) or {}
-            stamp = (status.get("reading_times") or {}).get(key)
-            now = status.get("time")
+            stamp: Any = (status.get("reading_times") or {}).get(key)
+            now: Any = status.get("time")
             if (type(stamp) in (int, float) and type(now) in (int, float)
                     and 0 <= now - stamp <= 2 and not (status.get("errors") or {}).get(key)
                     and reading.get("position") is not None):
@@ -251,3 +251,91 @@ class X1J6Console(_ConsoleJobs):
         self._sample = None
         return self._submit("joints", device,
                             lambda timeout: self._connection.submit_joints(side, target, speed, timeout))
+
+
+class X1VisionConsole(_ConsoleJobs):
+    """One reservation per visual sequence. LivePick/LiveDriver verify each job.
+
+    Camera and feedback reads may overlap the approach monitor. Only the
+    reservation owner may submit, and only the holding arm may approach.
+    """
+
+    def __init__(self, devices: ArmRobot, *, timeout_s: float = 900.) -> None:
+        if not isinstance(devices, _ArmRobot):
+            raise RobotError("requires_x1_stage")
+        device: Device | None = None
+        if devices.phase == "pour" and devices._grant.arm == "left":
+            device = "left_arm"
+        elif devices.phase not in ("grasp", "reset") or not isinstance(devices, _Robot):
+            raise RobotError("invalid_vision_phase")
+        super().__init__(devices, timeout_s=timeout_s, device=device)
+        if not isinstance(self._connection, VisionConnection):
+            raise RobotError("vision_console_unavailable")
+        self._vision: VisionConnection = self._connection
+
+    def read(self, page: str, timeout_s: float) -> dict[str, Any]:
+        self._check(read_only=True)
+        budget(timeout_s)
+        pages = {"arms": self._vision.arm_status, "lift-head": self._vision.lift_status,
+                 "chassis": self._vision.chassis_status}
+        if page not in pages:
+            raise RobotError("invalid_vision_page")
+        result = pages[page](min(self._io, timeout_s))
+        self._check(read_only=True)
+        if result.get("mine") is not True:
+            raise RobotError("console_lease_lost")
+        return result
+
+    def left_joint_states(self, timeout_s: float) -> Any:
+        self._check()
+        budget(timeout_s)
+        reply = self._vision.left_joint_states(min(self._io, timeout_s))
+        self._check()
+        return reply
+
+    def camera(self, method: str, timeout_s: float) -> dict[str, Any]:
+        self._check()
+        budget(timeout_s)
+        reply = self._vision.camera_reply(method, min(self._io, timeout_s))
+        self._check()
+        return reply
+
+    def _write(self, device: Device, send: Callable[[float], dict[str, Any]]) -> dict[str, Any]:
+        self._check()
+        ctx = self._ctx
+        if ctx is None or (self._device is not None and device != self._device):
+            raise RobotError("unauthorized_vision_action")
+
+        def submit() -> dict[str, Any]:
+            return send(min(self._io, self._runtime._action_remaining(ctx)))
+
+        def enqueue() -> Future[dict[str, Any]]:
+            if self._device is None:
+                self._control.select_console_device(ctx, device)
+            return self._runtime._pool.submit(submit)
+
+        return self._runtime._session.run_step(ctx, enqueue)
+
+    def pose(self, side: Arm, xyz: tuple[float, ...], rpy: tuple[float, ...]) -> dict[str, Any]:
+        vector(xyz, 3, "xyz")
+        vector(rpy, 3, "rpy")
+        if side not in ("left", "right"):
+            raise RobotError("invalid_pose_side")
+        return self._write("left_arm" if side == "left" else "right_arm",
+                           lambda t: self._vision.submit_pose(side, xyz, rpy, t))
+
+    def grip(self, side: Arm, target: float, speed: float) -> dict[str, Any]:
+        finite(target, "target")
+        finite(speed, "speed")
+        limits = self._runtime._adapter_limits
+        if (side not in ("left", "right") or not max(0., limits.gripper_min_rad) <= target <= limits.gripper_max_rad
+                or not 0 < speed <= .30 * limits.gripper_max_rad):
+            raise RobotError("invalid_gripper_target")
+        return self._write("left_gripper" if side == "left" else "right_gripper",
+                           lambda t: self._vision.submit_gripper(side, target, speed, t))
+
+    def home(self, side: Arm) -> dict[str, Any]:
+        if self._view.phase != "reset":
+            raise RobotError("home_requires_reset")
+        return self._write(self._arm_device(side, (0.,) * 6),
+                           lambda t: self._vision.submit_joint_home(side, t))

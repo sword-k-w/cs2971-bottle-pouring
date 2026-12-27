@@ -6,6 +6,7 @@ from .models import ModelProvider as ModelProvider
 from .types import (
     Color,
     GraspResult,
+    J6Preparation,
     Mode,
     MotionResult,
     PourReady,
@@ -72,7 +73,11 @@ class GraspController(Protocol):
         ...
 
 
-class HoldMeasurements(TypedDict):
+class _PreparationMeasurement(TypedDict, total=False):
+    preparation: J6Preparation
+
+
+class HoldMeasurements(_PreparationMeasurement):
     """Verified measurements for the post-hold observation, in chassis_base_link."""
 
     observation_id: str

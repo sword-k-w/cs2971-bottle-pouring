@@ -1,0 +1,155 @@
+"""J6-only pulses for the pre-tilted left-arm handoff in controller PR #58."""
+
+from __future__ import annotations
+
+from math import atan2, degrees, hypot, isfinite
+from typing import TYPE_CHECKING
+
+import numpy as np
+from scipy.optimize import brentq
+from scipy.spatial.transform import Rotation
+
+from controller.adapters.stage import StageSession
+from controller.types import MotionResult, PourReady, PourState
+from controller.validation import validate_binding
+from grab_and_move.pivot import rotation
+from pouring_api import J6Controller
+from robot.interfaces import ArmRobot
+
+if TYPE_CHECKING:
+    from grab_and_move.pivot_control import ApproachResult
+
+
+_TOL = 0.5  # degrees, same as the shared wrist and reset handoff
+
+
+def _physical_hold(state, ready: PourReady) -> PourState:
+    # Available with the visual route; never substitute synthetic grip feedback.
+    from controller.adapters.vision import physical_hold
+
+    return physical_hold(state, ready.robot.session_id, ready.bottle.axis_local)
+
+
+class J6PourExecutor:
+    """Accept absolute bottle tilt; report zero only at the verified pulse reference."""
+
+    def __init__(self, devices: ArmRobot, ready: PourReady, result: ApproachResult,
+                 wrist: J6Controller) -> None:
+        self.devices = devices
+        self.ready = ready
+        self.wrist = wrist
+        self._stopped = False
+        self._failed = False
+        if ready.arm != "left" or devices.mode != "live" or ready.preparation is None:
+            raise ValueError("expected_live_left_preparation")
+        self._validate()
+        preview = result.preview
+        self._reference = tuple(result.joints_deg)
+        self._start = wrist.ready_deg
+        self._end = preview.end_j6_deg
+        if (preview.problem or len(self._reference) != 6
+                or not all(map(isfinite, (*self._reference, self._start, self._end,
+                                          preview.start_j6_deg, result.angle_deg, preview.pour_tilt_deg)))
+                or abs(self._reference[5] - self._start) > 1e-6
+                or abs(preview.start_j6_deg - self._start) > 1e-6 or self._start == self._end):
+            raise ValueError("invalid_j6_preview")
+
+        # J6 is the final local X rotation in arm_chain_tfs. The handoff and
+        # approach use separate visual fits; check both ends before trusting either.
+        self._rotation = rotation(result.pose)
+        self._axis = np.asarray(ready.bottle.axis_local, dtype=float)
+        if self._axis.shape != (3,) or not np.isclose(np.linalg.norm(self._axis), 1.0, atol=1e-3):
+            raise ValueError("invalid_bottle_axis")
+        self._initial = self._tilt(self._start)
+        final = self._tilt(self._end)
+        self._maximum = min(final, preview.pour_tilt_deg)
+        if (not isfinite(self._initial) or abs(self._initial - result.angle_deg) > _TOL
+                or abs(final - preview.pour_tilt_deg) > _TOL
+                or self._maximum <= self._initial):
+            raise ValueError("inconsistent_bottle_axis")
+        samples = np.linspace(self._start, self._end, int(abs(self._end - self._start) / _TOL) + 2)
+        if not np.all(np.diff([self._tilt(j) for j in samples]) > 0):
+            raise ValueError("non_monotonic_j6_preview")
+        if not self.get_state().upright:
+            raise ValueError("unverified_j6_reference")
+
+    def _validate(self) -> None:
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+
+    def _tilt(self, joint_deg: float) -> float:
+        delta = Rotation.from_euler("x", joint_deg - self._start, degrees=True)
+        x, y, z = (self._rotation * delta).apply(self._axis)
+        return degrees(atan2(hypot(x, y), z))
+
+    def _target(self, angle_deg: float) -> float:
+        if not self._initial < angle_deg <= self._maximum + 1e-9:
+            raise ValueError("tilt_outside_j6_preview")
+        lo, hi = sorted((self._start, self._end))
+        return brentq(lambda j: self._tilt(j) - min(angle_deg, self._maximum), lo, hi)
+
+    def _sample(self) -> tuple[PourState, float]:
+        self._validate()
+        feedback = self.devices.get_state(timeout_s=1)
+        self._validate()
+        hold = _physical_hold(feedback, self.ready)
+        opening = feedback.grippers["left"].opening_rad
+        if (not hold.grip_verified or not hold.base_stopped
+                or not abs(opening - self.ready.preparation.opening_rad) <= .04):
+            raise RuntimeError("hold_changed")
+        q = tuple(map(degrees, feedback.arms["left"].positions_rad))
+        if (len(q) != 6 or not all(map(isfinite, q))
+                or any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5]))):
+            raise RuntimeError("arm_reference_changed")
+        lo, hi = sorted((self._start, self._end))
+        if (not lo - _TOL <= q[5] <= hi + _TOL
+                or abs(self._tilt(q[5]) - hold.angle_deg) > _TOL):
+            raise RuntimeError("inconsistent_j6_feedback")
+        home = abs(q[5] - self._start) <= _TOL and abs(hold.angle_deg - self._initial) <= _TOL
+        return PourState(0.0 if home else hold.angle_deg, home, hold.grip_verified, hold.base_stopped), q[5]
+
+    def get_state(self) -> PourState:
+        return self._sample()[0]
+
+    def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
+        return self._move(angle_deg, speed_deg_s)
+
+    def return_upright(self) -> MotionResult:
+        return self._move(0.0, 10.0)
+
+    def _move(self, angle: float, speed: float) -> MotionResult:
+        try:
+            if self._failed or self._stopped:
+                raise RuntimeError("j6_executor_inactive")
+            if not isfinite(angle) or not isfinite(speed) or not 5 <= speed <= 20:
+                raise ValueError("invalid_tilt_or_speed")
+            before, current = self._sample()
+            target = self._start if angle == 0 else self._target(angle)
+            if angle and (not before.upright or abs(target - self._start) <= _TOL):
+                raise ValueError("invalid_pulse_start_or_displacement")
+            if angle:
+                # Match the requested mean bottle speed on this arc, without
+                # exceeding the wrist's speed ceiling. Return speed is joint-space.
+                ratio = abs(target - self._start) / (angle - self._initial)
+                speed = min(20., speed * max(1., ratio))
+            self._validate()
+            future = (self.wrist.return_to_ready(speed) if angle == 0
+                      else self.wrist.rotate_j6_to(target, speed))
+            receipt = future.result(timeout=abs(target - current) / speed + 15)
+            if (not abs(receipt.target_deg - target) <= 1e-6
+                    or not abs(receipt.actual_deg - target) <= _TOL):
+                raise RuntimeError("unverified_j6_receipt")
+            after, actual = self._sample()
+            if (abs(actual - target) > _TOL or after.upright != (angle == 0)
+                    or abs(after.angle_deg - angle) > _TOL):
+                raise RuntimeError("unverified_j6_motion")
+            return MotionResult(True, after)
+        except (Exception, KeyboardInterrupt) as exc:
+            # The pulse controller owns the stop. Never retry an ambiguous move.
+            self._failed = True
+            return MotionResult(False, error=str(exc) or type(exc).__name__)
+
+    def stop(self) -> None:
+        if not self._stopped:
+            self._validate()
+            self._stopped = True
+            self.devices.stop()

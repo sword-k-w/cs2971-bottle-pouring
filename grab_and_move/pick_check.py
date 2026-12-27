@@ -114,10 +114,8 @@ def descent_complete(arm: Arm, start: Snapshot, current: Snapshot, previous: Pla
         issues.append("横移超过 10 mm")
     if angle > 3.:
         issues.append("转角超过 3°")
-    # 桌面示范高度差约 9.37 cm。预计已触底时禁止为凑足行程继续下压。
-    if final and dz < goal-.01:
-        issues.append(f"末步要求至少下降 {(goal-.01)*1000:.0f} mm")
     if issues:
         raise PlanError(f"{arm} 指垫中心从本步起点累计下降 {dz*1000:.2f} mm，横移 {drift*1000:.2f} mm，"
                         f"转角 {angle:.3f}°。{'，'.join(issues)}，停止并核实支撑")
+    # 瓶底可能提前接触桌面。末步结束即进入松爪检查，不设最小下降量或补降。
     return final or dz >= goal-.002

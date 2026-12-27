@@ -20,9 +20,11 @@ from robot.x1_sdk import X1SdkConnection
 from .adapters.live import (
     GraspFactory,
     HoldFactory,
+    PourFactory,
     ResetFactory,
     build_live_controller,
 )
+from .adapters.round_trip import RoundTrip
 from .interfaces import VolumeReader
 from .live_status import LiveOutput, ReportingReader
 from .monitor import monitor_progress
@@ -40,9 +42,24 @@ class LiveBindings:
     grasp_factory: GraspFactory
     hold_factory: HoldFactory
     reset_factory: ResetFactory
+    pour_factory: PourFactory | None = None
+    confirm_no_flow: Callable[[], bool] | None = None
+
+    @classmethod
+    def round_trip(cls, *, pinch_pose: PinchPose, ik: InverseKinematics, trip: RoundTrip,
+                   hold_factory: HoldFactory, pour_factory: PourFactory,
+                   confirm_no_flow: Callable[[], bool] | None = None) -> LiveBindings:
+        """Require an explicit pour implementation for the two-tray assembly."""
+        if not callable(pour_factory):
+            raise TypeError("Missing round trip pour_factory")
+        transfer = trip.transfer()
+        return cls(pinch_pose, ik, transfer.grasp_factory, hold_factory,
+                   transfer.reset_factory, pour_factory, confirm_no_flow)
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
+            if name in ("pour_factory", "confirm_no_flow") and value is None:
+                continue
             if not callable(value):
                 raise TypeError(f"Missing callable {name}")
 
@@ -60,6 +77,7 @@ class LiveConfig:
     runtime: X1RuntimeConfig
     supervision: SupervisionLimits
     adapter: AdapterLimits
+    flow_url: str = "http://127.0.0.1:8446/read"
 
     @classmethod
     def load(cls, path: Path) -> LiveConfig:
@@ -85,6 +103,10 @@ class LiveConfig:
                 or server.path or server.query or server.fragment or ":" in server.hostname
                 or any(c.isspace() for c in self.server)):
             raise ValueError("Expected server host:port")
+        flow = urlsplit(self.flow_url) if isinstance(self.flow_url, str) else None
+        if (flow is None or flow.scheme not in ("http", "https") or not flow.hostname
+                or flow.port == 0 or not flow.path.endswith("/read") or flow.query or flow.fragment):
+            raise ValueError("Invalid flow_url")
         if type(self.console_port) is not int or not 1 <= self.console_port <= 65535:
             raise ValueError("Invalid console_port")
         if self.site_module is not None and (not isinstance(self.site_module, str)
@@ -104,13 +126,32 @@ class LiveConfig:
             raise ValueError("Invalid joint or gripper limits")
 
 
-def _bindings(module: str | None, task: Task, progress: Callable[[str], None]) -> LiveBindings:
+def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None]) -> LiveBindings:
+    module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
-    bindings = import_module(module).build_bindings(task, progress)
+    site = import_module(module)
+    if hasattr(site, "build_pulses"):
+        if hasattr(site, "build_bindings"):
+            raise ValueError("Choose either build_pulses or build_bindings")
+        from .x1_site import build_visual_bindings
+        return build_visual_bindings(config, task, progress, site.build_pulses)
+    bindings = site.build_bindings(task, progress)
     if not isinstance(bindings, LiveBindings):
         raise TypeError("Expected build_bindings() to return LiveBindings")
     return bindings
+
+
+def check_bindings(config: LiveConfig, task: Task) -> None:
+    """Load trusted factories without constructing any devices or clients."""
+    from pouring.integration import AdaptivePourConfig
+
+    hooks = _bindings(config, task, print)
+    if hooks.pour_factory:
+        settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
+                                      retry_read_errors=False)
+        if not callable(getattr(hooks.pour_factory(settings, print), "run", None)):
+            raise TypeError("Invalid pour controller")
 
 
 def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: Scenario,
@@ -140,7 +181,7 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
     result: TaskResult | None = None
     error = None
     try:
-        hooks = _bindings(config.site_module, task, log.progress)
+        hooks = _bindings(config, task, log.progress)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,
@@ -148,7 +189,9 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
             config=config.runtime, reader=ReportingReader(reader, output, task.target_ml),
             settle_s=config.settle_s, max_attempts=config.max_attempts,
             grasp_factory=hooks.grasp_factory, hold_factory=hooks.hold_factory,
-            reset_factory=hooks.reset_factory, log=log, scenario=scenario, operator=operator,
+            reset_factory=hooks.reset_factory, pour_factory=hooks.pour_factory,
+            confirm_no_flow=hooks.confirm_no_flow,
+            log=log, scenario=scenario, operator=operator,
         )
         with runtime, output.monitor(runtime, log, config.status_interval_s), monitor_progress(
             log, lambda msg: output.emit("idle", msg, message_text=msg), warn_s=warn_s, check_s=check_s,

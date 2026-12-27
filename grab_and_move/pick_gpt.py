@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 import struct
+from time import monotonic, sleep
 from typing import get_args
 import zlib
 
@@ -14,6 +15,18 @@ from robot.types import Arm, Vector3
 
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M, TcpPose
 from .pick_plan import PlanError
+
+
+API_RETRY_DELAYS_S = (.2, .4, .8, 1., 1.)
+
+
+def _is_api_connection_error(exc: Exception) -> bool:
+    # 离线调用可以注入独立客户端，只有请求抛错时才需要 SDK 的异常类型。
+    try:
+        from openai import APIConnectionError
+    except ImportError:
+        return False
+    return isinstance(APIConnectionError, type) and isinstance(exc, APIConnectionError)
 
 
 VIEWS = {
@@ -242,6 +255,7 @@ class Snapshot:
     calibration: dict
     grip_failure: GripFailure | None = None
     receive_failed_gap_m: float | None = None  # 已完成接近，但实测间距不足，未发左爪闭合指令。
+    observation_change: str | None = None  # 原观测已作废，本轮使用重新采集的四图和实测姿态。
 
     def __post_init__(self):
         if self.left.frame != "left_zero" or self.right.frame != "right_zero":
@@ -386,6 +400,16 @@ def arm_readings(sample: Snapshot) -> dict:
     return arms
 
 
+def reobserve_instruction(sample: Snapshot, data: dict) -> str:
+    if not sample.observation_change:
+        return ""
+    data["observation_change"] = sample.observation_change
+    return """
+上一轮机械臂或夹爪读数发生变化，原观测已作废。observation_change 是实测变化记录。
+根据当前四图、两臂实测位姿和夹爪开度重新规划当前子任务。重新评估接近方向、净空和 is_final_step。
+不要照搬旧目标，也不要重复已完成的移动。累计抬升或下降仍按 subtask_start 计算剩余行程。"""
+
+
 def build_request(model: str, detection: BottleDetection, index: int, sample: Snapshot,
                   start: EndPose, previous: EndPose | None, *,
                   rejections: tuple[RejectedPlan, ...] = (), handoff: GripQuality | None = None) -> dict:
@@ -411,11 +435,20 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     transfer_ref = calibration.pop("right_transfer_reference", None)
     calibration.pop("place_receive_pregrasp_reference", None)
     calibration.pop("place_receive_closed_reference", None)
+    calibration.pop("place_handoff_reference", None)
+    calibration.pop("place_above_tray_reference", None)
+    calibration.pop("place_tray_down_reference", None)
     calibration.pop("place_mouth_reference", None)
     calibration.pop("place_mouth_above_reference", None)
     calibration.pop("place_mouth_retreat_reference", None)
     receive_ref = calibration.pop("receive_pregrasp_reference", None)
     receive_closed = calibration.pop("receive_closed_reference", None)
+    pick_handoff = calibration.pop("pick_handoff_reference", None)
+    if detection.position == "right_far" and pick_handoff is not None:
+        # 同帧双爪闭合示范用于送瓶和接瓶，不混入旧交接点的张爪示范。
+        transfer_ref = pick_handoff["right"]
+        receive_ref = None
+        receive_closed = pick_handoff
     retreat_ref = calibration.pop("right_retreat_reference", None)
     ref = calibration.pop("left_tray_grasp_reference", None)
     above_ref = calibration.pop("left_table_above_reference", None)
@@ -430,7 +463,7 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
                 lift_m=obs.state.lift.height_m, calibration=calibration,
                 head_rad=dict(yaw=obs.state.head.yaw_rad, pitch=obs.state.head.pitch_rad),
                 max_step_m=MAX_STEP_M, max_rotation_deg=MAX_ROTATION_DEG)
-    instruction = INSTRUCTION
+    instruction = INSTRUCTION + reobserve_instruction(sample, data)
     if handoff is not None:
         data["handoff_quality"] = asdict(handoff)
         instruction += """
@@ -662,8 +695,36 @@ class GPTPickPlanner:
     client: object
     model: str
 
+    def _completion(self, request):
+        """仅重试同一帧的模型请求。每次调用独立计数，不重启规划或机器人动作。"""
+        timeout = getattr(self.client, "timeout", None)
+        deadline = monotonic() + timeout if isinstance(timeout, (int, float)) else None
+        for attempt, delay in enumerate((*API_RETRY_DELAYS_S, None)):
+            try:
+                result = self.client.chat.completions.create(**request)
+            except Exception as exc:
+                if not _is_api_connection_error(exc):
+                    raise
+                if delay is None:
+                    print(f"GPT API 连接仍未恢复，已重试 {attempt} 次", flush=True)
+                    raise
+                if deadline is not None and monotonic() + delay >= deadline:
+                    print("GPT API 连接失败，原请求剩余时间不足，停止重试", flush=True)
+                    raise
+                print(f"GPT API 连接失败，{delay:g} 秒后重试 {attempt+1}/{len(API_RETRY_DELAYS_S)}", flush=True)
+                sleep(delay)
+                if deadline is not None:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise
+                    request = dict(request, timeout=remaining)
+                continue
+            if attempt:
+                print("GPT API 连接已恢复，连续重试次数清零", flush=True)
+            return result
+
     def _reply(self, request):
-        result = self.client.chat.completions.create(**request)
+        result = self._completion(request)
         if len(result.choices) != 1 or result.choices[0].finish_reason != "stop":
             raise PlanError("模型回复不完整")
         message = result.choices[0].message
@@ -707,6 +768,15 @@ parallel：瓶口边缘所在平面和由两指延伸方向与开合方向构成
         return self.review_checkpoint(
             sample.observation, color=color, checkpoint="handoff_table_support", arm="left", target=None,
             requirement="根据下降后四图确认左爪所持目标瓶直立，瓶底已受桌面稳定支撑，瓶身距盘左缘至少 7 cm，未悬空或卡在盘沿。",
+            poses={a: sample.pose(a) for a in ("left", "right")},
+            openings={a: g.opening_rad for a, g in sample.observation.state.grippers.items()},
+            calibration=sample.calibration)
+
+    def review_open(self, color: Color, sample: Snapshot, arm: Arm, requirement: str) -> bool:
+        return self.review_checkpoint(
+            sample.observation, color=color, checkpoint="reobserve_open", arm=arm, target=None,
+            requirement=f"原观测已失效。按新四图核实{requirement}，且当前张开路径净空。"
+                        "若要松开持瓶爪，必须确认瓶底有稳定支撑或另一爪已接稳。",
             poses={a: sample.pose(a) for a in ("left", "right")},
             openings={a: g.opening_rad for a, g in sample.observation.state.grippers.items()},
             calibration=sample.calibration)

@@ -7,7 +7,7 @@ from controller.types import Color
 from robot.types import Arm
 
 from .pick_gpt import (MOTION_INSTRUCTION, EndPose, GPTPickPlanner, Snapshot, Subtask,
-                       arm_readings, pose_request, tray_side)
+                       arm_readings, pose_request, reobserve_instruction, tray_side)
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M
 from .pick_plan import PlanError
 
@@ -126,16 +126,25 @@ def references(cal: dict, target: PlaceTarget) -> dict:
                     table_grasp=dict(goal=table), lift=dict(goal=above(table)),
                     above_tray=dict(goal=above(pose(closed))))
     else:
-        # 旧标定缺少放回方向的示范时，沿用抓瓶时双爪共同持瓶的位姿。
-        key = ("place_receive_pregrasp_reference" if cal.get("place_receive_pregrasp_reference") is not None
-               else "receive_closed_reference")
+        # 右远放瓶用同一帧双爪闭合示范，右近和旧标定保留原交接点。
+        handoff_key = "receive_closed_reference"
+        if target.position == "right_far" and "place_handoff_reference" in cal:
+            handoff_key = key = "place_handoff_reference"
+        else:
+            key = ("place_receive_pregrasp_reference" if cal.get("place_receive_pregrasp_reference") is not None
+                   else "receive_closed_reference")
         pair = {a: pose(key, a, pair=True) for a in ("left", "right")}
-        refs = dict(handoff=dict(goal=pose("receive_closed_reference", "left", pair=True)),
+        refs = dict(handoff=dict(goal=pose(handoff_key, "left", pair=True)),
                     prepare=dict(goal=pose("right_retreat_reference")),
                     receive=dict(goal=pair["right"], left_held=pair["left"]),
                     handoff_retreat=dict(origin=pose("receive_pregrasp_reference", "left", pair=True)),
                     above_tray=dict(goal=pose("right_tray_lift_reference"),
                                     origin=pose("right_transfer_reference")))
+        if target.position == "right_near":
+            if "place_above_tray_reference" in cal:
+                refs["above_tray"]["goal"] = pose("place_above_tray_reference")
+            if "place_tray_down_reference" in cal:
+                closed = "place_tray_down_reference"
     if target.mouth_grasp:
         closed = opened = "place_mouth_reference"
         # 新标定优先使用实测下放前位姿，旧标定仅有落盘示范。
@@ -187,7 +196,7 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
         data["vertical_delta_m"] = LIFT_M[arm] * (1 if action == "lift" else -1)
     if rejections:
         data["rejected_plans"] = [dict(asdict(r), motion_sent=False) for r in rejections]
-    instruction = INSTRUCTION
+    instruction = INSTRUCTION + reobserve_instruction(sample, data)
     if target.mouth_grasp and action in ("above_tray", "tray_down", "tray_retreat"):
         instruction += """
 本次按交接后右爪开度选用右远瓶口夹持示范。以实测夹持和四图为准，开度不能证明夹稳。
@@ -196,7 +205,12 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
             instruction += """
 撤离的 goal 是张爪后向上退出瓶口的实测终点示范。保持张爪，依据四图和实际瓶口位置修正路径，
 确保两指脱离瓶口、避开邻瓶且后续空爪闭合有净空，才能标记为最后一步。"""
-    if action == "receive":
+    if action == "receive" and target.position == "right_far" and "place_handoff_reference" in cal:
+        instruction += """
+reference.goal 和 left_held 是交接时双爪闭合后的同帧实测示范。当前右爪张开，左爪持瓶不动。
+依据当前四图和左爪实际位姿修正右爪接近目标，确保两指包围瓶身、张开及闭合路径均避开左爪。
+只规划闭爪前的接近动作。示范不能证明已夹稳或允许松开左爪。"""
+    elif action == "receive":
         instruction += """
 reference.goal 是右爪接瓶闭合前的参考，left_held 是同一时刻的左爪参考。结合当前左爪和瓶身的实测偏差修正右臂目标，
 判断两指包围深度，禁止移动左臂。只有确认闭合路径不会碰到左爪且预计能夹住瓶身，才可标为最后一步。"""

@@ -12,6 +12,7 @@ from robot.results import StopResult
 
 from .adapters.mock import build_adaptive_controller
 from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
+from .examples.volume_example import DemoReader
 from .monitor import monitor_progress
 from .records import result_record
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
@@ -71,10 +72,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["mock", "live"], default="mock")
     parser.add_argument("--config", type=Path, help="Local X1 site JSON for --mode live")
-    parser.add_argument("--check-config", action="store_true",
-                        help="Validate live settings offline without importing the site module")
+    check = parser.add_mutually_exclusive_group()
+    check.add_argument("--check-bindings", action="store_true",
+                       help="Load trusted local factories without starting the X1 session")
+    check.add_argument("--check-config", action="store_true",
+                       help="Validate live settings offline without importing the site module")
     parser.add_argument("--gpt", action="store_true",
                         help="Use paid Astra planning for staged mock grasp, transfer and reset")
+    parser.add_argument("--round-trip", nargs="?", const="left_near",
+                        choices=("left_near", "left_far", "right_near", "right_far"),
+                        help="Rehearse both trips with volume onset search (default simulated slot: left_near)")
     parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment")
     parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
     parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
@@ -91,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
     parser.add_argument("--log", type=Path, help="JSONL output (logs/controller.jsonl or logs/live.jsonl)")
     args = parser.parse_args(argv)
+    if args.round_trip and (args.mode != "mock" or args.gpt):
+        parser.error("--round-trip requires mock mode without --gpt")
     if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
         parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
     if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
@@ -105,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     if args.mode == "live":
-        from .live_runner import LiveConfig, run_live
+        from .live_runner import LiveConfig, check_bindings, run_live
         from .validation import validate_initial_conditions
 
         if args.config is None or args.gpt or args.readings is not None:
@@ -124,22 +133,31 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not config.site_module:
             parser.error("Missing site_module for FK, IK, grasp, hold and reset")
+        if args.check_bindings:
+            try:
+                check_bindings(config, task)
+            except Exception as exc:  # noqa: BLE001 - report local factory failures without starting a session
+                parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
+            print("现场模块装配通过，未启动机器人会话。")
+            return 0
         return run_live(config, task, reader, scenario=args.scenario,
                         operator=_prompt if args.interactive else None,
                         path=args.log or Path("logs/live.jsonl"),
                         warn_s=args.warn_s, check_s=args.check_s)
 
-    if args.config is not None or args.check_config:
-        parser.error("--config and --check-config require --mode live")
+    if args.config is not None or args.check_config or args.check_bindings:
+        parser.error("--config, --check-config and --check-bindings require --mode live")
     args.log = args.log or Path("logs/controller.jsonl")
     planner = None
+    if args.round_trip:
+        from .examples.round_trip import build_round_trip, samples
+        print("往返联调，抓放、移动、粗调和倾倒动作均为模拟。")
     if args.gpt:
         from exp.staged.demo import mock_transfer
         from exp.staged.integration import build_controller
         from exp.staged.planning import AstraProvider
         from robot.mock import MockRobot
 
-        from .examples.volume_example import DemoReader
         try:
             planner = AstraProvider()
         except ValueError as exc:
@@ -151,9 +169,15 @@ def main(argv: list[str] | None = None) -> int:
         if reader is not None:
             print("正在使用手机相机桥读数，抓取、倾倒和归位均为模拟动作。")
         elif records is None:
-            records = _default_records(task)
+            records = samples(task) if args.round_trip else _default_records(task)
         log = TaskLog(on_event=_show)
-        if planner is not None:
+        if args.round_trip:
+            controller = build_round_trip(
+                args.round_trip, reader if reader is not None else DemoReader(records),
+                log=log, scenario=args.scenario, operator=_prompt if args.interactive else None,
+                sleep_fn=sleep if reader is not None else lambda _: None,
+            )
+        elif planner is not None:
             transfer = mock_transfer(model=planner, color=task.color)
             transfer.progress = log.progress
             controller = build_controller(
