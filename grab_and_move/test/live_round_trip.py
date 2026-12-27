@@ -11,7 +11,7 @@ from time import monotonic, sleep
 from grab_and_move import BaseGoal, finish_move, load_standard_route, prepare_move, prepare_pour_pose
 from grab_and_move.console_feedback import finite_number, pose_observer
 from grab_and_move.pick_confirmation import HumanConfirmation
-from grab_and_move.prepare_pour import POUR_POSE_DEG, joint_degrees
+from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, pour_targets, joint_degrees
 from grab_and_move.route_execution import verify_start
 from grab_and_move.test import live_compare
 from grab_and_move.test.chassis_console import ChassisConsole
@@ -37,18 +37,19 @@ HOME_DEG = {side: (0.,) * 6 for side in POUR_POSE_DEG}
 JOINT_TOL_DEG = 3.
 
 
-def joint_arrival(status, angles, targets, *, allow_left_pose=False):
+def joint_arrival(status, angles, targets, *, allow_pose=None):
     """Check the last completed joint task and feedback, never an in-flight cancellation."""
     job = status.get("job") or {}
     state = job.get("state")
     progress = job.get("progress")
-    cancelled = (targets == POUR_POSE_DEG and state == "cancelled"
+    cancelled = (targets in (POUR_POSE_DEG, RIGHT_POUR_POSE_DEG) and state == "cancelled"
                  and finite_number(progress) and progress == 1.)
-    # Only a new visual session may start after an earlier successful left-arm adjustment.
-    left_pose = (allow_left_pose and targets == POUR_POSE_DEG and job.get("kind") == "pose-left"
-                 and job.get("side") == "left" and state == "succeeded"
-                 and finite_number(progress) and progress == 1.)
-    if job.get("error") or not (left_pose or (job.get("kind") == "joints" and (state == "succeeded" or cancelled))):
+    # Only a new visual session may start after an earlier successful same-arm adjustment.
+    pose = (allow_pose in ("left", "right") and targets == pour_targets(allow_pose)
+            and job.get("kind") == "pose-"+allow_pose
+            and job.get("side") == allow_pose and state == "succeeded"
+            and finite_number(progress) and progress == 1.)
+    if job.get("error") or not (pose or (job.get("kind") == "joints" and (state == "succeeded" or cancelled))):
         raise RobotError(f"关节任务完成状态无法确认，状态 {state}，进度 {progress}")
     finished = job.get("finished")
     if not finite_number(finished):
@@ -84,7 +85,7 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
         if targets is None:
             break
         arrived, error = joint_arrival(status, angles, targets)
-        if targets == POUR_POSE_DEG:
+        if targets in (POUR_POSE_DEG, RIGHT_POUR_POSE_DEG):
             first = warnings is None
             if first:
                 warnings = site_warnings(status)
@@ -126,8 +127,8 @@ def check_start(console, server, expected, *, auto_localize=False):
 
 
 def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None):
-    if drive_resume and (steps != CARRY or held != "left" or auto_localize):
-        raise ValueError("断点恢复仅允许左爪持瓶去程底盘移动")
+    if drive_resume and (steps != CARRY or held not in ("left", "right") or auto_localize):
+        raise ValueError("断点恢复仅允许单爪持瓶去程底盘移动")
     offset = len(log["steps"])
     for number, (action, label) in enumerate(steps, offset+1):
         print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
@@ -141,7 +142,7 @@ def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, dr
             step["pose"] = check_pose(console, height=.40, held=held)
         elif action == "pour_pose":
             prepare_pour_pose(console, held, empty_grippers_confirmed=held is None, wait_for_success=True)
-            step["pose"] = check_pose(console, height=.40, targets=POUR_POSE_DEG, held=held)
+            step["pose"] = check_pose(console, height=.40, targets=pour_targets(held), held=held)
         else:
             step.update(samples=[], stages=[], backend="sdk", server=server)
             if drive_resume:

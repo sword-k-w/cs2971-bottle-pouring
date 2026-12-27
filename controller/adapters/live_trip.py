@@ -23,8 +23,9 @@ class _CarryConsole(live_trip.TripConsole):
         super().__init__(server)
         self.carry = carry
         if held is not None:
-            if held.arm != "left" or not holding_opening(held.opening_rad, held.arm):
+            if held.arm != carry.arm or not holding_opening(held.opening_rad, held.arm):
                 raise RobotError("抓取记录的开度不满足持瓶条件")
+            self.arm = held.arm
             self.baseline = held.opening_rad
 
     def _check_carry(self, status):
@@ -139,7 +140,7 @@ class VisualTravel:
         outbound = route == "to_tray_2"
         cal = self.vision._common()
         with self.checks(devices, held) as console:
-            trip.check_pose(console, held="left", height=cal["lift_m"] if outbound else None)
+            trip.check_pose(console, held=held.arm, height=cal["lift_m"] if outbound else None)
             if not outbound:
                 progress("回程前检查地图起点")
                 trip.check_start(console, self.server, load_standard_route(route).start,
@@ -149,27 +150,27 @@ class VisualTravel:
         progress("prepare_move")
         prepare_move(jobs, held, carry=self.carry)
         with self.checks(devices, held) as console:
-            trip.check_pose(console, held="left", height=.50, targets=trip.HOME_DEG)
+            trip.check_pose(console, held=held.arm, height=.50, targets=trip.HOME_DEG)
             progress(route)
             step = dict(trial=route, start=monotonic(), samples=[], stages=[], backend="sdk",
                         server=self.server)
             live_compare.execute(console, self.server, step, auto_localize=True)
             if not step.get("stopped") or not step.get("released"):
                 raise RobotError("未确认底盘停稳与控制权释放")
-            trip.check_pose(console, held="left", height=.50)
+            trip.check_pose(console, held=held.arm, height=.50)
 
         progress("finish_move")
         finish_move(jobs, held, carry=self.carry)
         with self.checks(devices, held) as console:
-            trip.check_pose(console, held="left", height=.40)
+            trip.check_pose(console, held=held.arm, height=.40)
         if outbound:
             progress("prepare_pour_pose")
             prepare_pour_pose(jobs, held, wait_for_success=True, carry=self.carry)
             with self.checks(devices, held) as console:
-                trip.check_pose(console, held="left", height=.40, targets=trip.POUR_POSE_DEG,
+                trip.check_pose(console, held=held.arm, height=.40, targets=trip.pour_targets(held),
                                 verified_warnings=self.vision.verified_warnings)
                 warnings = live_pivot.precheck(PickHTTP(self.server, console_port=self.console_port),
-                                               cal, prepared=True, confirmation=ConfirmationFree(),
+                                               cal, prepared=True, side=held.arm, confirmation=ConfirmationFree(),
                                                carry=self.carry)
                 if not warnings <= self.vision.verified_warnings:
                     raise RobotError("未经核实的组件告警")

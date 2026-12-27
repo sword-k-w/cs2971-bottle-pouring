@@ -162,7 +162,7 @@ J6每次目标之间按时间线性采样，并带有起步/收尾减速段；�
 因此这是近似匀速的目标轨迹，不代表实测关节速度严格恒定；网络/RPC耗时和
 机器人控制器内部规划仍会影响实际运动。先用空瓶、低角度和急停监护验证。
 
-## PR #58 的左臂 J6 现场入口
+## 持瓶臂 J6 现场入口
 
 需要包含 `controller.x1_site` 和 `controller.adapters.vision` 的总控版本。
 在 `controller/live.local.json` 设置 `"site_module": "controller.examples.site_pour"`
@@ -175,7 +175,7 @@ exp/.venv/bin/python -m controller.run --mode live --config controller/live.loca
 ```
 
 装配检查不执行粗调或 J6 动作。不要同时启动独立的 `pouring.live_cli`。
-总控调用 `build_pulses(task)`，粗调后由 `bind_pulses` 绑定当前左臂交接和共享 wrist。
+总控调用 `build_pulses(task)`，粗调后由 `bind_pulses` 绑定当前持瓶臂的交接数据和共享 wrist。
 策略输入是瓶身相对竖直的绝对倾角，不是 J6 角或增量。执行器用粗调位姿、
 瓶轴与 J6 局部 X 轴旋转反解预览区间内的关节目标，按该段角度比换算平均速度，
 关节速度不超过 20°/s。动作完成后同时核验 Future 和实测状态。
@@ -297,7 +297,7 @@ python -m pouring \
 参数含义：
 
 - `--joint-index`：零起始的倾倒关节编号，默认 `5` 即第六关节；
-- `--direction`：倾倒方向，只能为 `1` 或 `-1`；
+- `--direction`：倾倒方向。与 `pouring.live_cli` 一致，右臂 J6 默认 −1，其他情况默认 +1。显式指定时以传入的 1 或 −1 为准。
 - `--stop-margin`：提前停止余量，默认 `0.7 mL`；
 - `--settle`：回正后的静置时间，默认 `2 s`；
 - `--max-pulses`：最大倾倒次数，默认20次。

@@ -4,14 +4,14 @@
 
 | 动作 | 调用 | 完成条件 |
 | --- | --- | --- |
-| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶的初始瓶位，Python 选择标定与流程，最终由左爪持瓶并保留首帧关键点 |
+| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶的初始瓶位，Python 选择标定与流程，最终由原瓶位同侧爪持瓶并保留首帧关键点 |
 | [准备移动](move_pose.py) | `prepare_move("HOST:8088", held)` | 机身升至 50 cm，右臂、左臂依次完成关节回零任务 |
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
-| [单独旋转持瓶臂 J6](../pouring_api/README.md) | `wrist = J6Controller(console, arm="left")` | 相对旋转、绝对定位或返回起点，立即返回 Future，后台复核实测关节角 |
-| [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(...)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 左臂绕虚拟支点调整瓶身绝对倾角，30–90°、5–20°/s，待真机验证 |
-| [放回原瓶位](PLACE.md) | `place_bottle(devices, held, console=console, planner=planner)` | 左侧桌面换抓或右侧空中交接，落盘松爪、撤离复核后闭合空爪，同侧手臂关节回零 |
+| [单独旋转持瓶臂 J6](../pouring_api/README.md) | `wrist = J6Controller(console, arm=held.arm)` | 相对旋转、绝对定位或返回起点，立即返回 Future，后台复核实测关节角 |
+| [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(..., side=held.arm)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 持瓶臂绕虚拟支点调整瓶身绝对倾角，30–90°、5–20°/s，待真机验证 |
+| [放回原瓶位](PLACE.md) | `place_bottle(devices, held, console=console, planner=planner)` | 同侧桌面换抓，落盘松爪、撤离复核后闭合空爪，同侧手臂关节回零 |
 
 ## Python 环境
 
@@ -122,7 +122,7 @@ finish_move("HOST:8088", held)   # 到达后
 
 | 方向 | 动作 | 完成状态 |
 | --- | --- | --- |
-| `outbound` | 按颜色抓瓶 → 升至 50 cm、右臂和左臂依次回零 → 去托盘 2 → 降至 40 cm → 准备倾倒位姿 | 左爪持瓶，不执行倾倒或回程 |
+| `outbound` | 按颜色抓瓶 → 升至 50 cm、右臂和左臂依次回零 → 去托盘 2 → 降至 40 cm → 准备倾倒位姿 | 原瓶位同侧爪持瓶，不执行倾倒或回程 |
 | `carry` | 从托盘 1 的移动准备姿态直接行驶到托盘 2 | 停稳并释放控制权，保持 50 cm 和原夹持姿态 |
 | `return` | 升至 50 cm、右臂和左臂依次回零 → 返回托盘 1 → 降至 40 cm | 不开闭夹爪，不放瓶 |
 
@@ -158,13 +158,13 @@ finish_move("HOST:8088", held)   # 到达后
 
 **执行命令通过预检后直接连续运行，不再等待终端输入。** 请先核实负载、现场常驻误报、双臂和底盘全程净空，并安排人员值守急停。不要将去程和回程连在一起运行。
 
-去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。右侧交接后会进行[夹持质量检查](PICK.md#右侧交接后的夹持质量检查)。必要时先在左侧桌面重抓并复核，再进入移动准备。
+去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。可用 `--position right_near` 等指定预期瓶位，识别不符时在开爪前停止。两侧都在同侧桌面暂放后水平重抓，随后由同一只手持瓶转运、倾倒并放回。
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:50051 --color red --execute
 ```
 
-单独持瓶移动用 `carry`。仅适用于机器人仍在托盘 1 的路线起点、左爪已夹稳直立的瓶子、已完成准备移动的情况。启动时检查实测高度 50 cm（容差 5 mm）和双臂各关节距零位不超过 3°。无需提供颜色、相机或 GPT 凭据。只执行五阶段去程路线，跳过抓取、准备移动、移动结束和倾倒姿态调整。程序退出后重新运行会重新核对路线起点，不能从路途中间启动。
+单独持瓶移动用 `carry`。右瓶的 `carry` 和 `return` 均需加 `--arm right`，默认左臂。仅适用于机器人仍在托盘 1 的路线起点、指定爪已夹稳直立的瓶子、已完成准备移动的情况。启动时检查实测高度 50 cm（容差 5 mm）和双臂各关节距零位不超过 3°。无需提供颜色、相机或 GPT 凭据。只执行五阶段去程路线，跳过抓取、准备移动、移动结束和倾倒姿态调整。程序退出后重新运行会重新核对路线起点，不能从路途中间启动。
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --execute
@@ -179,7 +179,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --resume-drive LOG_PATH --execute
 ```
 
-只读检查核对左爪开度与原记录差值（最多 0.04 rad）、持瓶移动姿态、停稳和三帧地图位姿。直行段将停车期间沿原路线的前移量计入进度，总位移和进度变化各不超过 5 cm，扣除前移后的残差不超过 2.5 cm，航向差不超过 3°。转向段沿用 2.5 cm 和 3° 的断点限制。自动恢复的容差保持不变。
+只读检查核对持瓶爪开度与原记录差值（最多 0.04 rad）、持瓶移动姿态、停稳和三帧地图位姿。直行段将停车期间沿原路线的前移量计入进度，总位移和进度变化各不超过 5 cm，扣除前移后的残差不超过 2.5 cm，航向差不超过 3°。转向段沿用 2.5 cm 和 3° 的断点限制。自动恢复的容差保持不变。
 
 现场目视确认原瓶仍夹稳、地图正确、停车后未移车、余程净空、有人值守实体急停。执行模式下按提示输入 `RESUME` 才会接管。程序先试发独立停车指令，在 250 ms 内收到明确成功应答并复核停稳和定位后继续。再次中断时退出，不自动重新定位、接管或续跑。到托盘 2 后保持持瓶移动姿态，不执行升降、倒液准备或松爪。
 
@@ -189,7 +189,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 .venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.125:50051 --execute
 ```
 
-确认持瓶后，左爪开度 ≥ 0.10 rad 且离全开限位超过 0.10 rad 时，允许继续移动。去程记录抓瓶完成时的开度，回程记录起点开度，两者仅用于日志。开度超出范围、整机明确报告失去持物或已出现的持物信号消失时中止。持物信号一直未知时依赖开度，无法识别开度不变的滑脱。各阶段独立接管，核对停稳和释放后继续。中止不自动松爪、降机身或返程。执行日志在 `grab_and_move/test/runs/trip/`。
+确认持瓶后，持瓶爪开度 ≥ 0.10 rad 且离全开限位超过 0.10 rad 时，允许继续移动。去程记录抓瓶完成时的开度，回程记录起点开度，两者仅用于日志。开度超出范围、整机明确报告失去持物或已出现的持物信号消失时中止。持物信号一直未知时依赖开度，无法识别开度不变的滑脱。各阶段独立接管，核对停稳和释放后继续。中止不自动松爪、降机身或返程。执行日志在 `grab_and_move/test/runs/trip/`。
 
 持瓶回程结束后，使用同一瓶的去程日志单独运行 [live_place](PLACE.md)。回程命令本身不会松爪。
 
@@ -445,7 +445,9 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 | 左臂 | -3.9 | 125.7 | -73.7 | -58.8 | 0.2 | 22.9 |
 | 右臂 | 25.3231 | 119.6064 | -116.6842 | 21.6493 | 16.5785 | -6.4369 |
 
-右臂目标采用[无盖空瓶视觉参考](calibration/pour/reference.json)的实测关节角，表中保留四位小数。左臂仍使用原准备目标。
+上表为左臂持瓶时的关节目标。右臂目标采用[无盖空瓶视觉参考](calibration/pour/reference.json)的实测关节角，表中保留四位小数。左臂仍使用原准备目标。
+
+右臂持瓶时交换持瓶臂和观察臂角色，镜像时 J1、J5、J6 取反，J2–J4 保持。右臂目标为 `(3.9, 125.7, -73.7, -58.8, -0.2, -22.9)°`。这组镜像位姿尚未经过真机验证。
 
 [prepare_pour_pose](prepare_pour.py) 使用独立的 HTTP 会话。调用前先释放网页或其他程序的控制权。函数通过 8088 的 `/api/control/acquire` 申请控制权，轮询时维持心跳，退出时释放控制权。它不接受 `runtime.grasp()` 返回的设备视图，不连接 SDK，也不启动 X1Runtime 或 SupervisedSession。
 
@@ -456,7 +458,7 @@ from grab_and_move import prepare_pour_pose
 prepare_pour_pose("192.168.31.125:8088", held="left")
 ```
 
-通过 `POST /api/joints` **先左臂、后右臂**，每臂提交六关节绝对目标，速度 **5°/s**。接口使用弧度和弧度每秒。单臂超时根据启动前的最大关节角差除以 5°/s，再加 10 秒。左臂任务进度达到 `1.0` 且无异常时立即提交右臂，即使控制台仍显示 `running`。若控制台此时明确拒绝右臂请求并返回 HTTP 409，仅在原左臂任务转为 `succeeded` 后再次提交一次。右臂任务进度达到 `1.0` 后返回。关节角误差仅用于诊断，后续由倒液模块微调。
+通过 `POST /api/joints` **先持瓶臂、后观察臂**（空载时先左臂），每臂提交六关节绝对目标，速度 **5°/s**。接口使用弧度和弧度每秒。单臂超时根据启动前的最大关节角差除以 5°/s，再加 10 秒。第一臂任务进度达到 `1.0` 且无异常时立即提交第二臂，即使控制台仍显示 `running`。若控制台此时明确拒绝第二臂请求并返回 HTTP 409，仅在第一臂任务转为 `succeeded` 后再次提交一次。第二臂任务进度达到 `1.0` 后返回。关节角误差仅用于诊断，后续由倒液模块微调。
 
 本流程不读 `motion.is_moving`，不据此推断底盘是否静止。保留控制台驾驶状态、导航、故障、急停、控制权和持瓶反馈检查。任务被替换、取消、超时或持瓶与健康反馈失效时中止，已接管时请求 `/api/stop`。发送结果不明确时不重发。进度达到 100% 不代表关节角已达标或整机已停稳。现场仍需关注底盘和夹持情况，程序没有碰撞检测，不自动回原位。
 

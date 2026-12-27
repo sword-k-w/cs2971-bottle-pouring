@@ -404,9 +404,11 @@ class X1SdkConnection:
     def chassis_status(self, timeout_s: float) -> dict[str, Any]:
         return self._console("status?page=chassis", "GET", self._console_token(), timeout_s=timeout_s)
 
-    def left_joint_states(self, timeout_s: float) -> Any:
+    def arm_joint_states(self, side: str, timeout_s: float) -> Any:
         self._console_token()
-        return self._stubs["left_arm"].get_joint_states(timeout=timeout_s)
+        if side not in ("left", "right"):
+            raise RobotError("invalid_pose_side")
+        return self._stubs[side+"_arm"].get_joint_states(timeout=timeout_s)
 
     def camera_reply(self, method: str, timeout_s: float) -> dict[str, Any]:
         if method not in ("HeadCamera/GetRGBImage", "HeadCamera/GetDepthImage",

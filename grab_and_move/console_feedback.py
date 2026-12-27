@@ -43,15 +43,27 @@ def check_contact(seen: bool, value: bool | None) -> bool:
 class CarryMonitor:
     """一段连续持瓶过程。控制台和 SDK 共用信号历史，不从抓取记录推断接触。"""
 
-    def __init__(self, arm: Arm, warn: Callable[[str], None] | None = None):
-        if arm not in ("left", "right"):
+    def __init__(self, arm: Arm | None, warn: Callable[[str], None] | None = None):
+        if arm not in (None, "left", "right"):
             raise RobotError("无效的持瓶侧")
-        self.arm = arm
+        self._arm = arm
         self._warn = warn if warn is not None else logging.getLogger(__name__).warning
         self._lock = Lock()
         self._transporting = Event()
         self._seen = False
         self._warned = False
+
+    @property
+    def arm(self) -> Arm:
+        if self._arm is None:
+            raise RobotError("尚未识别持瓶臂")
+        return self._arm
+
+    def bind(self, arm: Arm):
+        """Bind once after visual identification and before activating supervision."""
+        if arm not in ("left", "right") or self._arm not in (None, arm):
+            raise RobotError("持瓶监测侧不符")
+        self._arm = arm
 
     def start(self, status):
         """抓取完成后先读控制台，再启用后台 SDK 持瓶检查。"""
@@ -59,7 +71,7 @@ class CarryMonitor:
         self._transporting.set()
 
     def hand_to_place(self, status):
-        """交给放瓶流程，后续允许有意松爪和换手。"""
+        """交给放瓶流程，后续允许有意松爪和重抓。"""
         self.console(status)
         self._transporting.clear()
 

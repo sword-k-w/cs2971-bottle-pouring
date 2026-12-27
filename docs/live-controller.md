@@ -84,7 +84,7 @@ def build_bindings(task, progress):
 
 [总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放确认策略由 `--scenario` 选择，启动和 `--check-bindings` 时都会显示。真机视觉规划会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶左臂做视觉调整，不能开闭爪或回零。暂停时仅从反馈复核持瓶与直立。
 
-- 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、交接和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和停流检查仍然生效。
+- 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、桌面支撑和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和停流检查仍然生效。
 - 实验 `--scenario experiment`（默认）使用 `AutomaticConfirmation`（`automatic`），由 GPT 复核抓放检查点。`--interactive` 只控制任务暂停后的交互。
 
 **准备位与回正**　总控沿用 `grab_and_move` 的双臂目标和 `verify_prepared` 到位检查。按参考标定计算，准备位瓶身约倾斜 22.56°。交接时用新图像拟合当前瓶轴，按瓶身三维包络检查量筒净空，再与 SDK 反馈比对。粗调起点的瓶身倾角须低于 `J6_POUR_TILT_DEG`（当前为 65°）。该值用于预测瓶口位置，表示瓶轴与竖直向上的夹角。现场观察到实际起流角大于 65°，预检只覆盖到 65° 的几何路径。初始倾角写入 `ready.preparation.tilt_deg` 和 `before_pour.angle_deg`。脉冲结束后回到粗调起点，`J6Hold` 复查六关节与夹爪开度。总控确认停流、持瓶和停稳后带预倾从 `pour` 交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停仍按实测瓶轴复核直立，容差 0.5°。
@@ -96,7 +96,7 @@ python -m controller.x1_site
 python -m unittest -v controller.tests.test_vision
 ```
 
-现场配置中的 `site_module` 可填写 `controller.examples.site_pour`，该入口已接入[左臂 J6 策略](../pouring/site_pour.py)。默认要求有效液量基线，按绝对瓶身倾角 28° 至 35° 试流，步长 1°；此范围不保证起流。每个脉冲只回粗调参考位，停流确认和撤离由总控负责。自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
+现场配置中的 `site_module` 可填写 `controller.examples.site_pour`，该入口已接入[持瓶臂 J6 策略](../pouring/site_pour.py)。默认要求有效液量基线，按绝对瓶身倾角 28° 至 35° 试流，步长 1°；此范围不保证起流。每个脉冲只回粗调参考位，停流确认和撤离由总控负责。自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
 
 ```python
 from controller.x1_site import Pulses
@@ -121,7 +121,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 
 | 现场接口 | 总控调用时机与约定 |
 | --- | --- |
-| `pick(devices, color)` | 抓取阶段调用 `pick_bottle`，返回带当前会话和首帧瓶位的左爪 `HeldBottle`。总控校验后执行移动准备、去程、移动结束和倒液摆姿，等待双臂任务分别成功。 |
+| `pick(devices, color)` | 抓取阶段调用 `pick_bottle`，返回带当前会话和首帧瓶位的同侧 `HeldBottle`。总控校验后执行移动准备、去程、移动结束和倒液摆姿，等待双臂任务分别成功。 |
 | `observe_hold(devices, held)` | 摆姿后采集新观测，返回 `HoldReport` 或抓取失败原因。使用 `chassis_base_link` 下的瓶口、筒口和本次持瓶的准备位反馈。 |
 | `approach(devices, ready)` | 对 J6 准备位，在试流基线读数前用当前持瓶臂授权调用 `align(..., approach_only=True)`，返回本次 `ApproachResult`。 |
 | `bind_pulses(devices, ready, approach, wrist)` | 总控用粗调结果和 `RuntimeJ6Adapter` 构造带预览限位的 `J6Controller`。现场直接返回绑定同一个 `ready` 的 `PourExecutor`，负责把策略角度和速度转换为可执行动作、等待 Future 和复核反馈。 |
@@ -134,7 +134,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 
 使用 `build_pulses` 的视觉总控自动启用[受监督的往返流程](../controller/adapters/live_trip.py)。实验和正式测试共用 [live_trip 的定位恢复流程](../grab_and_move/test/live_compare.py)，无需增加参数。
 
-- 去程先核对四路相机、双爪空载、停稳和托盘 1 起点。回程在升降前核对左爪持瓶、停稳和托盘 2 起点。两段均在升至 50 cm、双臂回零后复核关节任务与地图，移动结束后核对 40 cm 高度。去程另做倾倒准备位和 `live_pivot` 预检。
+- 去程先核对四路相机、双爪空载、停稳和托盘 1 起点。回程在升降前核对原瓶位同侧爪持瓶、停稳和托盘 2 起点。两段均在升至 50 cm、双臂回零后复核关节任务与地图，移动结束后核对 40 cm 高度。去程另做倾倒准备位和 `live_pivot` 预检。
 - 每轮定位检查要求连续 3 帧有效地图位姿。连续两轮没有新位姿时，确认停稳、地图可用和控制权空闲，按原流程启动一次 `tray_map_01` 定位。行驶中断流时先停车、退出速度模式并核实停稳和释放，再核对原阶段、进度与断点。短暂的只读反馈异常可以在零速后原地复核。
 - 单次中断最多连续恢复 3 次，30 秒内第 4 次独立断流终止。运动写入应答不明、定位启动应答缺失、持瓶异常、断点偏差超限、未确认停车或意外丢失控制权都会中止。不会重发运动或重做抓瓶、倾倒。仅同一次运行可自动续跑，进程退出后重启总控会开始新任务。
 - 检查和行驶期间保留总控的底盘独占授权，单次授权最长 900 秒。计划内释放控制台时会短暂显示 `控制权=False` 和未知心跳，后台仍检查设备反馈、持瓶和动作期限。重新接管后须通过心跳和令牌归属检查。中断、定位重启与续跑阶段见 `logs/live.jsonl` 的进度事件。
@@ -146,7 +146,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 
 - 整机 `is_holding_object` 一直缺失时保留 `UNKNOWN`，首次提醒后依靠持瓶爪的实时开度。开度必须 ≥ 0.10 rad，且与全开限位相差 > 0.10 rad。控制台有实测限位时使用该值，默认全开 1.526 rad。
 - 明确未持物、曾确认持物后信号消失、开度越界或未能取得有效的开度反馈都会中止。持瓶记录本身不会把未知信号变成已确认。仅凭开度不能识别开度不变的滑脱，现场须持续监护。
-- 普通转运和 J6 脉冲按实际开度范围监测。视觉持瓶观测和粗调按 `live_pivot` 另检查开度与该次进入视觉监测时的偏差不超过 0.04 rad。同一交接时刻的 SDK 与控制台读数仍须一致。该设置不改变独立断点恢复、视觉抓取质量判断、关节到位和停流检查。
+- 普通转运和 J6 脉冲按实际开度范围监测。视觉持瓶观测和粗调按 `live_pivot` 另检查开度与该次进入视觉监测时的偏差不超过 0.04 rad。同一交接时刻的 SDK 与控制台读数仍须一致。该设置不改变独立断点恢复、关节到位和停流检查。
 
 每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。读数来自总控的同一个 HTTP 客户端。读数不可用时不自动发撤离动作，只有实测仍直立才可按实验规则暂停。恢复后先补读，如需再倒，须重新通过准备位校验和粗调。未通过则停止。
 
@@ -168,7 +168,7 @@ def build_bindings(task, progress):
     )
 ```
 
-1. `SiteGraspBackend(devices)` 在 `grasp_and_transfer` 中将本次 `pick_bottle` 返回的 `HeldBottle` 保存到 `self.held`，照常返回 `HoldReport`。总控先通过 `GraspAdapter` 验证持瓶交接，再核对会话、持瓶臂、颜色和首帧瓶位。左右两侧的瓶子都由左爪持瓶交接。原位缺失或信息冲突会在倾倒前终止任务。
+1. `SiteGraspBackend(devices)` 在 `grasp_and_transfer` 中将本次 `pick_bottle` 返回的 `HeldBottle` 保存到 `self.held`，照常返回 `HoldReport`。总控先通过 `GraspAdapter` 验证持瓶交接，再核对会话、持瓶臂、颜色和首帧瓶位。左右瓶均在同侧桌面暂放并重抓，由原瓶位同侧爪持瓶交接。原位缺失或信息冲突会在倾倒前终止任务。
 2. 暂停后恢复倾倒或提前归位都保留同一记录。归位工厂核对当前设备授权和原始 `PourReady`，只向 `SiteReset(devices, ready, held)` 交付一次记录。`held.initial_detection.position` 指向抓取前的托盘位置。返程和放回时使用归位阶段的新观测核验持瓶和支撑条件。
 
 记录只保存在本次任务的内存中，进程重启后失效。离线运行 `python3 -m unittest controller.tests.test_bottle_transfer` 可验证四个瓶位及异常路径，测试使用模拟抓放动作。
@@ -192,7 +192,7 @@ prepare_pour_pose(console, held)
 
 `prepare_move` 先升至 50 cm，再依次让右臂、左臂回零。`finish_move` 只降至 40 cm。两者都等待每项任务进入 `succeeded`。升降期间交替查询升降和双臂页面，核对完成后的新读数，允许高度误差 5 mm。回零冲突或升降应答丢失会中止序列，不自动重发。传入 `HeldBottle` 时按[持瓶监测](#持瓶监测)处理整机信号和开度。
 
-`prepare_pour_pose` 默认沿用进度判定。检查通过且进度达到 100% 时，即使任务仍为 `running`，左臂也立即切换至右臂，右臂立即返回。传入 `wait_for_success=True` 可额外等待每臂成功。关节误差仅用于诊断。若右臂提交明确收到 HTTP 409 且原左臂任务仍在运行，模块等同一任务成功后重试一次。发送结果不明时停止且不重发。单臂超时由原模块计算。
+`prepare_pour_pose` 默认沿用进度判定。检查通过且进度达到 100% 时，即使任务仍为 `running`，也会从持瓶臂切换至观察臂，观察臂进度达标后返回。传入 `wait_for_success=True` 可额外等待每臂成功。关节误差仅用于诊断。若观察臂提交明确收到 HTTP 409 且持瓶臂任务仍在运行，模块等同一任务成功后重试一次。发送结果不明时停止且不重发。单臂超时由原模块计算。
 
 离线回归使用 `python3 -m unittest controller.tests.test_console`，也已纳入 `./scripts/check-x1`。
 

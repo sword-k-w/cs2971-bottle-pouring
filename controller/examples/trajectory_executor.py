@@ -1,4 +1,4 @@
-"""Mock-only PourExecutor for the fixed left-arm fixture. No physical pour model."""
+"""Mock-only PourExecutor for the fixed single-arm fixture. No physical pour model."""
 
 from dataclasses import dataclass, replace
 from math import atan2, cos, degrees, isfinite, radians, sin
@@ -13,7 +13,7 @@ from robot.trajectory import CartesianPoint, CartesianTrajectory
 
 @dataclass(frozen=True)
 class MockHoldMonitor:
-    """Read the fixed left-arm fixture through the current read-only view."""
+    """Read the fixed single-arm fixture through the current read-only view."""
 
     devices: RobotView
     ready: PourReady
@@ -23,21 +23,21 @@ class MockHoldMonitor:
         self._check_geometry()
 
     def _check_geometry(self) -> None:
-        if self.ready.arm != "left" or self.ready.bottle.axis_local != (0, 0, 1):
+        if self.ready.bottle.axis_local != (0, 0, 1):
             raise ValueError("unsupported_mock_geometry")
 
     def _state(self, state: RobotFeedback) -> PourState:
         if state.session_id != self.ready.robot.session_id or state.health != "OK":
             raise ValueError("unverified_mock_feedback")
-        if state.arms["left"].is_moving is not False or state.grippers["left"].is_moving is not False:
+        if state.arms[self.ready.arm].is_moving is not False or state.grippers[self.ready.arm].is_moving is not False:
             raise ValueError("mock_hold_not_stationary")
-        # Only the mock's +X rotation about the pinch center is modeled.
-        pose = state.arms["left"].tcp_pose
+        # Only the mock's X rotation about the pinch center is modeled.
+        pose = state.arms[self.ready.arm].tcp_pose
         x, y, z, w = pose.quaternion_xyzw
         if y != 0 or z != 0:
             raise ValueError("unsupported_mock_orientation")
-        angle = degrees(2 * atan2(x, w))
-        return PourState(angle, angle == 0, state.grippers["left"].contact == "CANDIDATE",
+        angle = degrees(2 * atan2(x, w)) * (1 if self.ready.arm == "left" else -1)
+        return PourState(angle, angle == 0, state.grippers[self.ready.arm].contact == "CANDIDATE",
                          state.base.is_moving is False and state.base.is_navigating is False)
 
     def get_state(self) -> PourState:
@@ -63,13 +63,13 @@ class TrajectoryExecutor(MockHoldMonitor):
         ctx = self.devices.create_action_context(
             observation_id=obs.observation_id, capture_seq=obs.capture_seq, timeout_s=30,
         )
-        start = obs.state.arms["left"].tcp_pose
-        half = radians(angle_deg) / 2
+        start = obs.state.arms[self.ready.arm].tcp_pose
+        half = radians(angle_deg) / 2 * (1 if self.ready.arm == "left" else -1)
         end = replace(start, quaternion_xyzw=(sin(half), 0, 0, cos(half)))
         duration = abs(angle_deg - state.angle_deg) / speed_deg_s
         if duration == 0:
             return MotionResult(True, state)
-        path = CartesianTrajectory("left", (CartesianPoint(0, start), CartesianPoint(duration, end)))
+        path = CartesianTrajectory(self.ready.arm, (CartesianPoint(0, start), CartesianPoint(duration, end)))
         check = self.devices.arm.validate_trajectory(path, context=ctx)
         if not check.valid:
             return MotionResult(False, error=check.error.code if check.error else "invalid_path")

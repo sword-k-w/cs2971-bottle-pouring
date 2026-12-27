@@ -37,7 +37,7 @@ class VisionTests(unittest.TestCase):
         self.sdk = X1SdkConnection("offline.invalid:50051", console=self.request)
         self.sdk._token = "shared"
         for name in ("arm_status", "chassis_status", "lift_status", "submit_pose", "submit_gripper",
-                     "submit_joints", "submit_joint_home", "submit_lift", "camera_reply", "left_joint_states"):
+                     "submit_joints", "submit_joint_home", "submit_lift", "camera_reply", "arm_joint_states"):
             setattr(self.fake, name, getattr(self.sdk, name))
         self.runtime, _ = build(self.fake, adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526))
 
@@ -83,7 +83,7 @@ class VisionTests(unittest.TestCase):
             self.assertEqual(held.session_id, self.runtime.session_id)
             self.handoff()
             place = test_live_place.PlaceTest()
-            place.reset()
+            place.reset("right")
             self.attach(place.http)
             self.client.chat.completions.create.side_effect = place.model
             self.vision.place(self.runtime.reset(), held)
@@ -313,7 +313,7 @@ class VisionTests(unittest.TestCase):
         task = Task("red", 40.)
         self.configure_pick()
         place = test_live_place.PlaceTest()
-        place.reset()
+        place.reset("right")
         common = self.vision._common()
         site = LiveConfig.load(EXAMPLE)
         site = replace(site, runtime=replace(site.runtime, calibration_id=common["id"]),
@@ -329,9 +329,13 @@ class VisionTests(unittest.TestCase):
                 return response
 
             self.sdk._console_client = with_warnings
-        q = pivot.POUR_POSE_DEG["left"]
-        bottle = pivot.Reference.load(pivot.DEFAULT_REFERENCE, common).bottle
-        preview = pivot.preview_j6(pivot.ARM, bottle, q)
+        from grab_and_move.prepare_pour import RIGHT_POUR_POSE_DEG
+        q = RIGHT_POUR_POSE_DEG["right"]
+        arm = replace(pivot.ARM, side="right", origin=pivot.np.array(common["neutral_origin_m"]["right"]))
+        reference = pivot.Reference.load(pivot.DEFAULT_REFERENCE, common)
+        bottle = reference.for_arm("right").bottle
+        preview = pivot.preview_j6(arm, bottle, q)
+        self.assertLess(preview.end_j6_deg, preview.start_j6_deg)
         rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
         routes = []
 
@@ -342,19 +346,43 @@ class VisionTests(unittest.TestCase):
                 self.enterContext(patch.object(Vision, "_common", return_value=common))
                 self.client.chat.completions.create.side_effect = place.model
                 return
-            scene = self.prepared_scene(bottle)
+            self.assertEqual(held.arm, "right")
+            scene = self.prepared_scene()
+            scene.http.q = pivot.np.deg2rad(q)
+            scene.http.positions["right"] = arm.fk(scene.http.q)
+            scene.http.grips["left"] = 1.526
+            self.sdk._stubs["right_arm"] = scene.http
+            self.enterContext(patch.object(Vision, "_common", return_value=common))
+            mock_reference = replace(reference, view=replace(reference.view, images=scene.ref.view.images))
+            self.enterContext(patch.object(pivot.Reference, "load", return_value=mock_reference))
+            readings = scene.http.readings
+
+            def right_readings():
+                status = readings()
+                for side, target in RIGHT_POUR_POSE_DEG.items():
+                    status["readings"][side+"_joints"]["position"] = pivot.np.deg2rad(target).tolist()
+                return status
+
+            scene.http.readings = right_readings
             # Grip settles after pickup. A change > .04 is valid during ordinary transport.
             current_opening = held.opening_rad + .07
-            scene.http.grips["left"] = current_opening
-            self.fake.set_joints("left", tuple(scene.http.q.tolist()))
-            self.fake.set_gripper("left", current_opening, 1)
+            scene.http.grips["right"] = current_opening
+            self.fake.set_joints("right", tuple(scene.http.q.tolist()))
+            self.fake.set_gripper("right", current_opening, 1)
 
             def respond(**request):
                 data = pivot.unpack(request)
-                reply = scene.observation(data, bottle=bottle, rim=rim)
+                self.assertEqual(data["frame"], "right_zero")
+                prompt = request["messages"][0]["content"]
+                self.assertIn("右臂持瓶", prompt)
+                self.assertIn("X 前 Y 左 Z 上", prompt)
+                self.assertIn("从右到左", prompt)
+                mouth, axis = bottle.geometry(scene.http.positions["right"], arm.tcp)
+                reply = dict(capture_seq=data["capture_seq"], action="observed", frame="right_zero",
+                             mouth_m=mouth.tolist(), axis=axis.tolist())
                 if data["stage"] == "approach":
                     self.assertIn("j6_preview", data)
-                    reply.update(data["current"]["left"], action="j6_ready")
+                    reply.update(data["current"]["right"], action="j6_ready", rim_m=rim.tolist())
                 return pivot.answer(reply)
 
             self.client.chat.completions.create.side_effect = respond
@@ -492,7 +520,7 @@ class VisionTests(unittest.TestCase):
                     replace(state, grip_verified=False), replace(state, base_stopped=False)):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "j6_preparation_changed"):
                 validate_start(tilted, bad)
-        for changes in ({"robot": replace(robot, mode="mock")}, {"arm": "right"},
+        for changes in ({"robot": replace(robot, mode="mock")}, {"arm": "invalid"},
                         {"preparation": replace(pose, observation_id="stale")}, {"preparation": None}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 replace(tilted, **changes)

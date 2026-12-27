@@ -60,6 +60,13 @@ class SimulatedRobotPourer:
         self.log(f"[simulate] alignment correction x={x_mm:.1f} mm, y={y_mm:.1f} mm")
 
 
+def pour_direction(arm: str, joint_index: int, direction: int | None) -> int:
+    """Mirror the inward J6 rotation unless an explicit direction was requested."""
+    if direction is not None:
+        return direction
+    return -1 if arm == "right" and joint_index == 5 else 1
+
+
 @dataclass(frozen=True)
 class X2JointConfig:
     arm: str = "left"

@@ -17,7 +17,7 @@ from grab_and_move.pick_check import CompletionChecker, LIFT_M, human_check, pla
 from grab_and_move.pick_confirmation import (
     AutomaticConfirmation, ConfirmationFree, ConfirmationPolicy, HumanConfirmation, confirm,
 )
-from grab_and_move.pick_gpt import EndPose, TABLE_REGRASP_TASK, TASKS, gpt_pose_planner, tray_side
+from grab_and_move.pick_gpt import EndPose, TASKS, gpt_pose_planner, tray_side
 from robot.errors import RobotError
 from grab_and_move.test.pick_console import (
     LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, endpoint, grip_limits, healthy,
@@ -146,78 +146,45 @@ def _position_data(directory, common, position):
 
 
 def position_calibration(directory, common, position):
-    """首抓和抬升始终用当前瓶位，右近可显式共用右远的交接示范。"""
+    """右侧暂用对应左侧的镜像示范，保留本侧夹爪开度标定。"""
     arm = tray_side(position)
-    path = directory / f"{position}.json"
     raw = _position_data(directory, common, position)
-    if "handoff_from" in raw:
-        require(raw["handoff_from"] == "right_far", "右近瓶位只能共用 right_far 的交接示范")
-        require(all(raw.get(k) is None for k in HANDOFF_REFS), "共用交接示范时不能同时指定本地交接位姿")
-        source = _position_data(directory, common, "right_far")
-        for key in HANDOFF_REFS:
-            require(source.get(key) is not None, f"right_far 缺少共用交接示范 {key}")
-            raw[key] = source[key]
-        for key in PLACE_RECEIVE_REFS:
-            if raw.get(key) is None:
-                raw[key] = source.get(key)
-        print("右近瓶位共用 right_far 的交接、接瓶及撤离示范", flush=True)
+    source = position.replace("right_", "left_")
+    refs = raw if arm == "left" else _position_data(directory, common, source)
     cal = dict(common, position=position)
-    if arm == "left":
-        load_left_references(cal, raw, TABLE_REFS)
+    load_left_references(cal, refs, TABLE_REFS)
     bounds = raw.get("grip_range_rad", {})
     require(isinstance(bounds, dict) and bounds.keys() <= set(SIDES), "瓶位开度区间格式错误")
     cal["grip_range_rad"] = {**common.get("grip_range_rad", {}),
                              **{key: value for key, value in bounds.items() if value is not None}}
 
-    def reference_pose(ref, reference_arm=arm):
-        frame = reference_arm + "_zero"
-        require(isinstance(ref, dict) and ref.get("frame") == frame, f"{position} 瓶位参考必须使用 {frame}")
+    def reference_pose(ref):
+        require(isinstance(ref, dict) and ref.get("frame") == "left_zero", f"{source} 瓶位参考必须使用 left_zero")
         if "lift_m" in ref:
             require(finite_number(ref["lift_m"]) and abs(ref["lift_m"] - common["lift_m"]) <= .005,
-                    f"{position} 瓶位示范与公共标定的升降高度不符")
-        return asdict(EndPose(frame, tuple(ref["position_m"]), tuple(ref["rpy_deg"])))
+                    f"{source} 瓶位示范与公共标定的升降高度不符")
+        return asdict(EndPose("left_zero", tuple(ref["position_m"]), tuple(ref["rpy_deg"])))
 
-    for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
-                "transfer_reference", "retreat_reference"):
-        if raw.get(key) is not None:
-            cal[arm+"_"+key] = reference_pose(raw[key])
-    for key in ("place_above_tray_reference", "place_tray_down_reference"):
-        if raw.get(key) is not None:
-            cal[key] = reference_pose(raw[key])
-    if "place_mouth_reference" in raw:
-        mouth = raw["place_mouth_reference"]
-        pose = reference_pose(mouth)
-        opening = mouth.get("opening_rad")
-        require(finite_number(opening), "右远瓶口参考开度无效")
-        if "opening_range_rad" in mouth:
-            limits = mouth["opening_range_rad"]
-            require(isinstance(limits, list) and len(limits) == 2 and all(map(finite_number, limits)),
-                    "右远瓶口开度范围须包含两个数值")
-            low, high = limits
-        else:
-            # 兼容只提供实测开度和对称容差的旧标定。
-            tolerance = mouth.get("opening_tolerance_rad")
-            require(finite_number(tolerance) and tolerance > 0, "右远瓶口参考开度容差无效")
-            low, high = opening-tolerance, opening+tolerance
-        require(0 < low < high < 1.6 and low <= opening <= high, "右远瓶口开度范围无效或未覆盖实测开度")
-        cal["place_mouth_reference"] = dict(pose, opening_rad=opening, opening_range_rad=(low, high))
-    for key in ("place_mouth_above_reference", "place_mouth_retreat_reference"):
-        if key in raw:
-            require("place_mouth_reference" in raw, f"{key} 缺少对应的右远瓶口落盘参考")
-            cal[key] = reference_pose(raw[key])
-    for key in ("receive_pregrasp_reference", "receive_closed_reference",
-                "pick_handoff_reference", "place_handoff_reference", *PLACE_RECEIVE_REFS):
-        receive = raw.get(key)
-        if receive is not None:
-            require(isinstance(receive, dict) and set(receive) == set(SIDES), f"{key} 需要同一时刻的左右臂位姿")
-            cal[key] = {a: reference_pose(receive[a], a) for a in SIDES}
-    alternatives = raw.get("tray_pregrasp_alternatives", [])
+    for key in ("tray_grasp_reference", "tray_pregrasp_reference"):
+        if refs.get(key) is not None:
+            cal["left_"+key] = reference_pose(refs[key])
+    alternatives = refs.get("tray_pregrasp_alternatives", [])
     require(isinstance(alternatives, list), "补充张爪示范须为列表")
     if alternatives:
-        require(arm+"_tray_pregrasp_reference" in cal, "补充张爪示范需保留原始参考")
-        cal[arm+"_tray_pregrasp_alternatives"] = [reference_pose(ref) for ref in alternatives]
+        require("left_tray_pregrasp_reference" in cal, "补充张爪示范需保留原始参考")
+        cal["left_tray_pregrasp_alternatives"] = [reference_pose(ref) for ref in alternatives]
+    if arm == "right":
+        def mirror(ref):
+            pose = EndPose(ref["frame"], ref["position_m"], ref["rpy_deg"])
+            return dict(ref, **asdict(pose.mirrored()))
+
+        for key in list(cal):
+            if key.startswith("left_"):
+                value = cal.pop(key)
+                cal["right_"+key[5:]] = [mirror(v) for v in value] if isinstance(value, list) else mirror(value)
     check_calibration(cal)
-    print(f"已选择 {position} 标定 {path}，首抓臂 {arm}", flush=True)
+    note = "（镜像参考，未经真机标定）" if arm == "right" else ""
+    print(f"已选择 {position}，首抓臂 {arm}，参考 {directory / (source+'.json')}{note}", flush=True)
     return cal
 
 
@@ -225,8 +192,7 @@ def resume_calibration(args, resume):
     if "position" not in resume:
         require(args.calibration is not None, "旧恢复记录缺少原瓶位，请显式提供该记录原来的 --calibration")
         return load_calibration(args.calibration, args.color)
-    require(args.calibration is None and tray_side(resume["position"]) == "left",
-            "带原瓶位的恢复仅支持左侧瓶位目录")
+    require(args.calibration is None, "带原瓶位的恢复请使用瓶位目录")
     common = load_calibration(args.calibration_dir / "common.json")
     return position_calibration(args.calibration_dir, common, resume["position"])
 
@@ -241,13 +207,13 @@ class ReportPlanner:
 
     def identify(self, color, sample, *, on_table=False, carrying=False):
         result = self.planner.identify(color, sample, on_table=on_table, carrying=carrying)
-        if (on_table or carrying) and sample.calibration.get("position") not in ("right_near", "right_far"):
+        if on_table or carrying:
             result = replace(result, position=sample.calibration.get("position"))
         print("GPT 滑脱后重新识别" if sample.grip_failure else "GPT 首帧识别", asdict(result), flush=True)
         if carrying:
-            confirm(self.confirmation, f"现场核对 GPT 识别的是左爪悬空夹持的 {color} 瓶，继续水平移瓶", "carry")
+            confirm(self.confirmation, f"现场核对 GPT 识别的是{result.side} 爪悬空夹持的 {color} 瓶，继续水平移瓶", "carry")
         elif on_table:
-            confirm(self.confirmation, f"现场核对 GPT 识别的是托盘左侧桌面的 {color} 瓶", "table")
+            confirm(self.confirmation, f"现场核对 GPT 识别的是托盘 {result.side} 侧桌面的 {color} 瓶", "table")
         else:
             if sample.grip_failure and result.position != sample.calibration.get("position", result.position):
                 raise RobotError("滑脱后目标已离开原托盘瓶位，停止重抓")
@@ -256,28 +222,12 @@ class ReportPlanner:
             confirm(self.confirmation, f"现场核对目标 {color} 和托盘瓶位 {result.position} 正确", result.position)
         return result
 
-    def inspect_left_grip(self, detection, sample, *, after_regrasp):
-        phase = "桌面重抓后" if after_regrasp else "右爪撤离后"
-        print(f"{phase}检查左爪夹持，帧 {sample.observation.capture_seq}", flush=True)
-        quality = self.planner.inspect_left_grip(detection, sample, after_regrasp=after_regrasp)
-        print(f"左爪夹稳={quality.secure}，夹持中段={quality.middle}，瓶口平行={quality.parallel}"
-              "（None 表示无法判断）", flush=True)
-        if quality.needs_regrasp and not after_regrasp:
-            print("进入左侧桌面暂放和水平重抓，保留原托盘瓶位。", flush=True)
-        elif quality.secure is None:
-            print("视觉无法判断夹持稳定性，按原流程继续。", flush=True)
-        return quality
-
-    def table_supported(self, color, sample):
-        print("核对交接后暂放的瓶底支撑与盘沿间距。", flush=True)
-        return self.planner.table_supported(color, sample)
-
     def review_open(self, color, sample, arm, requirement):
         print(f"重新观测后请求 GPT 核对 {arm} 张爪条件，帧 {sample.observation.capture_seq}", flush=True)
         return self.planner.review_open(color, sample, arm, requirement)
 
     def __call__(self, detection, index, sample, start, previous, *, rejections=(), **context):
-        tasks = TABLE_REGRASP_TASK if context.get("handoff") is not None else self.tasks[detection.side]
+        tasks = self.tasks[detection.side]
         task = tasks[index]
         if rejections:
             print(f"目标被拒绝，{rejections[-1].error}。已更新四图，重新规划当前步骤。", flush=True)
@@ -295,13 +245,14 @@ class ReportPlanner:
 
 
 def run_pick(http, color, cal, calibration_dir, planner, *, confirmation: ConfirmationPolicy | None,
-             checker=planner_check, resume=None):
+             checker=planner_check, resume=None, expected_position=None):
     """执行单次抓瓶，退出抓瓶控制会话后向下一阶段交付实际持瓶结果。"""
     if confirmation is None:
         confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
     trial = LivePick(http, cal, resume=resume, confirmation=confirmation)
 
     def select_position(position):
+        require(expected_position is None or position == expected_position, "识别瓶位与指定原瓶位不一致")
         require(resume is None and "position" not in trial.cal, "不能在任务中重新选择瓶位")
         trial.cal = position_calibration(calibration_dir, cal, position)
 
@@ -331,9 +282,9 @@ def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: C
     parser.add_argument("--confirmation-mode", choices=("human", "automatic", "free"),
                         help="抓瓶确认策略，默认 human 逐项询问，automatic 额外调用 GPT，free 跳过全部人工确认")
     recovery = parser.add_mutually_exclusive_group()
-    recovery.add_argument("--resume-carry", type=Path, help="左爪已抬升且上次平移未结束，继续水平移瓶")
-    recovery.add_argument("--resume-regrasp", type=Path, help="使用指定失败记录恢复左爪桌面水平重抓")
-    recovery.add_argument("--resume-release", type=Path, help="从左爪持瓶且瓶底已由桌面支撑的松爪确认恢复")
+    recovery.add_argument("--resume-carry", type=Path, help="操作爪已抬升且上次平移未结束，继续水平移瓶")
+    recovery.add_argument("--resume-regrasp", type=Path, help="使用指定失败记录恢复操作爪桌面水平重抓")
+    recovery.add_argument("--resume-release", type=Path, help="从操作爪持瓶且瓶底已由桌面支撑的松爪确认恢复")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只读控制台状态和四图，不调用模型")
     mode.add_argument("--identify", action="store_true", help="仅上传四图识别，不申请控制权")
@@ -382,11 +333,11 @@ def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: C
             action = "carry" if args.resume_carry else "release" if args.resume_release else "regrasp"
             require(resume["action"] == action, "恢复记录与指定步骤不符")
             if args.resume_carry:
-                print("从第 5 步左爪持瓶平移恢复，重新观察后规划剩余位移，不重复抓取或抬升。")
+                print("从第 5 步操作爪持瓶平移恢复，重新观察后规划剩余位移，不重复抓取或抬升。")
             elif args.resume_release:
-                print("从桌面支撑后的左爪松开确认恢复，不重复下降。")
+                print("从桌面支撑后的操作爪松开确认恢复，不重复下降。")
             else:
-                print("从左爪桌面水平重抓恢复，跳过托盘抓取、暂放、撤离和开爪。")
+                print("从操作爪桌面水平重抓恢复，跳过托盘抓取、暂放、撤离和开爪。")
         if args.record_grip:
             record_grip(http, args.calibration, args.color, args.record_grip)
             return 0
@@ -417,7 +368,7 @@ def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: C
             print("普通移动完成判断", completion_label, flush=True)
             held = run_pick(http, args.color, cal, args.calibration_dir, planner,
                             confirmation=confirmation, checker=checker, resume=resume)
-            print(f"完成  {held.color}  初始瓶位 {held.initial_detection.position or '旧记录未提供'}  左爪 {held.opening_rad:.3f} rad")
+            print(f"完成  {held.color}  初始瓶位 {held.initial_detection.position or '旧记录未提供'}  {held.arm} 爪 {held.opening_rad:.3f} rad")
             print("仍在持瓶，未自动放瓶或回零。现场确认稳定并复位后再测试下一瓶。")
             return 0
     except (Exception, KeyboardInterrupt) as exc:

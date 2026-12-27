@@ -38,7 +38,10 @@ class LiveRoundTripScriptTests(TestCase):
         pour = commands[2]
         self.assertEqual(pour[pour.index("--volume-url") + 1], "http://volume.local:8444/read")
         self.assertEqual(pour[pour.index("--onset-mode") + 1], "volume")
-        self.assertEqual(pour[pour.index("--arm") + 1], "left")
+        for command in commands[1:4]:
+            self.assertEqual(command[command.index("--arm") + 1], "right")
+        self.assertEqual(pour[pour.index("--direction") + 1], "-1")
+        self.assertEqual(commands[0][commands[0].index("--position") + 1], "right_far")
         self.assertEqual(commands[4][commands[4].index("--position") + 1], "right_far")
 
     def test_invalid_inputs_fail_before_device_access(self):

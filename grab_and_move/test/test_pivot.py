@@ -18,7 +18,7 @@ from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle
                                  preview_j6, rotation, validate_motion)
 from grab_and_move.pivot_control import TiltController, align, check_adjustment, check_move
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
-from grab_and_move.prepare_pour import POUR_POSE_DEG
+from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG
 from grab_and_move.test.live_pivot import (DEFAULT_CAL, DEFAULT_REFERENCE, calibration, capture_reference,
                                            main, monitored, open_pour, precheck)
 from grab_and_move.test.test_live_pick import CAL, Console
@@ -42,6 +42,23 @@ def establish(**updates):
 
 
 class PivotTests(TestCase):
+    def test_right_preparation_and_j6_lip_are_mirrored(self):
+        left = Reference.load(DEFAULT_REFERENCE, calibration(DEFAULT_CAL))
+        right = left.for_arm("right")
+        right_arm = replace(ARM, side="right", origin=ARM.origin * [1, -1, 1])
+        lq, rq = POUR_POSE_DEG["left"], RIGHT_POUR_POSE_DEG["right"]
+        np.testing.assert_allclose(rq, [3.9, 125.7, -73.7, -58.8, -.2, -22.9])
+        expected = ARM.fk(np.deg2rad(lq)).mirrored()
+        actual = right_arm.fk(np.deg2rad(rq))
+        self.assertEqual(actual.frame, "right_zero")
+        np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
+        np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
+        lp = preview_j6(ARM, left.bottle, list(lq))
+        rp = preview_j6(right_arm, right.bottle, list(rq))
+        self.assertLess(rp.end_j6_deg, rq[5])
+        self.assertAlmostEqual(rp.end_j6_deg, -lp.end_j6_deg)
+        np.testing.assert_allclose(rp.pour_lip_m, np.array(lp.pour_lip_m) * [1, -1, 1], atol=1e-9)
+
     def test_j6_prediction_uses_fitted_bottle_and_fixed_first_five_joints(self):
         bottle = replace(BOTTLE, upright_rpy_deg=(5., 0., 0.), lateral_local_m=(.003, 0., 0.))
         goal = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + 5.)])
@@ -65,7 +82,7 @@ class PivotTests(TestCase):
 
     def test_j6_setup_cannot_command_the_pour_itself(self):
         joints = [0., 125., -73., -52., 0., J6_POUR_TILT_DEG - 1.5]
-        view = SimpleNamespace(left=ARM.fk(np.deg2rad(joints)), joints_deg=joints)
+        view = SimpleNamespace(pose=ARM.fk(np.deg2rad(joints)), active_joints=joints)
         target = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + .5)])
         with self.assertRaisesRegex(PosePlanRejected, "不得达到预计出液角"):
             check_move(ARM, BOTTLE, view, target, J6_RIM, PLAN_LIMITS["approach"], approach_only=True)

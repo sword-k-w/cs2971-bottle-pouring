@@ -18,6 +18,7 @@ from .robot import (
     X2JointConfig,
     X2JointPourer,
     connect_x2robot,
+    pour_direction,
     describe_x2robot,
 )
 from .source_level import (
@@ -48,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="zero-based pouring joint index; verify on empty bottle first",
     )
-    parser.add_argument("--direction", type=int, choices=(-1, 1), default=1)
+    parser.add_argument("--direction", type=int, choices=(-1, 1), help="default -1 for right J6, +1 otherwise")
     parser.add_argument("--coarse-angle", type=float, default=12.0)
     parser.add_argument("--coarse-hold", type=float, default=0.8)
     parser.add_argument("--medium-angle", type=float, default=8.0)
@@ -149,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             X2JointConfig(
                 arm=args.arm,
                 joint_index=args.joint_index,
-                direction=args.direction,
+                direction=pour_direction(args.arm, args.joint_index, args.direction),
                 align_x_joint_index=args.align_x_joint,
                 align_y_joint_index=args.align_y_joint,
                 align_x_deg_per_mm=args.align_x_deg_per_mm,

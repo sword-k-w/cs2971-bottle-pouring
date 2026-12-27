@@ -37,7 +37,7 @@ class J6ExecutorTests(TestCase):
         )
 
     def move(self, target, speed):
-        joints = self.feedback.arms["left"].positions_rad
+        joints = self.feedback.arms[self.ready.arm].positions_rad
         start = degrees(joints[5])
         joints[5] = radians(target)
         future = Future()
@@ -48,22 +48,30 @@ class J6ExecutorTests(TestCase):
         return bind_pulses(self.devices, self.ready, self.result, self.wrist)
 
     def test_site_targets_match_calibrated_forward_kinematics(self):
+        self.check_site_targets("left")
+
+    def test_right_site_pulses_and_return_with_no_left_feedback(self):
+        self.check_site_targets("right")
+
+    def check_site_targets(self, side):
         from grab_and_move.pivot import ArmModel, preview_j6, vector
         from grab_and_move.pivot_gpt import Reference
-        from grab_and_move.prepare_pour import POUR_POSE_DEG
+        from grab_and_move.prepare_pour import pour_targets
         from grab_and_move.test.live_pivot import DEFAULT_CAL, DEFAULT_REFERENCE, calibration
 
         common = calibration(DEFAULT_CAL)
-        bottle = Reference.load(DEFAULT_REFERENCE, common).bottle
-        model = ArmModel(vector(common["neutral_origin_m"]["left"]),
-                         vector(common["tcp_offset_m"]["left"]), common["lift_m"], (0., 0.))
-        q = POUR_POSE_DEG["left"]
+        bottle = Reference.load(DEFAULT_REFERENCE, common).for_arm(side).bottle
+        model = ArmModel(vector(common["neutral_origin_m"][side]),
+                         vector(common["tcp_offset_m"][side]), common["lift_m"], (0., 0.), side)
+        q = pour_targets(side)[side]
         joints = list(map(radians, q))
         pose = model.fk(joints)
         self.result = NS(joints_deg=q, angle_deg=bottle.angle(pose), pose=pose,
                          preview=preview_j6(model, bottle, q))
         self.ready.bottle.axis_local = bottle.axis_local
-        self.feedback.arms["left"].positions_rad = joints
+        self.ready.arm = side
+        self.feedback.arms = {side: NS(positions_rad=joints)}
+        self.feedback.grippers = {side: NS(opening_rad=.4)}
         self.wrist.ready_deg = q[5]
         self.wrist.return_to_ready.side_effect = lambda speed: self.move(q[5], speed)
         self.hold.side_effect = lambda *_: PourState(bottle.angle(model.fk(joints)), False, True, True)
@@ -73,6 +81,7 @@ class J6ExecutorTests(TestCase):
             motion = executor.tilt_to(tilt, 10.)
             self.assertTrue(motion.success, motion.error)
             self.assertAlmostEqual(bottle.angle(model.fk(joints)), tilt)
+            self.assertEqual(degrees(joints[5]) < q[5], side == "right")
             self.assertTrue(executor.return_upright().success)
             self.assertAlmostEqual(degrees(joints[5]), q[5])
 

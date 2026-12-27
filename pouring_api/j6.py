@@ -71,8 +71,8 @@ class J6Controller:
     def __init__(self, console: PourConsole | str, arm: Arm = "left", *,
                  approach: ApproachResult | None = None, verified_warnings=frozenset(),
                  carry: CarryMonitor | None = None):
-        if arm not in ("left", "right") or (approach is not None and arm != "left"):
-            raise ValueError("持瓶侧无效，GPT 粗调结果仅适用于左臂")
+        if arm not in ("left", "right") or (approach is not None and approach.pose.frame != arm+"_zero"):
+            raise ValueError("持瓶侧无效，GPT 粗调结果与持瓶侧不符")
         self._warnings = frozenset(verified_warnings)
         if not self._warnings <= SITE_WARNINGS:
             raise ValueError("只能确认现场已核实的常驻误报")

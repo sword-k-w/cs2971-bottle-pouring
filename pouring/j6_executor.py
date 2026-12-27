@@ -1,4 +1,4 @@
-"""J6-only pulses for the pre-tilted left-arm handoff in controller PR #58."""
+"""J6-only pulses for the pre-tilted holding arm."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _physical_hold(state, ready: PourReady) -> PourState:
     # Available with the visual route; never substitute synthetic grip feedback.
     from controller.adapters.vision import physical_hold
 
-    return physical_hold(state, ready.robot.session_id, ready.bottle.axis_local)
+    return physical_hold(state, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
 
 
 class J6PourExecutor:
@@ -41,8 +41,8 @@ class J6PourExecutor:
         self.wrist = wrist
         self._stopped = False
         self._failed = False
-        if ready.arm != "left" or devices.mode != "live" or ready.preparation is None:
-            raise ValueError("expected_live_left_preparation")
+        if result.pose.frame != ready.arm+"_zero" or devices.mode != "live" or ready.preparation is None:
+            raise ValueError("expected_live_preparation")
         self._validate()
         preview = result.preview
         self._reference = tuple(result.joints_deg)
@@ -98,9 +98,9 @@ class J6PourExecutor:
         monitor = self.wrist.carry_monitor
         if isinstance(monitor, CarryMonitor):
             monitor.feedback(feedback)
-        elif not abs(feedback.grippers["left"].opening_rad - self.ready.preparation.opening_rad) <= .04:
+        elif not abs(feedback.grippers[self.ready.arm].opening_rad - self.ready.preparation.opening_rad) <= .04:
             raise RuntimeError("hold_changed")
-        q = tuple(map(degrees, feedback.arms["left"].positions_rad))
+        q = tuple(map(degrees, feedback.arms[self.ready.arm].positions_rad))
         if (len(q) != 6 or not all(map(isfinite, q))
                 or any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5]))):
             raise RuntimeError("arm_reference_changed")
