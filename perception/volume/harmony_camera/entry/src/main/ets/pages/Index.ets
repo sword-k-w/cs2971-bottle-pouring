@@ -1,4 +1,6 @@
 import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { connection } from '@kit.NetworkKit';
 import { sensor } from '@kit.SensorServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -13,6 +15,73 @@ import { LocalHttpServer } from '../server/LocalHttpServer';
 const DOMAIN = 0x0000;
 const TAG = 'CylinderCamUI';
 const OVERLOOKING_Z_THRESHOLD = 8.5;
+const TOKEN_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+const TOKEN_LENGTH = 6;
+const PREFS_NAME = 'cylinder_cam_prefs';
+const PREFS_TOKEN_KEY = 'auth_token';
+
+function generateAuthToken(): string {
+  let out = '';
+  for (let i = 0; i < TOKEN_LENGTH; i++) {
+    const idx = Math.floor(Math.random() * TOKEN_ALPHABET.length);
+    out += TOKEN_ALPHABET.charAt(idx);
+  }
+  return out;
+}
+
+function isValidToken(token: string): boolean {
+  if (token.length !== TOKEN_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < token.length; i++) {
+    if (TOKEN_ALPHABET.indexOf(token.charAt(i)) < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractIpv4FromNet(netHandle: connection.NetHandle): string {
+  try {
+    const props: connection.ConnectionProperties = connection.getConnectionPropertiesSync(netHandle);
+    if (props && props.linkAddresses) {
+      for (let i = 0; i < props.linkAddresses.length; i++) {
+        const ip = props.linkAddresses[i].address.address;
+        if (ip && ip.length > 0 && ip.indexOf(':') < 0 && ip !== '127.0.0.1') {
+          return ip;
+        }
+      }
+    }
+  } catch (_e) {}
+  return '';
+}
+
+function detectLocalIpv4(): string {
+  try {
+    const nets: Array<connection.NetHandle> = connection.getAllNetsSync();
+    for (let i = 0; i < nets.length; i++) {
+      try {
+        const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(nets[i]);
+        if (caps && caps.bearerTypes && caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI)) {
+          const wifiIp = extractIpv4FromNet(nets[i]);
+          if (wifiIp.length > 0) {
+            return wifiIp;
+          }
+        }
+      } catch (_e) {}
+    }
+  } catch (_e) {}
+  try {
+    const defNet: connection.NetHandle = connection.getDefaultNetSync();
+    if (defNet && defNet.netId !== 0) {
+      const defIp = extractIpv4FromNet(defNet);
+      if (defIp.length > 0) {
+        return defIp;
+      }
+    }
+  } catch (_e) {}
+  return '127.0.0.1';
+}
 
 function computeDeviceDegree(gx: number, gy: number): number {
   let deg = Math.atan2(-gx, gy) * (180.0 / Math.PI);
@@ -44,7 +113,10 @@ struct Index {
   private lastValidDegree: number = 0;
 
   @State statusText: string = 'Starting Camera Kit...';
-  @State serverText: string = 'Starting USB HTTP 127.0.0.1:8445...';
+  @State serverText: string = 'Starting HTTP :8445...';
+  @State wifiIp: string = '127.0.0.1';
+  @State authToken: string = '';
+  @State showToken: boolean = false;
   @State cameraLabel: string = 'Rear Camera';
   @State resText: string = '-';
   @State previewAspectRatio: number = 0.75;
@@ -62,17 +134,50 @@ struct Index {
   @State showFocusBox: boolean = false;
   @State focusBoxX: number = 0.5;
   @State focusBoxY: number = 0.5;
-  @State lastShotText: string = 'Waiting for USB /capture';
+  @State lastShotText: string = 'Waiting for /capture';
   @State cameraCount: number = 1;
   @State currentCamIdx: number = 0;
   @State currentPreset: string = 'auto_12mp';
 
+  private loadOrCreateToken(): string {
+    const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
+    if (ctx !== undefined) {
+      try {
+        const options: preferences.Options = { name: PREFS_NAME };
+        const pref: preferences.Preferences = preferences.getPreferencesSync(ctx, options);
+        const saved = pref.getSync(PREFS_TOKEN_KEY, '') as string;
+        if (isValidToken(saved)) {
+          return saved;
+        }
+        const fresh = generateAuthToken();
+        pref.putSync(PREFS_TOKEN_KEY, fresh);
+        pref.flush((_err: BusinessError) => {});
+        return fresh;
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.warn(DOMAIN, TAG, `Preferences unavailable (${e.code}): ${e.message}`);
+      }
+    }
+    return generateAuthToken();
+  }
+
+  private refreshNetworkDisplay(): void {
+    this.wifiIp = detectLocalIpv4();
+    const port = this.httpServer.getPort();
+    this.serverText = this.showToken
+      ? `Wi-Fi ${this.wifiIp}:${port} · Token: ${this.authToken}`
+      : `Wi-Fi ${this.wifiIp}:${port}`;
+  }
+
   aboutToAppear(): void {
+    this.authToken = this.loadOrCreateToken();
+    this.httpServer.setAuthToken(this.authToken);
+    hilog.info(DOMAIN, TAG, 'CylinderCam auth token: %{public}s', this.authToken);
     this.controller.setStateListener(() => {
       this.syncFromController();
     });
-    this.httpServer.setStatusListener((msg: string) => {
-      this.serverText = msg;
+    this.httpServer.setStatusListener((_msg: string) => {
+      this.refreshNetworkDisplay();
     });
     this.startGravitySensor();
     this.httpServer.start().catch((err: BusinessError) => {
@@ -347,9 +452,20 @@ struct Index {
 
         Row() {
           Text(this.serverText)
-            .fontSize(10)
-            .fontColor('#A0A0A0')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFD700')
             .layoutWeight(1)
+            .onClick(() => {
+              this.showToken = false;
+              this.refreshNetworkDisplay();
+            })
+            .gesture(
+              LongPressGesture().onAction(() => {
+                this.showToken = !this.showToken;
+                this.refreshNetworkDisplay();
+              })
+            )
           Text(`AF: ${this.focusMode} (${this.focusState})`)
             .fontSize(10)
             .fontColor(this.focusMode === 'locked' ? '#3FB950' : '#A0A0A0')
