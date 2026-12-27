@@ -130,14 +130,18 @@ class PouringControllerTests(unittest.TestCase):
         controller.run(11.5)
         self.assertEqual(planner.deltas, [1.0])
 
-    def test_repeated_decreasing_readings_have_a_finite_limit(self):
+    def test_decreasing_readings_are_clamped_to_last_confirmed_volume(self):
         controller, robot = self.make_controller(
-            [VolumeReading("ok", 20.0)] + [VolumeReading("ok", 10.0)] * 4,
+            [
+                VolumeReading("ok", 20.0),
+                VolumeReading("ok", 10.0),
+                VolumeReading("ok", 30.0),
+            ],
             max_unreadable_retries=2,
         )
-        with self.assertRaisesRegex(PouringError, "non-monotonic"):
-            controller.run(30.0)
-        self.assertIn(("hold", None), robot.events)
+        result = controller.run(30.0)
+        self.assertEqual(result.final_volume_ml, 30.0)
+        self.assertTrue(any(event[0] == "pulse" for event in robot.events))
 
 
 if __name__ == "__main__":

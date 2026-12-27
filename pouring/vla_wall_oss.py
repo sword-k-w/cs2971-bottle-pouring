@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from collections.abc import Callable
 from copy import deepcopy
 from math import isfinite, sqrt
@@ -48,11 +50,13 @@ class WallOssVlaBackend(VlaMotionBackend):
         *,
         embodiment: str = "quanta_x1_pro/gripper-g",
         execute_steps: int = 6,
+        trace_path: Path | None = None,
     ) -> None:
         if not embodiment.startswith("quanta_x1_pro"):
             raise ValueError("expected a Quanta X1 Pro embodiment")
         if not 1 <= execute_steps <= 32:
             raise ValueError("execute_steps must be in 1..32")
+        self.trace_path = trace_path
         self.predictor = predictor
         self.observe = observe
         self.execute = execute
@@ -64,6 +68,14 @@ class WallOssVlaBackend(VlaMotionBackend):
         self._prepare_payload(payload, request)
         response = self.predictor.predict(payload)
         constrained = self._constrain(response, payload, request)
+        if self.trace_path is not None:
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.trace_path.open("a", encoding="utf-8") as trace:
+                trace.write(json.dumps({
+                    "instruction": request.instruction, "embodiment": self.embodiment,
+                    "holding_arm": request.ready.arm, "response": response,
+                    "constrained": constrained,
+                }, ensure_ascii=False) + "\n")
         return self.execute(constrained) is True
 
     def _prepare_payload(

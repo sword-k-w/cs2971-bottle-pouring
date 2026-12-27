@@ -1,6 +1,7 @@
 """Legacy X2 joint adapter checks with synthetic SDK feedback only."""
 
 import math
+import time
 import sys
 import unittest
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ class X2ExecutorTests(unittest.TestCase):
         with patch.dict(sys.modules, {"x2robot.sdk": sdk}):
             self.pourer = X2JointPourer(
                 SimpleNamespace(left_arm=self.arm), X2JointConfig(), log=lambda _: None,
+                clock=lambda: time.monotonic(), sleep=lambda t: time.sleep(t),
             )
         self.executor = self.bind()
         sleep = patch("pouring.robot.time.sleep")
@@ -98,8 +100,11 @@ class X2ExecutorTests(unittest.TestCase):
             self.reading.position = command.positions
 
         self.arm.set_joint_positions.side_effect = follow
+        self.reading.position[5] = math.radians(10)
+        self.pourer.upright = tuple(self.reading.position)
         self.assertTrue(self.executor.tilt_to(10, 10).success)
         self.assertTrue(self.executor.return_upright().success)
+        self.assertAlmostEqual(math.degrees(self.reading.position[5]), 10)
         self.reading.position[0] = 0.1
         self.assertTrue(self.executor.update_upright_reference().success)
         self.assertEqual(self.pourer.upright[0], 0.1)
@@ -138,20 +143,24 @@ class X2ExecutorTests(unittest.TestCase):
         with patch("pouring.robot.time.sleep", advance), patch("time.monotonic", lambda: now):
             result = policy.run(TASK, self.ready, self.executor, reader)
         self.assertTrue(result.success, result.error)
-        self.assertEqual(len(commands), 6)
-        # PR #15 waited for one post-tilt sample and the configured hold.
+        self.assertEqual(len(commands), 3 * (20 + 30))
+        # Each return trajectory also samples its start pose (80 ms).
         for index, (angle, duration) in enumerate(((12, 1.88), (8, 1.48), (4, 1.28))):
-            start, end = commands[2 * index:2 * index + 2]
-            self.assertAlmostEqual(start[1], angle)
-            self.assertAlmostEqual(end[1], 0)
-            self.assertAlmostEqual(end[0] - start[0], duration + probe_s)
+            pulse = commands[50 * index:50 * (index + 1)]
+            self.assertAlmostEqual(pulse[19][1], angle)
+            self.assertAlmostEqual(pulse[-1][1], 0)
+            self.assertAlmostEqual(pulse[20][0] - pulse[0][0], duration + probe_s + 0.08)
 
     def test_direct_pulse_counts_feedback_toward_hold(self):
         self.arm.set_joint_positions.side_effect = lambda cmd, *, timeout: setattr(
             self.reading, "position", cmd.positions,
         )
         for latency in (0.08, 0.3):
-            with self.subTest(latency=latency), patch(
+            with self.subTest(latency=latency), patch.object(
+                self.pourer, "_move_joint_in_steps", side_effect=lambda target, duration: (
+                    self.pourer._command(target), time.sleep(duration)
+                ),
+            ), patch(
                 "pouring.robot.time.monotonic", side_effect=[1.0, 1.0 + latency],
             ), patch("pouring.robot.time.sleep") as sleep:
                 self.pourer.pour_pulse(DEFAULT_PROFILES[PourLevel.FINE])
@@ -180,7 +189,9 @@ class X2ExecutorTests(unittest.TestCase):
         # Initial upright, attempted pulse, hold at measured angle. No blind return.
         angles = [round(math.degrees(call.args[0].positions[5]))
                   for call in self.arm.set_joint_positions.call_args_list]
-        self.assertEqual(angles, [0, 12, 11])
+        self.assertEqual(angles[:30], [0] * 30)
+        self.assertEqual(angles[-2:], [12, 11])
+        self.assertEqual(len(angles), 51)
         reader.read.assert_called_once()
 
     def test_revocation_during_hold_prevents_return_dispatch(self):
@@ -212,7 +223,8 @@ class X2ExecutorTests(unittest.TestCase):
         source.read.assert_not_called()
         angles = [round(math.degrees(c.args[0].positions[5]))
                   for c in self.arm.set_joint_positions.call_args_list]
-        self.assertEqual(angles, [20, 20])
+        self.assertEqual(angles[-2:], [20, 20])
+        self.assertEqual(angles, sorted(angles))
         for rpc in (self.arm.get_joint_states, self.arm.set_joint_positions):
             for call in rpc.call_args_list:
                 self.assertGreater(call.kwargs["timeout"], 0)
@@ -231,7 +243,7 @@ class X2ExecutorTests(unittest.TestCase):
         self.assertTrue(self.session.stopped)
         hold.assert_called_once()
         reader.read.assert_not_called()
-        self.arm.set_joint_positions.assert_called_once()
+        self.assertEqual(self.arm.set_joint_positions.call_count, 20)
 
     def test_queue_failure_does_not_skip_hold_or_session_stop(self):
         with patch.object(self.pourer, "clear_action_queue", side_effect=RpcError("queue failed")), \

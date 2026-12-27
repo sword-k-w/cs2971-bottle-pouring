@@ -44,17 +44,23 @@ class AdaptivePourConfig:
     fine_margin_ml: float = 2.0
     medium_margin_ml: float = 8.0
     settle_s: float = 2.0
-    max_attempts: int = 20
+    max_attempts: int = 40
     read_retries: int = 1
+    no_change_angle_step_deg: float = 0.1
+    max_angle_deg: float = 35.0
+    no_change_delta_ml: float = 0.0
     profiles: dict[PourLevel, PourProfile] = field(
         default_factory=lambda: dict(DEFAULT_PROFILES)
     )
     retry_read_errors: bool = True
+    tolerate_pulse_regression: bool = False
 
     def __post_init__(self) -> None:
         if not 0 < self.fine_margin_ml < self.medium_margin_ml:
             raise ValueError("expected 0 < fine_margin_ml < medium_margin_ml")
-        if self.settle_s < 0 or self.max_attempts <= 0 or self.read_retries < 0:
+        if (self.settle_s < 0 or self.max_attempts <= 0 or self.read_retries < 0
+                or self.no_change_angle_step_deg < 0 or self.max_angle_deg <= 0
+                or self.no_change_delta_ml < 0):
             raise ValueError("invalid pouring limits")
         if set(self.profiles) != set(PourLevel):
             raise ValueError("profiles must define coarse, medium and fine")
@@ -154,6 +160,9 @@ class VlaAlignmentCorrector:
 
 
 def _verified_upright(state: PourState) -> bool:
+    # "Upright" is the executor's measured reference pose, not necessarily a
+    # world-vertical pose. The bottle may be pre-positioned at a non-zero
+    # global orientation before pouring starts.
     return (state.upright is True and state.angle_deg == 0.0
             and state.grip_verified is True and state.base_stopped is True)
 
@@ -183,11 +192,13 @@ class AdaptivePourController:
         config: AdaptivePourConfig | None = None,
         *,
         aligner: ExecutorFlowAligner | None = None,
+        onset_searcher: VolumeAngleSearcher | None = None,
         sleep_fn: Callable[[float], None] = sleep,
         progress: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config or AdaptivePourConfig()
         self.aligner = aligner
+        self.onset_searcher = onset_searcher
         self.sleep = sleep_fn
         self.progress = progress
 
@@ -219,12 +230,25 @@ class AdaptivePourController:
         attempts = previous.attempts if previous else 0
         last_known = previous.last_known_ml if previous else 0.0
         needs_read = previous is not None
+        no_change_offset_deg = 0.0
 
         if executor.ready != ready or ready.bottle.color != task.color:
             return PourResult(False, task.target_ml, None, attempts, "invalid_pour_handoff")
 
         # A probe pour adds liquid. Measure it before selecting a formal pulse.
-        if previous is None and self.aligner is not None:
+        if previous is None and self.onset_searcher is not None:
+            try:
+                searched = self.onset_searcher.run(executor, reader)
+            except VolumeAngleSearchError as exc:
+                total_attempts = attempts + exc.attempts
+                return PourResult(
+                    False, task.target_ml, None, total_attempts,
+                    str(exc), issue=exc.issue if total_attempts else None,
+                    last_known_ml=exc.last_known_ml,
+                )
+            attempts += searched.attempts
+            needs_read = True
+        elif previous is None and self.aligner is not None:
             try:
                 aligned = self.aligner.run(executor)
             except FlowAlignmentError as exc:
@@ -240,9 +264,21 @@ class AdaptivePourController:
             if error := _hold_error(executor):
                 return self._stop_failed(executor, task.target_ml, attempts, error)
 
+            pulse_sent = False
             if not needs_read:
                 remaining = task.target_ml - last_known
-                profile = self.config.profiles[self._level(remaining)]
+                base_profile = self.config.profiles[self._level(remaining)]
+                angle = min(
+                    self.config.max_angle_deg,
+                    base_profile.angle_deg + no_change_offset_deg,
+                )
+                if angle <= 0:
+                    return self._verified_failure(
+                        executor, target_ml=task.target_ml, measured_ml=last_known,
+                        attempts=attempts, error="invalid_pour_angle",
+                        issue="goal_unreached", last_known_ml=last_known,
+                    )
+                profile = PourProfile(angle, base_profile.hold_s, base_profile.motion_s)
                 attempts += 1
                 if self.progress:
                     self.progress(f"pour attempt={attempts} angle_deg={profile.angle_deg:g}")
@@ -252,6 +288,7 @@ class AdaptivePourController:
                     return self._stop_failed(
                         executor, task.target_ml, attempts, tilt.error or "tilt_failed",
                     )
+                pulse_sent = True
                 upright = _return_after_hold(executor, profile.hold_s, self.sleep)
                 if (not upright.success or upright.state is None
                         or not _verified_upright(upright.state)):
@@ -275,7 +312,8 @@ class AdaptivePourController:
                 if reading.status in ("above_range", "below_range"):
                     break
                 if reading.status == "ok" and reading.volume_ml is not None:
-                    if last_known is None or reading.volume_ml >= last_known:
+                    if (last_known is None or reading.volume_ml >= last_known
+                            or (pulse_sent and self.config.tolerate_pulse_regression)):
                         break
                     regressed = True
             else:
@@ -311,7 +349,32 @@ class AdaptivePourController:
                     error="overshoot",
                     issue="goal_unreached", last_known_ml=last_known,
                 )
-            last_known = measured
+            effective_measured = max(last_known, measured) if last_known is not None else measured
+            poured_delta = measured - last_known if last_known is not None else 0.0
+            if pulse_sent and poured_delta <= self.config.no_change_delta_ml:
+                next_offset = no_change_offset_deg + self.config.no_change_angle_step_deg
+                next_level_profile = self.config.profiles[
+                    self._level(task.target_ml - effective_measured)
+                ]
+                if (self.config.no_change_angle_step_deg == 0
+                        or next_level_profile.angle_deg + next_offset > self.config.max_angle_deg):
+                    return self._verified_failure(
+                        executor,
+                        target_ml=task.target_ml,
+                        measured_ml=effective_measured,
+                        attempts=attempts,
+                        error="no_volume_change_at_max_angle",
+                        issue="goal_unreached", last_known_ml=measured,
+                    )
+                no_change_offset_deg = next_offset
+                if self.progress:
+                    self.progress(
+                        f"no measurable volume increase; next pulse angle="
+                        f"{next_level_profile.angle_deg + no_change_offset_deg:.1f} deg"
+                    )
+            elif pulse_sent:
+                no_change_offset_deg = 0.0
+            last_known = effective_measured
 
         return self._verified_failure(
             executor,
@@ -514,6 +577,158 @@ class ExecutorFlowAligner:
             f"Observed stream offset in the cylinder image frame: x={x_mm:.1f} mm, "
             f"y={y_mm:.1f} mm. The result will be verified by another short probe."
         )
+
+
+@dataclass(frozen=True)
+class VolumeAngleSearchConfig:
+    detectable_delta_ml: float = 0.5
+    max_attempts: int = 8
+    read_retries: int = 2
+    settle_s: float = 2.0
+    poll_interval_s: float = 0.5
+    empty_baseline_zero: bool = False
+
+    def __post_init__(self) -> None:
+        if (not isfinite(self.detectable_delta_ml) or self.detectable_delta_ml <= 0
+                or self.max_attempts <= 0 or self.read_retries < 0
+                or self.settle_s < 0 or self.poll_interval_s < 0):
+            raise ValueError("invalid volume angle search limits")
+
+
+@dataclass(frozen=True)
+class VolumeAngleSearchResult:
+    attempts: int
+    onset_angle_deg: float
+    baseline_ml: float
+    detected_ml: float
+
+
+class VolumeAngleSearchError(RuntimeError):
+    def __init__(
+        self, message: str, *, attempts: int, issue: str | None = "reading_unavailable",
+        last_known_ml: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+        self.issue = issue
+        self.last_known_ml = last_known_ml
+
+
+class VolumeAngleSearcher:
+    """Find an angle that produces a measurable increase in the cylinder reading."""
+
+    def __init__(
+        self,
+        angle_planner: SourceLevelAnglePlanner,
+        probe_profile: PourProfile,
+        config: VolumeAngleSearchConfig | None = None,
+        *,
+        sleep_fn: Callable[[float], None] = sleep,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        self.angle_planner = angle_planner
+        self.probe_profile = probe_profile
+        self.config = config or VolumeAngleSearchConfig()
+        self.sleep = sleep_fn
+        self.progress = progress
+
+    def run(self, executor: PourExecutor, reader: VolumeReader) -> VolumeAngleSearchResult:
+        self._require_hold(executor, attempts=0, last_known=None)
+        baseline = self._read_valid(reader, attempts=0, last_known=None)
+        initial_baseline = baseline
+        for attempt in range(1, self.config.max_attempts + 1):
+            profile = self.angle_planner.probe_profile(self.probe_profile)
+            motion = executor.tilt_to(profile.angle_deg, profile.angle_deg / profile.motion_s)
+            if not motion.success:
+                executor.stop()
+                raise VolumeAngleSearchError(
+                    motion.error or "probe_tilt_failed", attempts=attempt,
+                    issue=None, last_known_ml=baseline,
+                )
+            upright = _return_after_hold(executor, profile.hold_s, self.sleep)
+            if (not upright.success or upright.state is None
+                    or not _verified_upright(upright.state)):
+                executor.stop()
+                raise VolumeAngleSearchError(
+                    upright.error or "probe_return_failed", attempts=attempt,
+                    issue=None, last_known_ml=baseline,
+                )
+            self._require_hold(executor, attempts=attempt, last_known=baseline)
+            self.sleep(self.config.settle_s)
+            measured = self._read_valid(reader, attempts=attempt, last_known=baseline)
+            delta = measured - initial_baseline
+            if self.progress:
+                self.progress(
+                    f"volume probe {attempt}/{self.config.max_attempts}: "
+                    f"angle={profile.angle_deg:.1f} deg, baseline={initial_baseline:.1f} ml, "
+                    f"reading={measured:.1f} ml, delta={delta:.1f} ml"
+                )
+            if delta >= self.config.detectable_delta_ml:
+                self.angle_planner.observe_flow(True)
+                return VolumeAngleSearchResult(
+                    attempt, profile.angle_deg, initial_baseline, measured
+                )
+            try:
+                self.angle_planner.observe_flow(False)
+            except RuntimeError as exc:
+                raise VolumeAngleSearchError(
+                    str(exc), attempts=attempt, issue="goal_unreached", last_known_ml=measured,
+                ) from exc
+            baseline = measured
+        raise VolumeAngleSearchError(
+            "volume onset search attempt limit reached", attempts=self.config.max_attempts,
+            issue="goal_unreached", last_known_ml=baseline,
+        )
+
+    def _read_valid(
+        self, reader: VolumeReader, *, attempts: int, last_known: float | None,
+    ) -> float:
+        last_reason = "volume_unavailable"
+        for retry in range(self.config.read_retries + 1):
+            try:
+                reading = reader.read()
+            except (ConnectionError, OSError, TimeoutError, ValueError) as exc:
+                reading = VolumeReading("error", reason=type(exc).__name__)
+            if reading.status == "ok" and reading.volume_ml is not None:
+                return reading.volume_ml
+            else:
+                last_reason = reading.reason or reading.status
+                empty_baseline_status = (
+                    reading.status == "below_range"
+                    or (
+                        reading.status == "unreadable"
+                        and reading.reason == "meniscus_not_visible"
+                    )
+                )
+                if (self.config.empty_baseline_zero and empty_baseline_status
+                        and (last_known is None or last_known == 0.0)):
+                    return 0.0
+            if retry < self.config.read_retries:
+                self.sleep(self.config.poll_interval_s)
+        raise VolumeAngleSearchError(
+            f"volume reading unavailable during angle search: {last_reason}",
+            attempts=attempts, issue="reading_unavailable", last_known_ml=last_known,
+        )
+
+    @staticmethod
+    def _require_hold(
+        executor: PourExecutor, *, attempts: int, last_known: float | None,
+    ) -> None:
+        try:
+            state = executor.get_state()
+        except Exception as exc:
+            executor.stop()
+            raise VolumeAngleSearchError(
+                f"hold_feedback_failed: {exc}", attempts=attempts,
+                issue=None, last_known_ml=last_known,
+            ) from exc
+        if not _verified_upright(state):
+            executor.stop()
+            raise VolumeAngleSearchError(
+                "hold_changed", attempts=attempts, issue=None,
+                # A lost hold is an execution fault, not a normal volume outcome.
+                last_known_ml=last_known,
+            )
 
 
 class X2PourExecutor:

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
 from controller.interfaces import PourStopError
-from controller.models.wall_oss import load_api_key
+from controller.models.wall_oss import EMBODIMENT, MODEL_VERSION, load_api_key
 from controller.types import (
     BottleState,
     CylinderState,
@@ -21,12 +22,9 @@ from controller.types import (
 from .controller import DEFAULT_PROFILES, PourProfile
 from .flow_alignment import FlowAlignmentConfig, FlowHttpClient
 from .integration import (
-    AdaptivePourConfig,
-    AdaptivePourController,
-    AlignmentRequest,
-    ExecutorFlowAligner,
-    VlaAlignmentCorrector,
-    X2PourExecutor,
+    AdaptivePourConfig, AdaptivePourController, AlignmentRequest,
+    ExecutorFlowAligner, VolumeAngleSearchConfig, VolumeAngleSearcher,
+    VlaAlignmentCorrector, X2PourExecutor,
 )
 from .robot import (
     DEFAULT_X2ROBOT_SERVER,
@@ -89,7 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_vla_args(pour)
     pour.add_argument("--target-ml", type=float, required=True)
     pour.add_argument("--color", choices=("red", "green", "blue", "yellow"), required=True)
-    pour.add_argument("--flow-url", required=True)
+    pour.add_argument("--onset-mode", choices=("flow", "volume"), default="flow")
+    pour.add_argument("--flow-url")
     pour.add_argument("--volume-url", required=True)
     pour.add_argument("--joint-index", type=int, default=5)
     pour.add_argument("--direction", type=int, choices=(-1, 1), default=1)
@@ -97,10 +96,25 @@ def build_parser() -> argparse.ArgumentParser:
     pour.add_argument("--angle-step", type=float, default=1.0)
     pour.add_argument("--max-angle", type=float, default=35.0)
     pour.add_argument("--probe-hold", type=float, default=0.2)
-    pour.add_argument("--motion-time", type=float, default=1.0)
+    pour.add_argument("--probe-settle", type=float, default=2.0)
+    pour.add_argument("--no-change-angle-step", type=float, default=0.1)
+    pour.add_argument("--no-change-delta-ml", type=float, default=0.0)
+    pour.add_argument("--volume-delta-ml", type=float, default=0.5)
+    pour.add_argument(
+        "--empty-baseline-zero", action="store_true",
+        help="treat below_range or unreadable/meniscus_not_visible as 0 mL at empty baseline",
+    )
+    pour.add_argument("--volume-read-retries", type=int, default=2)
+    pour.add_argument("--volume-poll-interval", type=float, default=0.5)
+    pour.add_argument(
+        "--motion-time", type=float, default=3.0,
+        help="seconds for each tilt and return trajectory",
+    )
+    pour.add_argument("--trajectory-hz", type=float, default=20.0)
     pour.add_argument("--action-hz", type=float, default=5.0)
     pour.add_argument("--execute-steps", type=int, default=1)
     pour.add_argument("--max-attempts", type=int, default=8)
+    pour.add_argument("--max-pour-attempts", type=int, default=40)
     pour.add_argument("--gripper-drift", type=float, default=0.1)
     return parser
 
@@ -109,6 +123,10 @@ def _add_vla_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--error-x-mm", type=float, default=0.0)
     parser.add_argument("--error-y-mm", type=float, default=0.0)
     parser.add_argument("--max-translation-mm", type=float, default=3.0)
+    parser.add_argument(
+        "--vla-trace", type=Path,
+        help="append VLA request metadata and raw/filtered actions to this JSONL file",
+    )
 
 
 def _ready(arm: str, color: str = "blue") -> PourReady:
@@ -139,7 +157,7 @@ def _request(args: argparse.Namespace, ready: PourReady) -> AlignmentRequest:
 
 
 def _api() -> WallOssApiClient:
-    return WallOssApiClient(load_api_key())
+    return WallOssApiClient(load_api_key(), model_version=os.environ.get("WALL_OSS_MODEL", MODEL_VERSION))
 
 
 def _save(path: Path, value: object) -> None:
@@ -176,7 +194,9 @@ def main(argv: list[str] | None = None) -> int:
             chunks: list[dict] = []
             backend = WallOssVlaBackend(
                 _api(), runtime.observe, lambda chunk: chunks.append(chunk) or True,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
                 execute_steps=1,
+                trace_path=args.vla_trace,
             )
             backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, chunks[0])
@@ -184,11 +204,14 @@ def main(argv: list[str] | None = None) -> int:
 
         _confirm("MOVE")
         robot = connect_x2robot(args.server, enable_control=True)
-        runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
-        backend = WallOssVlaBackend(
-            _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
-        )
+        backend = None
         if args.command == "adjust":
+            runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
+            backend = WallOssVlaBackend(
+                _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
+                trace_path=args.vla_trace,
+            )
             moved = backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, {"success": moved, "mode": "adjust"})
             return 0 if moved else 1
@@ -197,7 +220,10 @@ def main(argv: list[str] | None = None) -> int:
         baseline = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
         session = _LiveSession(ready)
         pourer = X2JointPourer(
-            robot, X2JointConfig(args.arm, args.joint_index, args.direction)
+            robot,
+            X2JointConfig(args.arm, args.joint_index, args.direction),
+            trajectory_hz=args.trajectory_hz,
+            return_motion_s=args.motion_time,
         )
 
         def hold_probe() -> tuple[bool, bool]:
@@ -214,17 +240,53 @@ def main(argv: list[str] | None = None) -> int:
 
         executor = X2PourExecutor(session, ready, pourer, hold_probe=hold_probe)
         planner = FixedStartAnglePlanner(args.start_angle, args.angle_step, args.max_angle)
-        aligner = ExecutorFlowAligner(
-            FlowHttpClient(args.flow_url),
-            PourProfile(args.start_angle, args.probe_hold, args.motion_time),
-            corrector=VlaAlignmentCorrector(backend),
-            angle_planner=planner,
-            config=FlowAlignmentConfig(max_attempts=args.max_attempts),
-            progress=print,
-        )
+        probe = PourProfile(args.start_angle, args.probe_hold, args.motion_time)
+        aligner = None
+        onset_searcher = None
+        if args.onset_mode == "flow":
+            if not args.flow_url:
+                raise ValueError("flow onset mode requires --flow-url")
+            runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
+            backend = WallOssVlaBackend(
+                _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
+                trace_path=args.vla_trace,
+            )
+            aligner = ExecutorFlowAligner(
+                FlowHttpClient(args.flow_url), probe,
+                corrector=VlaAlignmentCorrector(backend),
+                angle_planner=planner,
+                config=FlowAlignmentConfig(
+                    max_attempts=args.max_attempts, settle_s=args.probe_settle,
+                ),
+                progress=print,
+            )
+        else:
+            onset_searcher = VolumeAngleSearcher(
+                planner, probe,
+                VolumeAngleSearchConfig(
+                    detectable_delta_ml=args.volume_delta_ml,
+                    max_attempts=args.max_attempts,
+                    read_retries=args.volume_read_retries,
+                    settle_s=args.probe_settle,
+                    poll_interval_s=args.volume_poll_interval,
+                    empty_baseline_zero=args.empty_baseline_zero,
+                ),
+                progress=print,
+            )
         controller = AdaptivePourController(
-            AdaptivePourConfig(profiles=planner.formal_profiles(DEFAULT_PROFILES)),
-            aligner=aligner, progress=print,
+            AdaptivePourConfig(
+                profiles=planner.formal_profiles({
+                    level: replace(profile, motion_s=args.motion_time)
+                    for level, profile in DEFAULT_PROFILES.items()
+                }),
+                no_change_angle_step_deg=args.no_change_angle_step,
+                no_change_delta_ml=args.no_change_delta_ml,
+                max_angle_deg=args.max_angle,
+                max_attempts=args.max_pour_attempts,
+                tolerate_pulse_regression=args.onset_mode == "volume",
+            ),
+            aligner=aligner, onset_searcher=onset_searcher, progress=print,
         )
         task = Task(args.color, args.target_ml)
         reader = VolumeHttpClient(args.volume_url)

@@ -7,17 +7,18 @@ from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.pour_example import DemoExecutor
 from controller.examples.volume_example import DemoReader
 from controller.types import MotionResult, PourResult, PourState, Task, VolumeReading
-from pouring.controller import DEFAULT_PROFILES, PourProfile
+from pouring.controller import DEFAULT_PROFILES, PourLevel, PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
 from pouring.integration import (
-    AdaptivePourConfig,
-    AdaptivePourController,
-    AlignmentRequest,
-    ExecutorFlowAligner,
-    VlaAlignmentCorrector,
-    X2PourExecutor,
+    AdaptivePourConfig, AdaptivePourController, AlignmentRequest, ExecutorFlowAligner,
+    VolumeAngleSearchConfig, VolumeAngleSearcher, VlaAlignmentCorrector, X2PourExecutor,
 )
-from pouring.source_level import SourceLevelAnglePlanner, SourceLevelReading
+
+from pouring.source_level import (
+    FixedStartAnglePlanner,
+    SourceLevelAnglePlanner,
+    SourceLevelReading,
+)
 
 
 class FakeFlowSource:
@@ -95,6 +96,87 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(tilt.call_count, 1)
 
+    def test_no_volume_change_increases_next_pulse_angle(self):
+        config = AdaptivePourConfig(
+            settle_s=0.0,
+            profiles={
+                PourLevel.COARSE: PourProfile(10.0, 0.0),
+                PourLevel.MEDIUM: PourProfile(8.0, 0.0),
+                PourLevel.FINE: PourProfile(4.0, 0.0),
+            },
+            no_change_angle_step_deg=0.1,
+            max_angle_deg=20.0,
+        )
+        class CompletedOnsetSearch:
+            def run(self, _executor, _reader):
+                return SimpleNamespace(attempts=0)
+
+        policy = AdaptivePourController(
+            config, onset_searcher=CompletedOnsetSearch(), sleep_fn=lambda _: None
+        )
+        angles = []
+        original = self.executor.tilt_to
+
+        def record(angle, speed):
+            angles.append(angle)
+            return original(angle, speed)
+
+        with unittest.mock.patch.object(self.executor, "tilt_to", side_effect=record):
+            result = policy.run(
+                self.task, self.ready, self.executor,
+                DemoReader([
+                    {"method": "cv", "status": "ok", "volume_ml": 5.0},
+                    {"method": "cv", "status": "ok", "volume_ml": 5.0},
+                    {"method": "cv", "status": "ok", "volume_ml": 5.0},
+                    {"method": "cv", "status": "ok", "volume_ml": 40.0},
+                ]),
+            )
+
+        self.assertTrue(result.success)
+        self.assertAlmostEqual(angles[0], 10.0)
+        self.assertAlmostEqual(angles[1], 10.1)
+        self.assertAlmostEqual(angles[2], 10.2)
+
+    def test_volume_cli_can_treat_a_lower_pulse_reading_as_noise(self):
+        policy = AdaptivePourController(
+            AdaptivePourConfig(tolerate_pulse_regression=True), sleep_fn=lambda _: None
+        )
+        reader = DemoReader([{"status": "ok", "volume_ml": v} for v in (5, 4, 40)])
+        with unittest.mock.patch.object(self.executor, "tilt_to", wraps=self.executor.tilt_to) as tilt:
+            result = policy.run(self.task, self.ready, self.executor, reader)
+        self.assertTrue(result.success)
+        angles = [call.args[0] for call in tilt.call_args_list]
+        self.assertAlmostEqual(angles[2] - angles[1], 0.1)
+
+    def test_no_volume_change_stops_instead_of_repeating_at_angle_limit(self):
+        config = AdaptivePourConfig(
+            settle_s=0.0,
+            profiles={
+                PourLevel.COARSE: PourProfile(10.0, 0.0),
+                PourLevel.MEDIUM: PourProfile(8.0, 0.0),
+                PourLevel.FINE: PourProfile(4.0, 0.0),
+            },
+            no_change_angle_step_deg=2.0,
+            max_angle_deg=12.0,
+        )
+        class CompletedOnsetSearch:
+            def run(self, _executor, _reader):
+                return SimpleNamespace(attempts=0)
+
+        policy = AdaptivePourController(
+            config, onset_searcher=CompletedOnsetSearch(), sleep_fn=lambda _: None
+        )
+        result = policy.run(
+            self.task, self.ready, self.executor,
+            DemoReader([
+                {"method": "cv", "status": "ok", "volume_ml": 5.0},
+                {"method": "cv", "status": "ok", "volume_ml": 5.0},
+                {"method": "cv", "status": "ok", "volume_ml": 5.0},
+            ]),
+        )
+        self.assertEqual(result.error, "no_volume_change_at_max_angle")
+        self.assertEqual(result.issue, "goal_unreached")
+
     def test_connection_error_only_retried_when_enabled(self):
         for retry in (False, True):
             with self.subTest(retry=retry):
@@ -153,16 +235,17 @@ class AdaptivePourControllerTests(unittest.TestCase):
                 self.assertEqual(result.issue, "goal_unreached")
                 self.assertFalse(executor.stopped)
 
-    def test_decreasing_reading_stops(self):
+    def test_decreasing_reading_is_treated_as_noise(self):
         result = self.policy.run(
             self.task, self.ready, self.executor,
             DemoReader([
                 {"status": "ok", "volume_ml": 20.0},
                 {"status": "ok", "volume_ml": 19.0},
+                {"status": "ok", "volume_ml": 40.0},
             ]),
         )
-        self.assertEqual(result.error, "non_monotonic_reading")
-        self.assertEqual(result.issue, "reading_unavailable")
+        self.assertTrue(result.success)
+        self.assertEqual(result.measured_ml, 40.0)
         self.assertFalse(self.executor.stopped)
 
     def test_reading_unavailable_rechecks_hold_before_pause(self):
@@ -302,6 +385,195 @@ class AdaptivePourControllerTests(unittest.TestCase):
         self.assertEqual(angles, [9.0, 10.0, 11.0, 11.0])
         self.assertEqual(result.onset_angle_deg, 11.0)
         self.assertTrue(planner.onset_confirmed)
+
+    def test_formal_pour_uses_profiles_refreshed_from_detected_onset(self):
+        source = FakeFlowSource([
+            FlowReading("ok", False, False, confidence=0.9),
+            FlowReading("ok", True, True, 0.1, 0.1, 0.9),
+        ])
+        planner = FixedStartAnglePlanner(10.0, 2.0, 30.0)
+        profiles = planner.formal_profiles(DEFAULT_PROFILES)
+        aligner = ExecutorFlowAligner(
+            source,
+            PourProfile(10.0, 0.0),
+            lambda _x, _y: None,
+            angle_planner=planner,
+            config=FlowAlignmentConfig(settle_s=0.0),
+            sleep_fn=lambda _: None,
+        )
+        policy = AdaptivePourController(
+            AdaptivePourConfig(settle_s=0.0, profiles=profiles),
+            aligner=aligner,
+            sleep_fn=lambda _: None,
+        )
+        angles = []
+        original = self.executor.tilt_to
+
+        def record(angle, speed):
+            angles.append(angle)
+            return original(angle, speed)
+
+        with unittest.mock.patch.object(self.executor, "tilt_to", side_effect=record):
+            result = policy.run(
+                self.task,
+                self.ready,
+                self.executor,
+                DemoReader([
+                    {"status": "ok", "volume_ml": 5.0},
+                    {"status": "ok", "volume_ml": 40.0},
+                ]),
+            )
+
+        self.assertTrue(result.success)
+        self.assertEqual(angles, [10.0, 12.0, 14.0])
+        self.assertEqual(profiles[PourLevel.FINE].angle_deg, 12.0)
+        self.assertEqual(profiles[PourLevel.MEDIUM].angle_deg, 13.0)
+        self.assertEqual(profiles[PourLevel.COARSE].angle_deg, 14.0)
+
+    def test_volume_onset_search_increases_angle_until_reading_rises(self):
+        _session, ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        reader = DemoReader([
+            {"method": "cv", "status": "ok", "volume_ml": 10.0},
+            {"method": "cv", "status": "ok", "volume_ml": 10.0},
+            {"method": "cv", "status": "ok", "volume_ml": 10.7},
+        ])
+        angles = []
+        original = executor.tilt_to
+
+        def record(angle, speed):
+            angles.append(angle)
+            return original(angle, speed)
+
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(max_attempts=5, settle_s=0.0),
+            sleep_fn=lambda _: None,
+        )
+        with unittest.mock.patch.object(executor, "tilt_to", side_effect=record):
+            result = searcher.run(executor, reader)
+
+        self.assertEqual(angles, [20.0, 22.0])
+        self.assertEqual(result.attempts, 2)
+        self.assertEqual(result.onset_angle_deg, 22.0)
+        self.assertTrue(planner.onset_confirmed)
+        self.assertTrue(executor.get_state().upright)
+
+    def test_volume_onset_search_uses_cumulative_delta_from_initial_reading(self):
+        _session, ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        reader = DemoReader([
+            {"method": "cv", "status": "ok", "volume_ml": 10.0},
+            {"method": "cv", "status": "ok", "volume_ml": 10.3},
+            {"method": "cv", "status": "ok", "volume_ml": 10.6},
+        ])
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(detectable_delta_ml=0.5, settle_s=0.0),
+            sleep_fn=lambda _: None,
+        )
+        result = searcher.run(executor, reader)
+        self.assertEqual(result.attempts, 2)
+        self.assertEqual(result.detected_ml, 10.6)
+
+    def test_volume_onset_rejects_unverified_relative_return(self):
+        _session, _ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        reader = DemoReader([
+            {"method": "cv", "status": "ok", "volume_ml": 10.0},
+            {"method": "cv", "status": "ok", "volume_ml": 10.6},
+        ])
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(max_attempts=2, settle_s=0.0),
+            sleep_fn=lambda _: None,
+        )
+        with unittest.mock.patch.object(
+            executor,
+            "return_upright",
+            return_value=MotionResult(True, PourState(3.0, False, True, True)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "probe_return_failed"):
+                searcher.run(executor, reader)
+        self.assertTrue(executor.stopped)
+
+    def test_volume_unavailable_does_not_advance_or_repeat_motion(self):
+        _session, _ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(
+                max_attempts=2, read_retries=0, settle_s=0.0, poll_interval_s=0.0,
+            ),
+            sleep_fn=lambda _: None,
+        )
+        with unittest.mock.patch.object(executor, "tilt_to", wraps=executor.tilt_to) as tilt:
+            with self.assertRaisesRegex(RuntimeError, "volume reading unavailable"):
+                searcher.run(executor, DemoReader([{"status": "unreadable"}] * 2))
+        tilt.assert_not_called()
+        self.assertEqual(planner.search_base_deg, 20.0)
+
+    def test_empty_baseline_can_search_until_mobile_reader_sees_liquid(self):
+        _session, _ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(
+                max_attempts=5, settle_s=0.0, empty_baseline_zero=True,
+            ),
+            sleep_fn=lambda _: None,
+        )
+        angles = []
+        original = executor.tilt_to
+
+        def record(angle, speed):
+            angles.append(angle)
+            return original(angle, speed)
+
+        with unittest.mock.patch.object(executor, "tilt_to", side_effect=record):
+            result = searcher.run(executor, DemoReader([
+                {"status": "below_range"},
+                {"status": "unreadable", "reason": "meniscus_not_visible"},
+                {"method": "cv", "status": "ok", "volume_ml": 4.8},
+            ]))
+        self.assertEqual(angles, [20.0, 22.0])
+        self.assertEqual(result.baseline_ml, 0.0)
+        self.assertEqual(result.detected_ml, 4.8)
+
+    def test_empty_baseline_does_not_mask_other_reader_failures(self):
+        _session, _ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(
+                read_retries=0, settle_s=0.0, empty_baseline_zero=True,
+            ),
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "camera_disconnected"):
+            searcher.run(executor, DemoReader([
+                {"status": "unreadable", "reason": "camera_disconnected"},
+            ]))
+
+    def test_volume_onset_search_treats_decreasing_reading_as_no_change(self):
+        _session, _ready, executor = self.fresh_executor()
+        planner = FixedStartAnglePlanner(20.0, 2.0, 30.0)
+        searcher = VolumeAngleSearcher(
+            planner, PourProfile(20.0, 0.0),
+            VolumeAngleSearchConfig(
+                max_attempts=2, read_retries=0, settle_s=0.0, poll_interval_s=0.0,
+            ),
+            sleep_fn=lambda _: None,
+        )
+        with unittest.mock.patch.object(executor, "tilt_to", wraps=executor.tilt_to) as tilt:
+            with self.assertRaisesRegex(RuntimeError, "attempt limit"):
+                searcher.run(executor, DemoReader([
+                    {"method": "cv", "status": "ok", "volume_ml": 10.0},
+                    {"method": "cv", "status": "ok", "volume_ml": 9.0},
+                    {"method": "cv", "status": "ok", "volume_ml": 9.0},
+                ]))
+        self.assertEqual(tilt.call_count, 2)
+        self.assertEqual(planner.search_base_deg, 24.0)
 
     def test_vla_alignment_is_bounded_updates_reference_and_reprobes(self):
         source = FakeFlowSource([
