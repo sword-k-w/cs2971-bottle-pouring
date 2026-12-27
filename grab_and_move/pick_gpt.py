@@ -54,13 +54,17 @@ RIGHT_TASK = (
     Subtask("right", "lift", f"保持瓶身竖直，从右爪闭合时的位置累计抬升 {LIFT_M['right']*100:.0f} cm"),
     Subtask("right", "transfer", "保持瓶身直立，将瓶移到机身正前方两臂可交接的位置，右臂保持原位直至右爪松开"),
     Subtask("left", "open", "打开左爪，右爪继续夹稳瓶子"),
-    Subtask("left", "receive", "右臂保持原位。左夹爪调整至与瓶底平行，从左侧接近，指垫中心对齐瓶底向上三分之一瓶高处，避开右爪"),
+    Subtask("left", "receive", "右臂保持原位。左夹爪与瓶底平行，从左侧接近瓶身下部，指垫中心对齐瓶底向上约三分之一瓶高处，为右爪完全张开和撤离留出空间"),
     Subtask("left", "close", "闭合左爪，确认两爪分别夹稳且瓶身直立"),
     Subtask("right", "open", "确认左爪已接稳后松开右爪，确认右爪张开到位"),
     Subtask("right", "retreat", "左臂保持原位并独立持瓶，右爪保持张开，撤离瓶身和左爪，退出交接区域"),
     Subtask("right", "close_empty", "右臂撤离完成后，左爪继续持瓶，原地闭合空载右爪"),
 )
 TASKS = {"left": LEFT_TASK, "right": RIGHT_TASK}
+
+# 右爪持瓶、左爪接瓶时，指垫中心间距的规划目标比闭爪下限多 5 mm。
+RECEIVE_MIN_GAP_M = .085
+RECEIVE_TARGET_GAP_M = .090
 
 POSITION_SIDES: dict[str, Arm] = {
     "left_near": "left", "left_far": "left",
@@ -174,7 +178,7 @@ class EndPose:
             raise PlanError("无效的末端坐标系或角度")
 
     def pinch(self, offset: Vector3) -> TcpPose:
-        """仅用于本臂内的位移校验。由末端位姿和局部偏移计算指垫中心。"""
+        """指垫中心仍在本臂零位系。跨臂比较高度前须加上各自零位原点高度。"""
         x, y, z, w = TcpPose(self.position_m, self.rpy_deg).quaternion()
         a, b, c = offset
         u, v, t = 2*(y*c-z*b), 2*(z*a-x*c), 2*(x*b-y*a)
@@ -237,6 +241,7 @@ class Snapshot:
     right: EndPose
     calibration: dict
     grip_failure: GripFailure | None = None
+    receive_failed_gap_m: float | None = None  # 已完成接近，但实测间距不足，未发左爪闭合指令。
 
     def __post_init__(self):
         if self.left.frame != "left_zero" or self.right.frame != "right_zero":
@@ -257,6 +262,18 @@ class Snapshot:
 
     def pose(self, arm: Arm) -> EndPose:
         return self.left if arm == "left" else self.right
+
+    def receive_gap_m(self, left: EndPose, right: EndPose) -> float:
+        """两指垫中心的有向垂直间距，右高左低为正。共用升降柱的高度变化相消。"""
+        def height(arm: Arm, pose: EndPose) -> float:
+            origin = self.calibration.get("neutral_origin_m")
+            xyz = origin.get(arm) if isinstance(origin, dict) else None
+            if (pose.frame != arm+"_zero" or not isinstance(xyz, (tuple, list)) or len(xyz) != 3
+                    or type(xyz[2]) not in (float, int) or not isfinite(xyz[2])):
+                raise PlanError(f"交接间距检查缺少有效的 {arm} 臂零位高度或坐标系不符")
+            return xyz[2] + pose.pinch(self.offset(arm)).tcp_m[2]
+
+        return height("right", right) - height("left", left)
 
     def tray_height_limits(self, arm: Arm) -> dict[str, float] | None:
         """左近用张爪示范作保守边界。若另有左爪临界位姿，两项分别取更高值。"""
@@ -538,7 +555,22 @@ right_transfer.reference_endpoint 是右爪持瓶到达交接点时的 right_zer
         else:
             instruction += """
 当前瓶位没有交接点示范，保持抬升后的高度和姿态，不要追加抬升。"""
-    if task.action == "receive" and (receive_ref or receive_closed):
+    if task.action == "receive":
+        gap = sample.receive_gap_m(sample.left, sample.right)
+        clearance = data["receive_clearance"] = dict(current_gap_m=gap, min_gap_m=RECEIVE_MIN_GAP_M,
+                                                      target_gap_m=RECEIVE_TARGET_GAP_M)
+        if sample.receive_failed_gap_m is not None:
+            clearance["last_close_blocked_gap_m"] = sample.receive_failed_gap_m
+        instruction += """
+右侧两瓶接瓶时，左爪过高曾挡住右爪张开。优先夹取瓶身下部，保持左爪与瓶底平行。
+receive_clearance 的间距是右指垫中心高度减左指垫中心高度，单位米。每侧高度为该侧 neutral_origin_m 的 Z
+加末端 Z，再加按该侧姿态旋转 tcp_offset_m 后的 Z 分量。不可直接比较两个末端 Z。
+参考 current_gap_m，以 target_gap_m 为最终间距目标。min_gap_m 仅是闭爪下限，低于它禁止结束接近。
+若有 last_close_blocked_gap_m，说明上次接近已执行但实测间距不足，左爪仍张开，右爪仍持瓶。
+根据新四图和当前实测位姿重新规划左爪，过高时在有净空的前提下调低，必要时先退出再重新接近。
+同时检查左爪闭合、右爪两指从当前开度到完全张开的整个扫掠范围及撤离路径。仅高度差达标不足以判定净空。
+不能为凑间距夹到瓶底或移出瓶身。只有满足间距、夹取和净空条件才可返回 is_final_step=true。
+若本步无法确认安全可行的路径，返回 blocked=true、当前实测位姿和 is_final_step=false，否则 blocked=false。"""
         if receive_ref:
             data["receive_pregrasp"] = dict(reference_lift_m=calibration["lift_m"],
                                             left_open=receive_ref["left"], right_hold=receive_ref["right"])
@@ -611,7 +643,8 @@ left_table_lift 是桌面重抓后左臂竖直抬升的现场示范。lifted_ref
 closed_reference 如有提供则是示范闭爪时的位姿。示范高度差可能不足 10 cm，不要照搬示范终点或开度。
 以本次 subtask_start 为起点，保持 X、Y 和姿态不变，累计提升 0.100 m。依据当前实测高度只规划剩余行程。
 本步骤仅移动左臂，保持夹持，升降柱不动，不回零。"""
-    return pose_request(model, obs, instruction, data, frame, allow_blocked=handoff is not None)
+    return pose_request(model, obs, instruction, data, frame,
+                        allow_blocked=handoff is not None or task.action == "receive")
 
 
 def pose_request(model, obs, instruction, data, frame, *, allow_blocked=False):

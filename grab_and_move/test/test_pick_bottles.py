@@ -27,7 +27,8 @@ RGB = {"red": b"\xff\x00\x00", "green": b"\x00\xff\x00",
        "blue": b"\x00\x00\xff", "yellow": b"\xff\xff\x00"}
 ZERO = (0., 0., 0.)
 # 只在测试中让末端与指垫中心重合。两个零位原点分别位于桌面中线两侧 20 cm。
-CAL = {"id": "synthetic", "tcp_offset_m": {"left": ZERO, "right": ZERO}}
+CAL = {"id": "synthetic", "tcp_offset_m": {"left": ZERO, "right": ZERO},
+       "neutral_origin_m": {"left": (0., .2, .5), "right": (0., -.2, .5)}}
 
 
 @dataclass(frozen=True)
@@ -55,10 +56,10 @@ def expected_steps(side, far):
             move(left, "regrasp", x, .11, .06, 0.), Step(left, "close"),
             move(left, "lift", x, .11, .16, 0.),
         ]
-    # 盘底高 1.5 cm，右爪抓 2/3 瓶高，左爪在瓶底上方 7 cm 接瓶。
+    # 盘底高 1.5 cm，右爪抓瓶底上方 16.5 cm，左爪在瓶底上方 7 cm 接瓶。
     return [
-        Step(right, "open"), move(right, "grasp", x, .12, .155), Step(right, "close"),
-        move(right, "lift", x, .12, .305), move(right, "transfer", .30, .20, .305),
+        Step(right, "open"), move(right, "grasp", x, .12, .18), Step(right, "close"),
+        move(right, "lift", x, .12, .33), move(right, "transfer", .30, .20, .33),
         Step(left, "open"), move(left, "receive", .30, -.20, .235, 0.),
         Step(left, "close"), Step(right, "open"), move(right, "retreat", .21, .12, .36),
         Step(right, "close_empty"),
@@ -146,6 +147,8 @@ class PickTrial:
 
             reply = dict(capture_seq=self.seq, frame=goal.frame, is_final_step=n == 1,
                          position_m=advance(xyz, goal.position_m), rpy_deg=advance(rpy, goal.rpy_deg))
+            if step.action == "receive":
+                reply["blocked"] = False
         message = SimpleNamespace(content=json.dumps(reply), refusal=None)
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
