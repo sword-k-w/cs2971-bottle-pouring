@@ -162,6 +162,33 @@ J6每次目标之间按时间线性采样，并带有起步/收尾减速段；�
 因此这是近似匀速的目标轨迹，不代表实测关节速度严格恒定；网络/RPC耗时和
 机器人控制器内部规划仍会影响实际运动。先用空瓶、低角度和急停监护验证。
 
+## PR #58 的左臂 J6 现场入口
+
+需要包含 `controller.x1_site` 和 `controller.adapters.vision` 的总控版本。
+在 `controller/live.local.json` 设置 `"site_module": "controller.examples.site_pour"`
+（与 `pouring.site_pour` 等效），
+按照总控文档核实标定、相机、模型和读数服务后，先只检查装配：
+
+```bash
+exp/.venv/bin/python -m controller.run --mode live --config controller/live.local.json \
+  --color blue --target-ml 40 --check-bindings
+```
+
+装配检查不执行粗调或 J6 动作。不要同时启动独立的 `pouring.live_cli`。
+总控调用 `build_pulses(task)`，粗调后由 `bind_pulses` 绑定当前左臂交接和共享 wrist。
+策略输入是瓶身相对竖直的绝对倾角，不是 J6 角或增量。执行器用粗调位姿、
+瓶轴与 J6 局部 X 轴旋转反解预览区间内的关节目标，按该段角度比换算平均速度，
+关节速度不超过 20°/s。动作完成后同时核验 Future 和实测状态。
+脉冲回到粗调参考位时报告 0°，不代表物理竖直；最终停流确认和撤离归总控。
+
+默认试流 28° 至 35°，步长 1°，最多 8 次。**35° 是当前总控上限，低于
+42.5° 预计起流角**。若真实起流角更大，搜索会停止；不得绕过总控或预览限位。
+若首个目标不高于粗调实测倾角，或所需 J6 变化不超过 0.5° 到位容差，将拒绝动作。
+默认要求有效基线，不把液面不可见当成空筒。现场标定和实机精度尚未验证。
+
+离线测试：`exp/.venv/bin/python -B -m unittest pouring.tests.test_j6_executor`。
+测试从总控现场入口加载策略，使用模拟机械臂、回执和液量。
+
 ## 与统一 controller 的接口
 
 `pouring.integration` 是供任务级控制器使用的正式接口：

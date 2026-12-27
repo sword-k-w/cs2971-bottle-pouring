@@ -92,7 +92,7 @@ python -m controller.x1_site
 python -m unittest -v controller.tests.test_vision
 ```
 
-现场配置中的 `site_module` 填写可信的倾倒模块名。该模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。可直接复制 [site_pour 模板](../controller/examples/site_pour.py) 填入 `bind`。以下为接口示意，具体策略参数、角度转换和撤离动作由倾倒模块提供。
+现场配置中的 `site_module` 可填写 `controller.examples.site_pour`，该入口已接入[左臂 J6 策略](../pouring/site_pour.py)。默认要求有效液量基线，按绝对瓶身倾角 28° 至 35° 试流，步长 1°；此范围不保证起流。每个脉冲只回粗调参考位，停流确认和撤离由总控负责。自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
 
 ```python
 from controller.x1_site import Pulses

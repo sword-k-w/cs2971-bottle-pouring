@@ -232,13 +232,15 @@ class RoundTripTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "executor binding"):
             J6Setup(Mock(), None)
 
-    def test_site_pour_template_has_callable_bind(self):
+    def test_site_pour_rejects_invalid_handoff_before_motion(self):
         from controller.examples import site_pour
 
         plan = site_pour.build_pulses(TASK)
-        self.assertTrue(callable(plan.bind))
-        with self.assertRaisesRegex(NotImplementedError, "张恩同"):
-            plan.bind(Mock(), Mock(), Mock(), Mock())
+        self.assertIs(plan.bind, site_pour.bind_pulses)
+        wrist = Mock()
+        with self.assertRaisesRegex(ValueError, "expected_live_left_preparation"):
+            plan.bind(Mock(mode="live"), SimpleNamespace(arm="right"), Mock(), wrist)
+        wrist.rotate_j6_to.assert_not_called()
 
 
 class SharedLeaseTests(ConsoleCase):
