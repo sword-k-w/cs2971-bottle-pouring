@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from importlib import import_module
 from time import sleep
 from typing import TYPE_CHECKING
@@ -12,12 +13,12 @@ from typing import TYPE_CHECKING
 from grab_and_move.console_feedback import CarryMonitor
 from pouring.controller import PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowHttpClient, read_probe
-from pouring.integration import VolumeAngleSearchConfig
+from pouring.integration import AdaptivePourConfig, VolumeAngleSearchConfig
 from pouring.source_level import FixedStartAnglePlanner
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
 
-from .adapters.approach import J6Setup, volume_pour
+from .adapters.approach import ApproachPour, J6Setup, volume_pour
 from .adapters.round_trip import Progress, RoundTrip
 from .adapters.vision import PausedHold, Vision
 from .interfaces import PourExecutor
@@ -37,6 +38,17 @@ class Pulses:
     probe: PourProfile
     search: VolumeAngleSearchConfig
     verified_warnings: frozenset[str] = frozenset()
+    policy: AdaptivePourConfig | None = None
+    relative_j6: bool = False
+
+    def make_pour(self, settings: AdaptivePourConfig, report: Progress, *, setup: J6Setup) -> ApproachPour:
+        if self.policy is not None:
+            # Site settings can shorten the task budget or change settling time.
+            # Angles, retry behaviour and profile selection belong to the pourer.
+            settings = replace(self.policy, settle_s=settings.settle_s,
+                               max_attempts=min(self.policy.max_attempts, settings.max_attempts))
+        return volume_pour(settings, report, prepare=setup, planner=self.planner,
+                           probe=self.probe, search=self.search)
 
 
 def pinch_pose(side, joints, lift_m):
@@ -79,8 +91,14 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
     verified = plan.verified_warnings.union(config.verified_warnings)
     carry = CarryMonitor(None, progress)
     vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test",
-                    carry=carry, expected_position=expected_position)
+                    carry=carry, expected_position=expected_position, progress=progress,
+                    max_j6_delta_deg=plan.planner.max_angle_deg if plan.relative_j6 else None)
     progress(f"scenario={scenario} 抓放确认模式={'free' if vision.confirmation_free else 'automatic'}")
+    if plan.policy is not None:
+        budget = min(plan.policy.max_attempts, config.max_attempts)
+        progress(f"volume_policy start_deg={plan.probe.angle_deg:g} max_deg={plan.planner.max_angle_deg:g} "
+                 f"probe_attempts={min(plan.search.max_attempts, budget)} "
+                 f"max_attempts={budget} settle_s={config.settle_s:g}")
     if expected_position is not None:
         progress(f"指定原瓶位 {expected_position}")
     calibration = check_preparation(vision, task.color, progress)
@@ -107,10 +125,6 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                      with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
     setup = J6Setup(with_client(Vision.approach, timeout=40.), plan.bind, verified, carry=carry)
 
-    def make_pour(settings, report):
-        return volume_pour(settings, report, prepare=setup, planner=plan.planner,
-                           probe=plan.probe, search=plan.search)
-
     flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
     limits = FlowAlignmentConfig()
 
@@ -122,7 +136,8 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         return read_probe(flow, limits).outcome == "no_flow"
 
     return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
-                                   trip=trip, hold_factory=PausedHold, pour_factory=make_pour,
+                                   trip=trip, hold_factory=PausedHold,
+                                   pour_factory=partial(plan.make_pour, setup=setup),
                                    confirm_no_flow=confirm_no_flow, check_load=carry.supervise)
 
 

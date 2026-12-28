@@ -123,10 +123,12 @@ class HoldMonitor(Protocol):
 class PourExecutor(HoldMonitor, Protocol):
     """Bound to one handoff and its existing robot session."""
 
-    # TODO(张恩同) 在倾倒模块注入 ArmRobot 与 PourReady，完成对准、瓶口补偿和轨迹规划。
-    # 将瓶身绝对倾角转换为持瓶臂轨迹，依据实测反馈报告姿态，每轮只回正一次。
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
-        """Absolute inclination from upright toward the cylinder, in degrees."""
+        """Target from the reference in degrees, toward the cylinder.
+
+        The X1 trip policy uses J6 displacement from the coarse pose. General
+        bottle-tilt executors use inclination from vertical.
+        """
         ...
 
     def return_upright(self) -> MotionResult:

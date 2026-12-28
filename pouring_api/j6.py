@@ -100,7 +100,11 @@ class J6Controller:
                 raise RobotError("无有效的 J6 粗调预览")
             _check_pose(self._ready, approach.joints_deg)
             self._ready = approach.joints_deg
-            lo, hi = sorted((self.ready_deg, preview.end_j6_deg))
+            sweep = getattr(approach, "sweep", None)
+            end = sweep.end_j6_deg if sweep is not None else preview.end_j6_deg
+            if not finite_number(end) or (end - self.ready_deg) * (preview.end_j6_deg - self.ready_deg) <= 0:
+                raise RobotError("J6 运动范围与粗调方向不符")
+            lo, hi = sorted((self.ready_deg, end))
             if not _J6_LIMITS[0] <= lo < hi <= _J6_LIMITS[1]:
                 raise RobotError("预览路径超出 J6 关节限位")
             self._limits = lo, hi

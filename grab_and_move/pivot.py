@@ -22,6 +22,7 @@ MOUTH_TOL_M = .005
 LIP_TOL_M = .003
 AXIS_PRIOR_TOL_DEG = 15.
 J6_POUR_TILT_DEG = 65  # Expected onset of flow, not a joint angle.
+J6_SAMPLE_DEG = .5
 
 
 @dataclass(frozen=True)
@@ -343,7 +344,7 @@ def preview_j6(model, bottle, joints_deg, rim=None):
             continue  # Wrong side of the cylinder.
         previous = initial
         problem = None
-        samples = ceil(abs(degrees(end-start[5]))/.5)
+        samples = ceil(abs(degrees(end-start[5]))/J6_SAMPLE_DEG)
         for j6 in np.linspace(start[5], end, samples+1):
             q = at(j6)
             model.check_joints(q)

@@ -1,5 +1,5 @@
 """Bounded GPT alignment and timed rotation under a caller-owned, monitored lease."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import ceil, dist, hypot, radians
 from threading import Lock
 from time import monotonic, sleep
@@ -7,11 +7,13 @@ from time import monotonic, sleep
 import numpy as np
 from scipy.spatial.transform import Slerp, Rotation
 
+from robot.errors import RobotError
+from .console_feedback import finite_number
 from .pick import PosePlanRejected
 from .pick_gpt import EndPose, RejectedPlan
 from .pick_motion import pose_error
-from .pivot import (ALIGNMENT_LIMITS, J6_POUR_TILT_DEG, MAX_REPLANS_PER_STAGE, PLAN_LIMITS,
-                    Bottle, BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
+from .pivot import (ALIGNMENT_LIMITS, J6_POUR_TILT_DEG, J6_SAMPLE_DEG, MAX_REPLANS_PER_STAGE, PLAN_LIMITS,
+                    ArmModel, Bottle, BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
                     preview_j6, rotation, validate_motion, vector)
 
 
@@ -112,6 +114,13 @@ def check_adjustment(model, bottle, start, target, actual, joints, rim, stage):
 
 
 @dataclass(frozen=True)
+class J6Sweep:
+    """Last reachable joint angle along the checked arc, and any obstruction beyond it."""
+    end_j6_deg: float
+    obstruction: str | None = None
+
+
+@dataclass(frozen=True)
 class ApproachResult:
     pose: EndPose
     angle_deg: float
@@ -120,6 +129,39 @@ class ApproachResult:
     rim_m: tuple[float, float, float]
     joints_deg: tuple[float, ...]
     bottle: Bottle  # Final fit used to compute this preview, in the gripper frame.
+    sweep: J6Sweep | None = None
+
+    def with_j6_sweep(self, model: ArmModel, max_delta_deg: float) -> "ApproachResult":
+        """Retain the onset prediction. Check only the remaining path for this hold."""
+        check(self.preview.problem is None, "J6 粗调预览未通过")
+        check(finite_number(max_delta_deg) and max_delta_deg > 0, "J6 转角范围无效")
+        start = self.joints_deg[5]
+        end = self.preview.end_j6_deg
+        direction = 1 if end > start else -1
+        predicted = abs(end - start)
+        if max_delta_deg <= predicted:
+            return replace(self, sweep=J6Sweep(start + direction * max_delta_deg))
+
+        rim = vector(self.rim_m)
+        previous = self.preview.pour_tilt_deg
+        # Sample on a grid ending exactly at the requested limit, so a later
+        # obstruction cannot discard an earlier whole-degree pulse.
+        steps = ceil((max_delta_deg - predicted) / J6_SAMPLE_DEG)
+        for i in reversed(range(steps)):
+            delta = max_delta_deg - i * J6_SAMPLE_DEG
+            target = start + direction * delta
+            q = np.deg2rad((*self.joints_deg[:5], target))
+            try:
+                model.check_joints(q)
+                pose = model.fk(q)
+                tilt = self.bottle.angle(pose)
+                check(tilt >= previous - 1e-6, "J6 倾倒路径不再增倾")
+                mouth, axis = self.bottle.geometry(pose, model.tcp)
+                self.bottle.check_gap(mouth, axis, rim)
+            except RobotError as exc:
+                return replace(self, sweep=J6Sweep(end, f"J6 转动 {delta:g}° 时{exc}"))
+            end, previous = target, tilt
+        return replace(self, sweep=J6Sweep(end))
 
 
 def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:

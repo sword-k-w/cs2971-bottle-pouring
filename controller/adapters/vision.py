@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import radians
@@ -123,6 +123,8 @@ class Vision:
     confirmation_free: bool = False
     carry: CarryMonitor | None = None
     expected_position: str | None = None
+    max_j6_delta_deg: float | None = None
+    progress: Callable[[str], None] | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or not self.verified_warnings <= SITE_WARNINGS:
@@ -203,6 +205,15 @@ class Vision:
             result, arm = align_prepared(driver, planner, cal, side=side, approach_only=True)
             if not isinstance(result, ApproachResult):
                 raise RobotError("invalid_approach_result")
+            if self.max_j6_delta_deg is not None:
+                result = result.with_j6_sweep(arm, self.max_j6_delta_deg)
+                if self.progress and result.sweep is not None:
+                    start = result.joints_deg[5]
+                    predicted = abs(result.preview.end_j6_deg - start)
+                    available = abs(result.sweep.end_j6_deg - start)
+                    self.progress(f"j6_sweep arm={side} onset_delta_deg={predicted:.2f} "
+                                  f"available_delta_deg={available:.2f}"
+                                  + (f" {result.sweep.obstruction}" if result.sweep.obstruction else ""))
             # align has rechecked the final camera frame before accepting j6_ready.
             return result, arm, opening(driver.observed, side)
 

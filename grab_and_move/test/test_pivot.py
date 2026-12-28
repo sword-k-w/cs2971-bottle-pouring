@@ -16,7 +16,7 @@ from grab_and_move.pick import PosePlanRejected
 from grab_and_move.pick_confirmation import ConfirmationFree
 from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
                                  preview_j6, rotation, validate_motion)
-from grab_and_move.pivot_control import TiltController, align, check_adjustment, check_move
+from grab_and_move.pivot_control import ApproachResult, TiltController, align, check_adjustment, check_move
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
 from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG
 from grab_and_move.test.live_pivot import (DEFAULT_CAL, DEFAULT_REFERENCE, calibration, capture_reference,
@@ -79,6 +79,26 @@ class PivotTests(TestCase):
         self.assertIn("净空不足", preview_j6(ARM, BOTTLE, np.rad2deg(Q).tolist(), rim).problem)
         with self.assertRaisesRegex(RobotError, "已达到预计出液角"):
             preview_j6(ARM, BOTTLE, [0., 125., -73., -52., 0., J6_POUR_TILT_DEG + 1.5], J6_RIM)
+
+    def test_sweep_preserves_prediction_and_stops_at_first_obstruction(self):
+        joints = tuple(np.rad2deg(Q).tolist())
+        preview = preview_j6(ARM, BOTTLE, joints, J6_RIM)
+        result = ApproachResult(POSE, BOTTLE.angle(POSE), 0, preview, tuple(J6_RIM.tolist()), joints, BOTTLE)
+        samples = []
+
+        def check_sample(q):
+            samples.append(q.copy())
+            if abs(np.rad2deg(q[5]) - 70.) < 1e-6:
+                raise RobotError("模拟机身净空不足")
+
+        with patch.object(ArmModel, "check_joints", side_effect=check_sample):
+            checked = result.with_j6_sweep(ARM, 55.)
+        self.assertIs(checked.preview, preview)
+        self.assertIsNone(result.sweep)
+        self.assertIn("机身净空不足", checked.sweep.obstruction)
+        self.assertAlmostEqual(checked.sweep.end_j6_deg, 69.5)
+        np.testing.assert_allclose(np.array(samples)[:, :5], np.tile(Q[:5], (len(samples), 1)))
+        np.testing.assert_allclose(np.rad2deg(np.array(samples)[:, 5]), np.arange(65.5, 70.1, .5))
 
     def test_j6_setup_cannot_command_the_pour_itself(self):
         joints = [0., 125., -73., -52., 0., J6_POUR_TILT_DEG - 1.5]

@@ -213,6 +213,24 @@ class WristTests(ConsoleCase):
         with self.assertRaisesRegex(RobotError, "J1"):
             J6Controller("offline", approach=approach)
 
+    def test_checked_sweep_can_continue_past_the_onset_prediction(self):
+        approach = SimpleNamespace(
+            pose=SimpleNamespace(frame="left_zero"), joints_deg=self.start,
+            preview=SimpleNamespace(problem=None, start_j6_deg=32., end_j6_deg=75.),
+            sweep=SimpleNamespace(end_j6_deg=87.),
+        )
+        wrist = J6Controller("offline", approach=approach)
+        for target in (31., 87.5):
+            with self.assertRaises(ValueError):
+                wrist.rotate_j6_to(target, 18.)
+        self.assertFalse(self.posts)
+        self.assertAlmostEqual(wrist.rotate_j6_to(87., 18.).result(timeout=2).actual_deg, 87.)
+        self.assertAlmostEqual(wrist.return_to_ready(18.).result(timeout=2).actual_deg, 32.)
+        for end in (100., 30., float("nan")):
+            approach.sweep.end_j6_deg = end
+            with self.assertRaises(RobotError):
+                J6Controller("offline", approach=approach)
+
     def test_validation(self):
         wrist = J6Controller("offline")
         for angle, speed in ((True, 5), (2, False), (float("nan"), 5), (1, float("inf")),

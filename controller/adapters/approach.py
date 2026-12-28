@@ -14,9 +14,9 @@ from pouring.integration import (
     AdaptivePourConfig,
     AdaptivePourController,
     VolumeAngleSearchConfig,
-    VolumeAngleSearcher,
 )
 from pouring.source_level import FixedStartAnglePlanner
+from pouring.volume_policy import VolumePlan
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
 
@@ -167,17 +167,6 @@ def volume_pour(config: AdaptivePourConfig, progress: Progress, *, prepare: Prep
     """Use one fresh planner per task for both onset search and formal pulses."""
     if planner.max_angle_deg > config.max_angle_deg:
         raise ValueError("probe_limit_exceeds_pour_limit")
-    searcher = VolumeAngleSearcher(
-        # Same fixed-start planner as pouring.live_cli. The searcher currently
-        # annotates only SourceLevelAnglePlanner despite using their shared API.
-        planner,  # type: ignore[arg-type]
-        probe, replace(search, max_attempts=min(search.max_attempts, config.max_attempts)),
-        sleep_fn=sleep_fn, progress=progress,
-    )
-    profiles = {level: replace(profile, motion_s=probe.motion_s) for level, profile in config.profiles.items()}
-    policy = AdaptivePourController(
-        replace(config, profiles=planner.formal_profiles(profiles),
-                max_angle_deg=planner.max_angle_deg),
-        onset_searcher=searcher, progress=progress, sleep_fn=sleep_fn,
-    )
+    search = replace(search, max_attempts=min(search.max_attempts, config.max_attempts))
+    policy = VolumePlan(planner, probe, search, config).build(progress, sleep_fn=sleep_fn)
     return ApproachPour(policy, prepare, progress)

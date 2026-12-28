@@ -72,7 +72,7 @@ python -m unittest controller.tests.test_round_trip
 | `volume_url`、`read_timeout_s` | 相机桥的 HTTP `/read` 地址与超时。命令行 `--volume-url`、`--read-timeout-s` 可分别覆盖 |
 | `flow_url` | 停流检查服务的 HTTP `/read` 地址，默认 `http://127.0.0.1:8446/read`，与手机液量 8444 不同。总控在带预倾交接前用它新开一次观测窗口确认 no_flow |
 | `status_interval_s` | 终端与日志的状态采样间隔，示例为 1 秒。读取后台缓存，不增加 SDK 请求 |
-| `settle_s`、`max_attempts` | 回正后等待读数的秒数和最多倾倒次数 |
+| `settle_s`、`max_attempts` | 正式脉冲返回后等待读数的秒数和总次数预算（含试流）。示例为 2 秒、40 次。已有本地配置中的较低预算仍生效 |
 | `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
 | `supervision` | 心跳、租约、后台采样和通信时限，见 [SupervisionLimits](../robot/supervision.py) |
 | `adapter` | 关节和夹爪范围、测量容差与已知良性告警，见 [AdapterLimits](../robot/x1_offline.py) |
@@ -111,20 +111,34 @@ def build_bindings(task, progress):
 - 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、桌面支撑和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和停流检查仍然生效。
 - 实验 `--scenario experiment`（默认）使用 `AutomaticConfirmation`（`automatic`），由 GPT 复核抓放检查点。`--interactive` 只控制任务暂停后的交互。
 
-**共享会话与独立入口**　两者共用 `run_pick`、`live_round_trip.run` 的去程和返程、`live_pivot.align_prepared` 和 `run_place`。总控提供当前阶段的设备接口和持瓶记录。使用 `build_pulses` 时可选填 `--position`，由抓瓶模块在开爪前核对首帧识别的瓶位。不填时自动识别。正式测试的抓放确认策略与五步脚本一致，倾倒策略和停流确认仍按共享会话配置执行。
+**共享会话与独立入口**　两者共用 `run_pick`、`live_round_trip.run` 的去程和返程、`live_pivot.align_prepared` 和 `run_place`。总控提供当前阶段的设备接口和持瓶记录。使用 `build_pulses` 时可选填 `--position`，由抓瓶模块在开爪前核对首帧识别的瓶位。不填时自动识别。正式测试的抓放确认策略与五步脚本一致。默认视觉装配还与脚本共用液量试流和补倒策略，保留共享会话的停流确认。
 
 **准备位与交接**　总控沿用 `grab_and_move` 的双臂目标和 `verify_prepared` 到位检查。参考标定下摆姿后的瓶身倾角约为 22.56°。随后在 `grasp` 阶段运行一次粗调，只允许持瓶臂调整。粗调可按组员算法多轮采图、移动和复核。收到 `j6_ready` 后，交接使用最后一次拟合的瓶轴、瓶口、筒口和实测关节，并与 SDK 反馈比对。`ready.preparation.tilt_deg` 和 `before_pour.angle_deg` 记录粗调后的实测倾角。进入 `pour` 时用同一份结果和预览绑定 J6，无需再次请求模型。
 
-**倾倒与回正**　粗调参考位的瓶身倾角须低于 `J6_POUR_TILT_DEG`（当前为 65°）。该值用于预测瓶口位置，表示瓶轴与竖直向上的夹角。现场观察到实际起流角大于 65°，预检只覆盖到 65° 的几何路径。脉冲结束后回到粗调参考位，`J6Hold` 复查六关节与夹爪开度。总控确认停流、持瓶和停稳后带预倾从 `pour` 交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停仍按实测瓶轴复核直立，容差 0.5°。
+**倾倒与回正**　粗调参考位的瓶身倾角须低于 `J6_POUR_TILT_DEG`（当前为 65°）。该值用于预测瓶口位置，表示瓶轴与竖直向上的夹角。实际起流可能晚于预测。共享倾倒按下述 J6 运动范围执行。脉冲结束后回到粗调参考位，`J6Hold` 复查六关节与夹爪开度。总控确认停流、持瓶和停稳后带预倾从 `pour` 交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停仍按实测瓶轴复核直立，容差 0.5°。
 
 使用带抓放和粗调依赖的 Python 环境运行以下离线检查。第一条加载仓库标定和运动学，检查参考姿态。第二条使用假设备、合成图像与模型回复。整轮测试使用仓库中的准备位关节目标和瓶身标定，模拟转运、倾倒和交接动作，并覆盖停流未确认时禁止交接返程。视觉测试需要 Python 3.11+、Pillow、NumPy、SciPy 和 OpenCV。
 
 ```bash
 python -m controller.x1_site
-python -m unittest -v controller.tests.test_vision
+python -m unittest -v controller.tests.test_vision pouring.tests.test_round_trip_policy pouring.tests.test_j6_executor
 ```
 
-现场配置中的 `site_module` 可填写 `controller.examples.site_pour`，该入口已接入[持瓶臂 J6 策略](../pouring/site_pour.py)。默认要求有效液量基线，按绝对瓶身倾角 28° 至 35° 试流，步长 1°；此范围不保证起流。每个脉冲只回粗调参考位，停流确认和撤离由总控负责。自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
+**液量策略**　现场配置中的 `site_module` 可填写 `controller.examples.site_pour` 或 `pouring.site_pour`。默认视觉装配和五步脚本第三步共用 [倾倒参数](../pouring/round_trip.args) 与 [策略构造函数](../pouring/volume_policy.py)。参数文件只写以空白分隔的选项和值。单独调用 `pouring.live_cli` 时仍可自行指定参数。
+
+- 现场先确认量筒已清空。试流基线未知或仍为零时，`below_range` 和 `unreadable` 且原因为 `meniscus_not_visible` 的读数按 0 mL 处理。断连、超时和其他不可读原因不会转成零。
+- 持瓶臂从粗调后的 J6 角出发，左臂正转、右臂负转。试流从相对 36° 开始，每次加 1°，最多 8 次。每次保持 0.5 秒，返回后静置 2 秒。相对初始读数增加至少 0.5 mL 即判定起流。
+- 正式倾倒按剩余液量选择档位。脉冲后允许读数回退，按历史较高值估算剩余量。增量不超过 0.1 mL 时下一次增加 1°。试流和正式倾倒共用总次数预算，默认 40 次。`--check-bindings` 输出生效的策略参数，现场配置可缩短总次数或调整正式倾倒后的静置时间。
+
+**对准点与运动范围**　`preview.pour_tilt_deg` 是对准瓶口时使用的瓶身绝对倾角 65°。`preview.end_j6_deg` 表示该预测点对应的关节角。默认共享倾倒还会单独计算 `sweep.end_j6_deg`，即从本次实测粗调位沿倾倒方向可连续到达的最远关节角。策略上限为 J6 相对转角 55°。
+
+- 粗调已经检查过到预测点的路径。若策略需要更大转角，使用同一次拟合的瓶身、筒口和机械臂模型，按至多 0.5° 的间隔继续检查直到策略上限。保持 J1～J5 固定，沿用组员的关节限位、机身和量筒净空检查。整个过程不再请求视觉模型，也不会发出运动指令。
+- 若后段有障碍，保留首个障碍之前连续通过检查的范围。`j6_sweep` 记录预计出液相对转角 `onset_delta_deg`、可用相对转角 `available_delta_deg` 和受限原因。仅在请求越界时报告 `tilt_outside_j6_sweep`，不截断或下发这次动作。暂停后重新粗调时重新计算范围。
+- 离线示例中，参考姿态下从瓶身约 22.56° 倾至 65° 对应 J6 转动约 43.22°。模拟筒口在预计出液点正下方 90 mm 时，两臂均可通过 55° 的路径检查。间距改为 40 mm 时，53° 处出现净空不足。实际可用转角依赖本次抓取和筒口位置。通过几何检查不能证明液流落在量筒内。
+
+共享会话按目标转角除以 3 秒设置去程、回程速度。独立入口通过 SDK 分步发送轨迹，两者实际运动时间和速度曲线可能不同。共享会话仍用 8446 复核停流，归位阶段负责撤离和回正。
+
+自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
 
 ```python
 from controller.x1_site import Pulses
@@ -138,7 +152,7 @@ def build_pulses(task):
     )
 ```
 
-`planner`、`probe`、`search` 分别使用 `FixedStartAnglePlanner`、`PourProfile`、`VolumeAngleSearchConfig`。可选的 `verified_warnings` 默认为空，只能明确列出现场已核实且在配置中登记的常驻误报。需设置 `OPENAI_MODEL` 和 `OPENAI_API_KEY`，核对 `runtime.calibration_id` 与公共标定编号一致。视觉位姿动作走控制台逆解，J6 走关节接口，此装配禁用额外的笛卡尔轨迹执行。
+`planner`、`probe`、`search` 分别使用 `FixedStartAnglePlanner`、`PourProfile`、`VolumeAngleSearchConfig`。可选的 `policy` 提供倾倒模块的 `AdaptivePourConfig`，省略时沿用原总控配置。按 J6 相对转角工作的现场模块设置 `relative_j6=True`，装配会按规划器的最大转角计算运动范围。可选的 `verified_warnings` 默认为空，只能明确列出现场已核实且在配置中登记的常驻误报。需设置 `OPENAI_MODEL` 和 `OPENAI_API_KEY`，核对 `runtime.calibration_id` 与公共标定编号一致。视觉位姿动作走控制台逆解，J6 走关节接口，此装配禁用额外的笛卡尔轨迹执行。
 
 配置完成后可用以下命令加载工厂。它会执行可信本地模块的 Python 代码，工厂必须只负责装配。总控不会开始机器人会话、请求模型或读取液量。
 
@@ -152,7 +166,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 | `pick(devices, color)` | 抓取阶段调用 `run_pick`，返回带当前会话和首帧瓶位的同侧 `HeldBottle`。总控校验后执行移动准备、去程、移动结束和倒液摆姿，等待双臂任务分别成功。 |
 | `observe_hold(devices, held)` | 摆姿后调用 `Vision.align_and_observe` 完成粗调，返回包含 `chassis_base_link` 下瓶口、筒口及粗调结果的 `HoldReport`。 |
 | `approach(devices, ready)` | 视觉往返仅在暂停恢复后仍需加液时，用新的持瓶臂授权重新粗调。 |
-| `bind_pulses(devices, ready, approach, wrist)` | 初次绑定直接使用交接中的 `ready.preparation.approach`。总控用粗调结果和 `RuntimeJ6Adapter` 构造带预览限位的 `J6Controller`。现场直接返回绑定同一个 `ready` 的 `PourExecutor`，负责把策略角度和速度转换为可执行动作、等待 Future 和复核反馈。 |
+| `bind_pulses(devices, ready, approach, wrist)` | 初次绑定直接使用交接中的 `ready.preparation.approach`。总控用粗调结果和 `RuntimeJ6Adapter` 构造使用本次运动范围的 `J6Controller`。现场直接返回绑定同一个 `ready` 的 `PourExecutor`，负责把策略角度和速度转换为可执行动作、等待 Future 和复核反馈。 |
 | `confirm_no_flow()` | 仅初始交接带预倾时调用。总控在倾倒模块返回后新开一次停流观测窗口，只有返回 `True`（no_flow）才从 `pour` 交给 `reset`；未知或仍有流一律停止，不可用达到目标、回到粗调角或历史缓存代替。 |
 | `place(devices, held)` | 归位流程用归位阶段的新授权完成撤离、回正、回程和移动结束，总控再把同一份抓取记录传给 `run_place`。放置、撤离和释放核验均完成后返回。 |
 

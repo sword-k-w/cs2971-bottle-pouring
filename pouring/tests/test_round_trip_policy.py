@@ -1,0 +1,125 @@
+"""Replay the launcher's actual third command and the shared site without devices."""
+
+import os
+import shlex
+import subprocess
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from controller.live_runner import LiveConfig
+from controller.types import MotionResult, PourState, Task, VolumeReading
+from pouring import live_cli
+from pouring.integration import AdaptivePourConfig
+from pouring.site_pour import build_pulses
+from pouring.volume_policy import VolumePlan
+
+ROOT = Path(__file__).resolve().parents[2]
+TASK = Task("red", 40.)
+EMPTY = VolumeReading("below_range")
+HIDDEN = VolumeReading("unreadable", reason="meniscus_not_visible")
+
+
+class RoundTripPolicyTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        preview = subprocess.check_output(
+            ["bash", "scripts/live-round-trip"], cwd=ROOT, text=True,
+            env={"PATH": os.defpath, "POSITION": "left_near", "COLOR": TASK.color},
+        )
+        command = next(line for line in preview.splitlines() if " -m pouring.live_cli " in line)
+        cls.argv = shlex.split(command)[4:]  # python -B -m pouring.live_cli ...
+
+    def shared(self, *, max_attempts=None, settle_s=2.):
+        site = LiveConfig.load(ROOT / "controller/live.example.json")
+        config = AdaptivePourConfig(max_attempts=site.max_attempts if max_attempts is None else max_attempts,
+                                    retry_read_errors=False, settle_s=settle_s)
+        return build_pulses(TASK).make_pour(config, Mock(), setup=Mock()).policy
+
+    def replay(self, samples, *, standalone):
+        actions = []
+        ready = live_cli._ready("left", TASK.color)
+        executor = Mock(ready=ready, stopped=False)
+        home = PourState(0., True, True, True)
+        executor.get_state.return_value = home
+
+        def tilt(angle, speed):
+            actions.append(("tilt", angle, speed))
+            return MotionResult(True, PourState(angle, False, True, True))
+
+        def back():
+            actions.append(("return",))
+            return MotionResult(True, home)
+
+        def wait(seconds):
+            actions.append(("wait", seconds))
+
+        def read():
+            actions.append(("read",))
+            sample = next(values)
+            return sample if isinstance(sample, VolumeReading) else VolumeReading("ok", sample)
+
+        executor.tilt_to.side_effect = tilt
+        executor.return_upright.side_effect = back
+        values = iter(samples)
+        reader = Mock()
+        reader.read.side_effect = read
+        if standalone:
+            build = VolumePlan.build
+            with patch.object(live_cli, "_confirm") as confirm, \
+                    patch.object(live_cli, "connect_x2robot"), patch.object(live_cli, "X2JointPourer"), \
+                    patch.object(live_cli, "X2PourExecutor", return_value=executor), \
+                    patch.object(live_cli, "_ready", return_value=ready), \
+                    patch.object(live_cli, "VolumeHttpClient", return_value=reader), \
+                    patch.object(live_cli, "_save") as save, redirect_stdout(StringIO()), \
+                    patch.object(VolumePlan, "build", lambda plan, progress: build(plan, progress, sleep_fn=wait)):
+                live_cli.main(self.argv)
+            confirm.assert_called_once_with("MOVE")
+            report = save.call_args.args[1]
+        else:
+            policy = self.shared()
+            policy.sleep = policy.onset_searcher.sleep = wait
+            report = vars(policy.run(TASK, ready, executor, reader))
+        executor.stop.assert_not_called()
+        return actions, report
+
+    def compare(self, samples):
+        actual = self.replay(samples, standalone=False)
+        self.assertEqual(actual, self.replay(samples, standalone=True))
+        return actual
+
+    def test_empty_baseline_and_eight_probes(self):
+        actions, report = self.compare([EMPTY] * 9)
+        self.assertEqual(report["attempts"], 8)
+        self.assertEqual(report["issue"], "goal_unreached")
+        expected = [("read",)]
+        for angle in range(36, 44):
+            expected.extend([("tilt", angle, angle / 3), ("wait", .5), ("return",), ("wait", 2), ("read",)])
+        self.assertEqual(actions, expected)
+
+    def test_onset_levels_regression_and_retry(self):
+        error = VolumeReading("error", reason="read_timeout")
+        actions, report = self.compare([HIDDEN, EMPTY, 5, 5, 4.9, 5.05, 33, error, 39, 40])
+        self.assertTrue(report["success"])
+        self.assertEqual([a[1] for a in actions if a[0] == "tilt"], [36, 37, 39, 40, 41, 38, 37])
+        self.assertEqual([a[1] for a in actions if a[0] == "wait" and a[1] < 2],
+                         [.5, .5, .8, .8, .8, .4, .2])
+
+    def test_unrelated_unreadable_never_becomes_empty(self):
+        actions, report = self.compare([VolumeReading("unreadable", reason="blur")] * 3)
+        self.assertEqual(report["attempts"], 0)
+        self.assertEqual(actions, [("read",), ("wait", .5), ("read",), ("wait", .5), ("read",)])
+
+    def test_site_defaults_and_explicit_local_budget(self):
+        policy = self.shared()
+        self.assertEqual(policy.config.max_attempts, 40)
+        self.assertEqual(policy.config.max_angle_deg, 55.)
+        self.assertTrue(policy.config.retry_read_errors)
+        self.assertTrue(policy.config.tolerate_pulse_regression)
+        local = self.shared(max_attempts=3, settle_s=4.)
+        self.assertEqual(local.config.max_attempts, 3)
+        self.assertEqual(local.onset_searcher.config.max_attempts, 3)
+        self.assertEqual(local.config.settle_s, 4.)
+        self.assertEqual(local.onset_searcher.config.settle_s, 2.)
