@@ -3,9 +3,10 @@
 set -euo pipefail
 
 usage() {
-    echo '用法: COLOR=red POSITION=left_near ./scripts/live-round-trip [--execute]'
+    echo '用法: COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip [--execute]'
     echo '默认只预览。COLOR 默认 red，可选 red、green、blue、yellow。'
     echo 'POSITION 为抓取前的原瓶位，可选 left_near、left_far、right_near、right_far。'
+    echo 'TARGET_ML 为目标液量，默认 40，可选 5 至 50 mL。'
     echo 'ROBOT_IP 和 VOLUME_URL 可覆盖机器人地址与液量读数服务地址。'
 }
 
@@ -22,6 +23,7 @@ root=$PWD
 robot_ip=${ROBOT_IP:-192.168.31.125}
 color=${COLOR:-red}
 position=${POSITION:-}
+target_ml=${TARGET_ML-40}
 export VOLUME_URL="${VOLUME_URL:-http://192.168.31.166:8444/read}"
 case "$color" in
     red|green|blue|yellow) ;;
@@ -31,6 +33,10 @@ case "$position" in
     left_near|left_far|right_near|right_far) ;;
     *) usage >&2; exit 2 ;;
 esac
+if [[ ! "$target_ml" =~ ^(([5-9]|[1-4][0-9])([.][0-9]+)?|50([.]0+)?)$ ]]; then
+    echo 'TARGET_ML 必须是 5 至 50 之间的十进制数。' >&2
+    exit 2
+fi
 
 arm=${position%_*}
 direction=1
@@ -40,7 +46,7 @@ python="$root/.venv/bin/python"
 pour_python="$root/exp/.venv/bin/python"
 pour_args=(
     --server "$robot_ip:50051" --arm "$arm" --output "$root/pouring/data/pour-result.json"
-    pour --target-ml 40 --direction "$direction" --color "$color" --onset-mode volume --volume-url "$VOLUME_URL"
+    pour --target-ml "$target_ml" --direction "$direction" --color "$color" --onset-mode volume --volume-url "$VOLUME_URL"
     --start-angle 36 --angle-step 1 --max-angle 55
     --probe-hold 0.5 --probe-settle 2.0 --volume-delta-ml 0.5 --empty-baseline-zero
     --no-change-angle-step 1 --no-change-delta-ml 0.1 --max-attempts 8
@@ -60,7 +66,11 @@ run_step() {
     shift
     echo "[$label]"
     if (( execute )); then
-        "$@"
+        "$@" || {
+            local code=$?
+            echo "[$label] 执行失败，退出码 $code。已中止后续步骤，请现场核实设备和持瓶状态。" >&2
+            exit "$code"
+        }
     else
         printf '%q ' "$@"
         printf '\n'
@@ -71,7 +81,7 @@ run_step '1/5 抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outboun
     --server "$robot_ip:50051" --color "$color" --position "$position" --execute
 run_step '2/5 倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
     --server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free
-run_step '3/5 定量倾倒 40 mL' "$pour_python" -B -m pouring.live_cli "${pour_args[@]}"
+run_step "3/5 定量倾倒 $target_ml mL" "$pour_python" -B -m pouring.live_cli "${pour_args[@]}"
 run_step '4/5 持瓶返程' "$python" -B -m grab_and_move.test.live_trip return \
     --server "$robot_ip:50051" --arm "$arm" --execute
 run_step '5/5 原位放瓶' "$python" -B -m grab_and_move.test.live_place \

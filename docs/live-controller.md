@@ -1,6 +1,30 @@
 # X1 真机总控入口
 
-`python -m controller.run` 默认使用模拟设备。显式选择 `--mode live` 后，入口使用公共 `X1Runtime`、现场业务模块和 HTTP 液量读数。每次调用只执行一项任务。视觉抓放、持瓶观测和粗调已在假设备上联调。总控接受现有双臂倾倒准备位。倾倒的角度转换仍待真机接入。倾倒结束后回到粗调参考位，总控检查停流、持瓶和停稳后带预倾交给归位流程，由归位流程接手撤离、回正、返程和原位放瓶，倾倒模块不提供单独的 restore。
+`python -m controller.run` 默认使用模拟设备。真机联调可选 `--mode serial` 按组员的五条命令接力，或 `--mode live` 使用公共 `X1Runtime` 统一管理控制权。每次调用只执行一项任务。
+
+## 五步串行模式
+
+在仓库根目录预览。将瓶位换成抓取前的实际原瓶位。预览无需 SDK、模型凭据或现场配置。
+
+```bash
+python -m controller.run --mode serial --color red --target-ml 40 --position left_near
+```
+
+入口把任务参数交给 [live-round-trip](../scripts/live-round-trip)，由 Bash 依次运行下表中的原始程序。命令行的 `--robot-ip`（不带端口）和 `--volume-url` 优先于环境变量和[脚本默认地址](../README.md#五步串行总控)。本模式不读取 `live.local.json`。预览时请逐项核对地址、持瓶臂、颜色、瓶位和目标量。右侧镜像参考尚未真机验证。
+
+| 步骤 | 入口 | 交接行为 |
+| --- | --- | --- |
+| 抓瓶去程 | `grab_and_move.test.live_trip outbound` | 在首次开爪前核对指定瓶位，抓取并完成转运和摆姿 |
+| 视觉粗调 | `grab_and_move.test.live_pivot --approach-only` | 按原瓶位同侧臂粗调，总控不额外调用模型拟合瓶轴 |
+| 定量倾倒 | `pouring.live_cli pour` | 沿用脚本的相对 J6 转角、空筒基线和量筒增量试流策略，保留 `MOVE` 确认 |
+| 持瓶返程 | `grab_and_move.test.live_trip return` | 倾倒程序成功退出后由返程入口独立接管 |
+| 原位放瓶 | `grab_and_move.test.live_place` | 用原颜色和瓶位执行放瓶 |
+
+执行前核实两个 Python 环境、模型凭据、空筒、路径净空和急停值守。倾倒入口要求空瓶或封盖测试。满足现场条件后才可在预览命令末尾加 `--execute`。请勿与其他入口同时操作设备。
+
+串行模式保留各程序的设备检查、确认提示和原始输出。抓放和粗调沿用脚本的免确认策略。总控不另开共享租约，不做跨进程持瓶监测或 8446 停流复核。量筒读数无法确认停流或识别筒外出液。任一步非零退出都会中止后续步骤，保留退出码，禁止盲目重跑。请现场核实停稳、持瓶状态和控制权。重新启动会从第一步开始。
+
+记录沿用各程序的原生输出，倾倒结果写入 `pouring/data/pour-result.json`，再次写入会覆盖。串行模式不提供共享会话的 JSONL 日志、暂停恢复、场景切换或 `--check-bindings`。下文第 1 至 6 节介绍共享会话和模拟联调。
 
 ## 1. 离线检查
 
@@ -82,7 +106,7 @@ def build_bindings(task, progress):
 
 ### 现场往返装配
 
-[总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放确认策略由 `--scenario` 选择，启动和 `--check-bindings` 时都会显示。真机视觉规划会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶左臂做视觉调整，不能开闭爪或回零。暂停时仅从反馈复核持瓶与直立。
+[总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放确认策略由 `--scenario` 选择，启动和 `--check-bindings` 时都会显示。真机视觉规划会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶臂做视觉调整，不能开闭爪或回零。暂停时仅从反馈复核持瓶与直立。
 
 - 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、桌面支撑和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和停流检查仍然生效。
 - 实验 `--scenario experiment`（默认）使用 `AutomaticConfirmation`（`automatic`），由 GPT 复核抓放检查点。`--interactive` 只控制任务暂停后的交互。
