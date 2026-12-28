@@ -111,8 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--mode", choices=["mock", "live", "serial"], default="mock",
                         help="mock simulation, live shared session, or serial five-step launcher (preview by default)")
+    parser.add_argument("--position", choices=_POSITIONS,
+                        help="Original tray slot (required for serial, optional for live visual pick)")
     serial = parser.add_argument_group("serial mode")
-    serial.add_argument("--position", choices=_POSITIONS, help="Required original tray slot")
     serial.add_argument("--robot-ip", help="Override the launcher's ROBOT_IP (host without port)")
     serial.add_argument("--execute", action="store_true", help="Execute the five real robot steps")
     parser.add_argument("--config", type=Path, help="Local X1 site JSON for --mode live")
@@ -145,8 +146,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.round_trip and (args.mode != "mock" or args.gpt):
         parser.error("--round-trip requires mock mode without --gpt")
-    if args.mode != "serial" and (args.execute or args.position or args.robot_ip is not None):
-        parser.error("--execute, --position and --robot-ip require --mode serial")
+    if args.mode != "serial" and (args.execute or args.robot_ip is not None):
+        parser.error("--execute and --robot-ip require --mode serial")
+    if args.mode == "mock" and args.position:
+        parser.error("--position requires --mode live or serial")
     if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
         parser.error("--read-timeout-s requires --volume-url")
     reader = None
@@ -188,12 +191,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Missing site_module for FK, IK, grasp, hold and reset")
         if args.check_bindings:
             try:
-                check_bindings(config, task, scenario=args.scenario)
+                check_bindings(config, task, scenario=args.scenario, expected_position=args.position)
             except Exception as exc:  # noqa: BLE001 - report local factory failures without starting a session
                 parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
             print("现场模块装配通过，未启动机器人会话。")
             return 0
-        return run_live(config, task, reader, scenario=args.scenario,
+        return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
                         operator=_prompt if args.interactive else None,
                         path=args.log or Path("logs/live.jsonl"),
                         warn_s=args.warn_s, check_s=args.check_s)

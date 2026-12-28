@@ -1,6 +1,7 @@
 """托盘 1 → 托盘 2 → 托盘 1 空爪联测。仅摆出倒液姿态，不抓瓶、不倾倒。"""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import logging
@@ -126,34 +127,58 @@ def check_start(console, server, expected, *, auto_localize=False):
     print("连续 3 帧地图位姿符合本次路线起点要求。", flush=True)
 
 
-def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None):
+def _drive(console, server, step, auto_localize, drive_resume):
+    step.update(samples=[], stages=[], backend="sdk", server=server)
+    if drive_resume:
+        step.update(resume_stage=drive_resume.stage, resume_progress_m=drive_resume.progress_m)
+        live_compare.execute(console, server, step, resume=drive_resume, manual_resume=True)
+    else:
+        live_compare.execute(console, server, step, auto_localize=auto_localize)
+    if not step.get("stopped") or not step.get("released"):
+        raise RobotError("未确认底盘停稳与控制权释放")
+
+
+def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None,
+        route_session=None, carry=None, verified_warnings=None, progress=None):
+    """姿态任务用 console。共享会话可为停稳复核和行驶提供独立的底盘授权。"""
     if drive_resume and (steps != CARRY or held not in ("left", "right") or auto_localize):
         raise ValueError("断点恢复仅允许单爪持瓶去程底盘移动")
     offset = len(log["steps"])
-    for number, (action, label) in enumerate(steps, offset+1):
-        print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
-        step = dict(trial=action, start=monotonic(), ok=False)
-        log["steps"].append(step)
-        if action == "prepare":
-            prepare_move(console, held)
-            step["pose"] = check_pose(console, height=.50, targets=HOME_DEG, held=held)
-        elif action == "finish":
-            finish_move(console, held)
-            step["pose"] = check_pose(console, height=.40, held=held)
-        elif action == "pour_pose":
-            prepare_pour_pose(console, held, empty_grippers_confirmed=held is None, wait_for_success=True)
-            step["pose"] = check_pose(console, height=.40, targets=pour_targets(held), held=held)
-        else:
-            step.update(samples=[], stages=[], backend="sdk", server=server)
-            if drive_resume:
-                step.update(resume_stage=drive_resume.stage, resume_progress_m=drive_resume.progress_m)
-                live_compare.execute(console, server, step, resume=drive_resume, manual_resume=True)
+    with ExitStack() as reservations:
+        route = None
+        for number, (action, label) in enumerate(steps, offset+1):
+            # Keep the post-lift check and the following drive on one reservation.
+            pose_job = action in ("prepare", "finish", "pour_pose")
+            if pose_job:
+                reservations.close()
+                route = None
+            if progress is None:
+                print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
             else:
-                live_compare.execute(console, server, step, auto_localize=auto_localize)
-            if not step.get("stopped") or not step.get("released"):
-                raise RobotError("未确认底盘停稳与控制权释放")
-            step["pose"] = check_pose(console, height=.50, held=held)
-        step.update(ok=True, duration_s=monotonic() - step["start"])
+                progress(action)
+            step = {"trial": action, "start": monotonic(), "ok": False}
+            log["steps"].append(step)
+            targets = None
+            if action == "prepare":
+                prepare_move(console, held, carry=carry)
+                height, targets = .50, HOME_DEG
+            elif action == "finish":
+                finish_move(console, held, carry=carry)
+                height = .40
+            elif action == "pour_pose":
+                prepare_pour_pose(console, held, empty_grippers_confirmed=held is None,
+                                  wait_for_success=True, carry=carry)
+                height, targets = .40, pour_targets(held)
+            else:
+                height = .50
+
+            if route is None:
+                route = console if route_session is None else reservations.enter_context(route_session(action))
+            if not pose_job:
+                _drive(route, server, step, auto_localize, drive_resume)
+            step["pose"] = check_pose(route, height=height, targets=targets, held=held,
+                                      verified_warnings=verified_warnings)
+            step.update(ok=True, duration_s=monotonic() - step["start"])
 
 
 def main(argv=None):

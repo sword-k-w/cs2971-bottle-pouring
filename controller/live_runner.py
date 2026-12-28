@@ -138,7 +138,7 @@ class LiveConfig:
 
 
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
-              scenario: Scenario) -> LiveBindings:
+              scenario: Scenario, expected_position: str | None = None) -> LiveBindings:
     module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
@@ -147,18 +147,22 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         if hasattr(site, "build_bindings"):
             raise ValueError("Choose either build_pulses or build_bindings")
         from .x1_site import build_visual_bindings
-        return build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario)
+        return build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
+                                     expected_position=expected_position)
+    if expected_position is not None:
+        raise ValueError("--position requires a visual site with build_pulses")
     bindings = site.build_bindings(task, progress)
     if not isinstance(bindings, LiveBindings):
         raise TypeError("Expected build_bindings() to return LiveBindings")
     return bindings
 
 
-def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment") -> None:
+def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment",
+                   expected_position: str | None = None) -> None:
     """Load trusted factories without constructing any devices or clients."""
     from pouring.integration import AdaptivePourConfig
 
-    hooks = _bindings(config, task, print, scenario=scenario)
+    hooks = _bindings(config, task, print, scenario=scenario, expected_position=expected_position)
     if hooks.pour_factory:
         settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
                                       retry_read_errors=False)
@@ -167,7 +171,8 @@ def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "expe
 
 
 def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: Scenario,
-             operator: Operator | None, path: Path, warn_s: float, check_s: float) -> int:
+             operator: Operator | None, path: Path, warn_s: float, check_s: float,
+             expected_position: str | None = None) -> int:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as stream:
@@ -175,20 +180,22 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: 
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
                         site_module=config.site_module, verified_warnings=config.verified_warnings,
+                        expected_position=expected_position,
                         measured_only=True, settle_s=config.settle_s,
                         max_attempts=config.max_attempts, status_interval_s=config.status_interval_s,
                         supervision=asdict(config.supervision),
                         runtime=asdict(config.runtime), adapter=asdict(config.adapter))
             if output.write_error:
                 return 1
-            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s)
+            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s, expected_position)
     except OSError as exc:
         print(f"无法写入实验日志 {exc}", file=sys.stderr)
         return 1
 
 
 def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveOutput,
-             scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float) -> int:
+             scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float,
+             expected_position: str | None) -> int:
     log = TaskLog(on_event=output.event)
     runtime: X1Runtime | None = None
     result: TaskResult | None = None
@@ -202,7 +209,7 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
             log.progress(message)
 
     try:
-        hooks = _bindings(config, task, site_progress, scenario=scenario)
+        hooks = _bindings(config, task, site_progress, scenario=scenario, expected_position=expected_position)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,

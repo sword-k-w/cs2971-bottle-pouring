@@ -111,11 +111,11 @@ assert result.success and result.ready is not None
 | `robot.handoff_id` | 抓取适配器为本次交接生成的唯一编号，抓取后端无需填写。总控接受交接后，会话使用同一编号直至归位完成或停止 |
 | `robot.holding / base_stopped` | `context.scene.holding` 为真，`context.robot_status.motion` 下的 `is_moving` 和 `is_navigating` 均为假 |
 | `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 分别记录当前夹持是否稳定、瓶身是否竖直 |
-| `preparation` | 仅限 X1 视觉粗调交接。`measurements.preparation` 是同一次观测的 `J6Preparation`，包含观测编号、瓶身倾角（度）、左爪开度和左臂六关节读数（弧度） |
+| `preparation` | 仅限 X1 视觉粗调交接。`measurements.preparation` 使用 `J6Preparation` 的子类 `AlignedPreparation`，包含粗调结束时的观测编号、瓶身倾角（度）、持瓶爪开度和持瓶臂六关节读数（弧度）。`approach` 保存同一次粗调结果及 J6 预览 |
 
 若夹持中心位于瓶轴上，瓶口中心可估为 `p + (height_m - grasp_offset_m) * R.apply(axis_local)`。其中 `p, R` 是同帧实测关节和升降位置经 `pinch_pose` 计算出的指垫中心和姿态。偏心夹持或滑移会影响估计，无法核实时返回失败。
 
-[X1 视觉往返](live-controller.md#现场往返装配)允许左爪在已核实的双臂准备位交接，此时 `robot.upright` 可以为假。视觉适配器按实际瓶轴、瓶身各段和量筒口检查三维净空。普通交接仍要求直立。暂停复核仍要求实测直立；倾倒结束后总控确认停流，带预倾从 `pour` 交给 `reset`，撤离与回正由归位流程完成。
+[X1 视觉往返](live-controller.md#现场往返装配)在双臂摆姿和持瓶臂粗调完成后交接，此时 `robot.upright` 可以为假。视觉适配器按实际瓶轴、瓶身各段和量筒口检查三维净空。普通交接仍要求直立。暂停复核仍要求实测直立；倾倒结束后总控确认停流，带预倾从 `pour` 交给 `reset`，撤离与回正由归位流程完成。
 
 竖直悬停示例暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
 

@@ -148,7 +148,8 @@ class ReportPlacePlanner(ReportPlanner):
     tasks = TASKS
 
 
-def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check):
+def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check,
+              session=None, carry=None):
     target = original_target(held)
     references(cal, target)
     if confirmation is None:
@@ -156,8 +157,8 @@ def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), che
     elif isinstance(confirmation, ConfirmationFree):
         print("警告：free 跳过全部人工及 GPT 检查点确认，包括常驻误报、夹稳、瓶底支撑和松爪。"
               "仍执行 GPT 运动规划和本地反馈检查，请现场值守急停。", flush=True)
-    trial = LivePlace(http, cal, confirmation=confirmation)
-    with trial.session():
+    trial = LivePlace(http, cal, confirmation=confirmation, carry=carry)
+    with (trial.session() if session is None else session(trial)):
         place_bottle(trial, target, console=trial, planner=ReportPlacePlanner(planner), checker=checker)
 
 

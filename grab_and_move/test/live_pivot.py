@@ -276,6 +276,16 @@ DEFAULT_CAL = DEFAULT_CALIBRATION_DIR/"common.json"
 DEFAULT_REFERENCE = DEFAULT_CALIBRATION_DIR/"pour"
 
 
+def align_prepared(driver, planner, cal, *, side, approach_only):
+    """Use the same measured starting pose and alignment loop on either lease."""
+    verify_prepared(driver.anchor, side)
+    head = driver.anchor["readings"]["head"]
+    arm = ArmModel(vector(cal["neutral_origin_m"][side]), vector(cal["tcp_offset_m"][side]),
+                   cal["lift_m"], (head["pitch"], head["yaw"]), side)
+    driver.measure()
+    return align(driver, planner, arm, approach_only=approach_only), arm
+
+
 @contextmanager
 def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL,
               sdk_port=50051, side="left", approach_only=False, confirmation: ConfirmationPolicy = HumanConfirmation()):
@@ -296,12 +306,7 @@ def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration
         stub = sdk.LeftArmControllerStub if side == "left" else sdk.RightArmControllerStub
         with monitored(http, cal, stub(channel), sdk.JointPositions,
                        warnings=warnings, side=side) as driver:
-            verify_prepared(driver.anchor, side)
-            r = driver.anchor["readings"]["head"]
-            arm = ArmModel(vector(cal["neutral_origin_m"][side]), vector(cal["tcp_offset_m"][side]),
-                           cal["lift_m"], (r["pitch"], r["yaw"]), side)
-            driver.measure()
-            result = align(driver, planner, arm, approach_only=approach_only)
+            result, arm = align_prepared(driver, planner, cal, side=side, approach_only=approach_only)
             yield result if approach_only else TiltController(driver, arm, result)
 
 

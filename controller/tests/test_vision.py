@@ -1,10 +1,11 @@
 """Run the visual planners on synthetic images and a single fake X1 lease."""
 
+import json
 import os
 import sys
 import unittest
 from contextlib import redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 from importlib.util import find_spec
 from io import StringIO
 from unittest.mock import Mock, patch
@@ -73,6 +74,14 @@ class VisionTests(unittest.TestCase):
 
         self.client.chat.completions.create.side_effect = pick
 
+    def test_optional_slot_uses_the_standalone_check_before_opening(self):
+        self.configure_pick()  # The first observation identifies right_near.
+        vision = replace(self.vision, confirmation_free=True, expected_position="right_far")
+        with self.assertRaisesRegex(RobotError, "识别瓶位与指定原瓶位不一致"), self.runtime:
+            vision.pick(self.runtime.grasp(), "red")
+        self.assertEqual(self.client.chat.completions.create.call_count, 1)
+        self.assertFalse(self.http.calls)
+
     def test_pick_place_with_original_slot_and_one_lease(self):
         from grab_and_move.test import test_live_place
 
@@ -138,6 +147,92 @@ class VisionTests(unittest.TestCase):
             self.runtime.reset()
             self.runtime.finish()
 
+    def test_resume_with_another_pulse_refreshes_the_alignment(self):
+        from controller.adapters.approach import J6Setup
+        from controller.adapters.vision import AlignedPreparation
+
+        first, fresh = Mock(), Mock()
+        first.preview.problem = fresh.preview.problem = None
+        approach, bind = Mock(return_value=fresh), Mock()
+        setup = J6Setup(approach=approach, bind=bind)
+        with self.runtime, patch("controller.adapters.approach.J6Controller") as wrist:
+            arm = self.handoff()
+            ready = prepare_pour()[2]
+            robot = replace(ready.robot, mode="live", handoff_id="hold",
+                            session_id=arm.session_id, observation_id=arm.observation_id)
+            prep = AlignedPreparation(robot.observation_id, 0., .48, (0.,) * 6, first)
+            ready = replace(ready, robot=robot, preparation=prep)
+            setup(arm, ready)
+            self.assertIs(wrist.call_args.kwargs["approach"], first)
+            approach.assert_not_called()
+            self.runtime.pause()
+            resumed = self.runtime.resume()
+            setup(resumed, ready, resume=True)
+            approach.assert_called_once_with(resumed, ready)
+            self.assertIs(wrist.call_args.kwargs["approach"], fresh)
+            self.assertIs(bind.call_args.args[2], fresh)
+            self.runtime.reset()
+            self.runtime.finish()
+
+    def test_handoff_after_moving_uses_the_final_fit_and_joints(self):
+        from controller.x1_site import pinch_pose
+        from grab_and_move import HeldBottle
+        from grab_and_move.test import test_pivot as pivot
+
+        scene = self.prepared_scene()
+        start = scene.http.positions["left"]
+        goal = pivot.make_pose(pivot.np.array(start.position_m) + [.004, 0., 0.], pivot.rotation(start))
+        preview = pivot.preview_j6(pivot.ARM, pivot.BOTTLE, pivot.POUR_POSE_DEG["left"])
+        rim = pivot.np.array(preview.pour_lip_m) + [.004, 0., -.09]
+        stages = []
+
+        def respond(**request):
+            data = pivot.unpack(request)
+            stages.append(data["stage"])
+            self.fake.set_joints("left", tuple(scene.http.q.tolist()))
+            reply = scene.observation(data, rim=rim)
+            if data["stage"] == "approach":
+                if scene.http.pose_count == 0:
+                    reply.update(asdict(goal), action="move")
+                else:
+                    reply.update(data["current"]["left"], action="j6_ready")
+            return pivot.answer(reply)
+
+        self.client.chat.completions.create.side_effect = respond
+        self.fake.set_gripper("left", .48, 1)
+        runtime, _ = build(self.fake, pinch_pose=pinch_pose, adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526))
+        with runtime:
+            held = HeldBottle(runtime.session_id, "red", "left", None, .48)
+            report = self.vision.align_and_observe(runtime.grasp(), held)
+            measured = report["measurements"]
+            prep = measured["preparation"]
+            self.assertEqual(stages, ["grip", "approach", "approach"])
+            self.assertEqual(scene.http.pose_count, 1)
+            self.assertEqual(prep.approach.moves, 1)
+            json.dumps(asdict(prep), allow_nan=False)  # Live result logging includes the preview.
+            pivot.np.testing.assert_allclose(prep.joints_rad, scene.http.q)
+            mouth, _ = prep.approach.bottle.geometry(goal, pivot.ARM.tcp)
+            pivot.np.testing.assert_allclose(measured["mouth_xyz_m"], pivot.ARM.origin + mouth, atol=1e-6)
+            self.assertFalse(scene.http.commands)
+            runtime.handoff(arm="left", handoff_id="hold", observation_id=prep.observation_id)
+            runtime.reset()
+            runtime.finish()
+
+    def test_alignment_before_handoff_only_authorizes_holding_arm(self):
+        with self.runtime:
+            http = SharedVision(self.runtime.grasp(), "right")
+            with http.control():
+                with self.assertRaises(RobotError):
+                    http.console.pose("left", (0.,)*3, (0.,)*3)
+                with self.assertRaises(RobotError):
+                    http.console.grip("right", 0., .3)
+                with self.assertRaises(RobotError):
+                    http.joint_home("right")
+            self.assertFalse(self.http.calls)
+            self.handoff()
+            self.runtime.reset()
+            self.runtime.finish()
+
     def test_pour_grant_never_allows_other_arm_gripper_or_home(self):
         with self.runtime:
             old = SharedVision(self.runtime.grasp())
@@ -165,7 +260,7 @@ class VisionTests(unittest.TestCase):
         self.client.chat.completions.create.assert_not_called()
         self.assertFalse(self.http.calls)
 
-    def test_hold_report_is_fresh_in_chassis_frame_and_proposes_no_motion(self):
+    def test_hold_report_is_fresh_in_chassis_frame_when_already_aligned(self):
         from controller.adapters.vision import PausedHold
         from grab_and_move import HeldBottle
         from grab_and_move.test import test_pivot as pivot
@@ -176,20 +271,21 @@ class VisionTests(unittest.TestCase):
         scene = self.prepared_scene()
         self.fake.set_joints("left", tuple(scene.http.q.tolist()))
         self.fake.set_gripper("left", .48, 1)
-        rim = pivot.np.array([.5, -.15, -.1])
+        preview = pivot.preview_j6(pivot.ARM, pivot.BOTTLE, q)
+        rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
 
         def respond(**request):
             data = pivot.unpack(request)
             reply = scene.observation(data, rim=rim)
             if data["stage"] == "approach":
-                reply.update(data["current"]["left"], action="move")
+                reply.update(data["current"]["left"], action="j6_ready")
             return pivot.answer(reply)
 
         self.client.chat.completions.create.side_effect = respond
         with self.runtime:
             devices = self.runtime.grasp()
             held = HeldBottle(devices.session_id, "blue", "left", None, .48)
-            report = self.vision.observe_hold(devices, held)
+            report = self.vision.align_and_observe(devices, held)
             m = report["measurements"]
             self.assertTrue(m["upright"])
             self.assertEqual(devices.observation_id, m["observation_id"])
@@ -338,6 +434,7 @@ class VisionTests(unittest.TestCase):
         self.assertLess(preview.end_j6_deg, preview.start_j6_deg)
         rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
         routes = []
+        visual_stages = []
 
         def transport(devices, held, route, progress):
             routes.append((route, held))
@@ -372,14 +469,15 @@ class VisionTests(unittest.TestCase):
 
             def respond(**request):
                 data = pivot.unpack(request)
+                visual_stages.append(data["stage"])
                 self.assertEqual(data["frame"], "right_zero")
                 prompt = request["messages"][0]["content"]
                 self.assertIn("右臂持瓶", prompt)
                 self.assertIn("X 前 Y 左 Z 上", prompt)
                 self.assertIn("从右到左", prompt)
                 mouth, axis = bottle.geometry(scene.http.positions["right"], arm.tcp)
-                reply = dict(capture_seq=data["capture_seq"], action="observed", frame="right_zero",
-                             mouth_m=mouth.tolist(), axis=axis.tolist())
+                reply = {"capture_seq": data["capture_seq"], "action": "observed", "frame": "right_zero",
+                         "mouth_m": mouth.tolist(), "axis": axis.tolist()}
                 if data["stage"] == "approach":
                     self.assertIn("j6_preview", data)
                     reply.update(data["current"]["right"], action="j6_ready", rim_m=rim.tolist())
@@ -390,7 +488,13 @@ class VisionTests(unittest.TestCase):
         pulse = Mock()
 
         def bind(devices, ready, result, wrist):
+            from pouring.site_pour import bind_pulses
+
+            self.assertIs(result, ready.preparation.approach)
+            self.assertEqual(result.bottle.axis_local.tolist(), list(ready.bottle.axis_local))
             self.assertAlmostEqual(wrist.ready_deg, q[5])
+            # Exercise the actual site geometry and reference binding. Only pulses are simulated.
+            self.assertTrue(bind_pulses(devices, ready, result, wrist).get_state().upright)
             pulse.ready = ready
             state = PourState(0., True, True, True)
             pulse.get_state.return_value = state
@@ -426,6 +530,11 @@ class VisionTests(unittest.TestCase):
         self.assertAlmostEqual(result.before_pour.angle_deg, result.ready.preparation.tilt_deg)
         self.assertAlmostEqual(result.before_pour.angle_deg, 22.56, places=2)
         self.assertFalse(result.before_pour.upright)
+        self.assertEqual(visual_stages, ["grip", "approach"])
+        self.assertEqual(messages.count("approach"), 1)
+        self.assertIn("bind_j6", [event.progress for event in result.events])
+        self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
+                         [35., 40., 35.] if flow_ok else [35., 40.])
         confirm.assert_called_once_with()
         steps = [e.progress for e in result.events if e.progress]
         self.assertIn("checking_no_flow", steps)
@@ -543,28 +652,30 @@ class VisionTests(unittest.TestCase):
         self.client.chat.completions.create.side_effect = respond
         with self.assertRaisesRegex(RobotError, "净空不足"), self.runtime:
             devices = self.runtime.grasp()
-            self.vision.observe_hold(devices, HeldBottle(devices.session_id, "blue", "left", None, .48))
+            self.vision.align_and_observe(devices, HeldBottle(devices.session_id, "blue", "left", None, .48))
         self.assertEqual(self.runtime.phase, "stopped")
         self.assertFalse(scene.http.calls)
         self.assertFalse(scene.http.commands)
 
-    def test_inconsistent_axis_stops_without_sending_proposed_move(self):
+    def test_inconsistent_axis_blocks_handoff_after_alignment(self):
         from grab_and_move import HeldBottle
         from grab_and_move.test import test_pivot as pivot
 
         scene = self.prepared_scene()
+        preview = pivot.preview_j6(pivot.ARM, pivot.BOTTLE, pivot.POUR_POSE_DEG["left"])
+        rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
 
         def respond(**request):
             data = pivot.unpack(request)
-            reply = scene.observation(data, rim=pivot.np.array([.5, -.3, -.1]))
+            reply = scene.observation(data, rim=rim)
             if data["stage"] == "approach":
-                reply.update(data["current"]["left"], action="move")
+                reply.update(data["current"]["left"], action="j6_ready")
             return pivot.answer(reply)
 
         self.client.chat.completions.create.side_effect = respond
         with self.assertRaisesRegex(RobotError, "视觉瓶轴与交接反馈不一致"), self.runtime:
             devices = self.runtime.grasp()
-            self.vision.observe_hold(devices, HeldBottle(devices.session_id, "blue", "left", None, .48))
+            self.vision.align_and_observe(devices, HeldBottle(devices.session_id, "blue", "left", None, .48))
         self.assertEqual(self.runtime.phase, "stopped")
         self.assertFalse(self.runtime.stop_result.confirmed)
         self.assertFalse(scene.http.calls)
