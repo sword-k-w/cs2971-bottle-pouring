@@ -260,7 +260,8 @@ class X1VisionConsole(_ConsoleJobs):
     reservation owner may submit, and only the holding arm may approach.
     """
 
-    def __init__(self, devices: ArmRobot, *, timeout_s: float = 900.) -> None:
+    def __init__(self, devices: ArmRobot, *, timeout_s: float = 900.,
+                 approach_arm: Arm | None = None) -> None:
         if not isinstance(devices, _ArmRobot):
             raise RobotError("requires_x1_stage")
         device: Device | None = None
@@ -268,6 +269,12 @@ class X1VisionConsole(_ConsoleJobs):
             device = "left_arm" if devices._grant.arm == "left" else "right_arm"
         elif devices.phase not in ("grasp", "reset") or not isinstance(devices, _Robot):
             raise RobotError("invalid_vision_phase")
+        elif devices.phase == "grasp" and approach_arm is not None:
+            # The final alignment now precedes handoff. Keep the same single-arm
+            # reservation as a pour-stage alignment, without gripper access.
+            if approach_arm not in ("left", "right"):
+                raise RobotError("invalid_pose_side")
+            device = "left_arm" if approach_arm == "left" else "right_arm"
         super().__init__(devices, timeout_s=timeout_s, device=device)
         if not isinstance(self._connection, VisionConnection):
             raise RobotError("vision_console_unavailable")

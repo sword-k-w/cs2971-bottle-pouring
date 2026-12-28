@@ -2,11 +2,11 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from time import monotonic
 
-from grab_and_move import ConfirmationFree, finish_move, load_standard_route, prepare_move, prepare_pour_pose
+from grab_and_move import ConfirmationFree, load_standard_route
 from grab_and_move.console_feedback import CarryMonitor, holding_opening
-from grab_and_move.test import live_compare, live_pivot, live_round_trip as trip, live_trip
+from grab_and_move.test import live_pivot, live_trip
+from grab_and_move.test import live_round_trip as trip
 from grab_and_move.test.pick_console import PickHTTP
 from robot.errors import RobotError
 from robot.x1_route import X1Route
@@ -146,31 +146,20 @@ class VisualTravel:
                 trip.check_start(console, self.server, load_standard_route(route).start,
                                  auto_localize=True)
 
-        jobs = _PoseConsole(devices, self.server, held, self.carry)
-        progress("prepare_move")
-        prepare_move(jobs, held, carry=self.carry)
-        with self.checks(devices, held) as console:
-            trip.check_pose(console, held=held.arm, height=.50, targets=trip.HOME_DEG)
-            progress(route)
-            step = dict(trial=route, start=monotonic(), samples=[], stages=[], backend="sdk",
-                        server=self.server)
-            live_compare.execute(console, self.server, step, auto_localize=True)
-            if not step.get("stopped") or not step.get("released"):
-                raise RobotError("未确认底盘停稳与控制权释放")
-            trip.check_pose(console, held=held.arm, height=.50)
-
-        progress("finish_move")
-        finish_move(jobs, held, carry=self.carry)
-        with self.checks(devices, held) as console:
-            trip.check_pose(console, held=held.arm, height=.40)
-        if outbound:
-            progress("prepare_pour_pose")
-            prepare_pour_pose(jobs, held, wait_for_success=True, carry=self.carry)
+        @contextmanager
+        def route_session(action):
             with self.checks(devices, held) as console:
-                trip.check_pose(console, held=held.arm, height=.40, targets=trip.pour_targets(held),
-                                verified_warnings=self.vision.verified_warnings)
-                warnings = live_pivot.precheck(PickHTTP(self.server, console_port=self.console_port),
-                                               cal, prepared=True, side=held.arm, confirmation=ConfirmationFree(),
-                                               carry=self.carry)
-                if not warnings <= self.vision.verified_warnings:
-                    raise RobotError("未经核实的组件告警")
+                yield console
+                if action == "pour_pose":
+                    warnings = live_pivot.precheck(
+                        PickHTTP(self.server, console_port=self.console_port), cal, prepared=True,
+                        side=held.arm, confirmation=ConfirmationFree(), carry=self.carry,
+                    )
+                    if not warnings <= self.vision.verified_warnings:
+                        raise RobotError("未经核实的组件告警")
+
+        labels = {"prepare": "prepare_move", "finish": "finish_move", "pour_pose": "prepare_pour_pose"}
+        trip.run(_PoseConsole(devices, self.server, held, self.carry), self.server, {"steps": []},
+                 steps=trip.OUTBOUND if outbound else trip.RETURN, held=held.arm, auto_localize=True,
+                 route_session=route_session, carry=self.carry, verified_warnings=self.vision.verified_warnings,
+                 progress=lambda action: progress(labels.get(action, action)))

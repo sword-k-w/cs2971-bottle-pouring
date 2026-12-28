@@ -64,7 +64,7 @@ def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
 
 def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                           build_pulses: Callable[[Task], Pulses], *,
-                          scenario: Scenario = "experiment") -> LiveBindings:
+                          scenario: Scenario = "experiment", expected_position: str | None = None) -> LiveBindings:
     model = os.environ.get("OPENAI_MODEL", "").strip()
     if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
         raise ValueError("Missing OPENAI_MODEL or OPENAI_API_KEY")
@@ -78,25 +78,34 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
     # Adapter exceptions alone never authorize a visual motion.
     verified = plan.verified_warnings.union(config.verified_warnings)
     carry = CarryMonitor(None, progress)
-    vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test", carry=carry)
+    vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test",
+                    carry=carry, expected_position=expected_position)
     progress(f"scenario={scenario} 抓放确认模式={'free' if vision.confirmation_free else 'automatic'}")
+    if expected_position is not None:
+        progress(f"指定原瓶位 {expected_position}")
     calibration = check_preparation(vision, task.color, progress)
     if config.runtime.calibration_id != calibration:
         raise ValueError(f"calibration_id mismatch, expected {calibration}")
     client_factory = import_module("openai").OpenAI
 
-    def with_client(method):
+    def with_client(method, *, timeout=35.):
         def run(devices, arg):
-            with client_factory(timeout=35., max_retries=0) as client:
+            with client_factory(timeout=timeout, max_retries=0) as client:
                 return method(replace(vision, client=client), devices, arg)
         return run
 
     from .adapters.live_trip import VisualTravel
 
     travel = VisualTravel(config.server, config.console_port, vision, carry, progress)
-    trip = RoundTrip(with_client(Vision.pick), with_client(Vision.observe_hold),
+    align = with_client(Vision.align_and_observe, timeout=40.)
+
+    def align_for_handoff(devices, held):
+        progress("approach")
+        return align(devices, held)
+
+    trip = RoundTrip(with_client(Vision.pick), align_for_handoff,
                      with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
-    setup = J6Setup(with_client(Vision.approach), plan.bind, verified, carry=carry)
+    setup = J6Setup(with_client(Vision.approach, timeout=40.), plan.bind, verified, carry=carry)
 
     def make_pour(settings, report):
         return volume_pour(settings, report, prepare=setup, planner=plan.planner,

@@ -94,7 +94,7 @@ class RobotState:
 
 @dataclass(frozen=True)
 class J6Preparation:
-    """Feedback captured at the verified two-arm pose, before visual approach."""
+    """Feedback at handoff. The visual route captures it after J6 alignment."""
 
     observation_id: str
     tilt_deg: float

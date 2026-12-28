@@ -11,7 +11,7 @@ from .pick import PosePlanRejected
 from .pick_gpt import EndPose, RejectedPlan
 from .pick_motion import pose_error
 from .pivot import (ALIGNMENT_LIMITS, J6_POUR_TILT_DEG, MAX_REPLANS_PER_STAGE, PLAN_LIMITS,
-                    BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
+                    Bottle, BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
                     preview_j6, rotation, validate_motion, vector)
 
 
@@ -119,6 +119,7 @@ class ApproachResult:
     preview: J6Preview
     rim_m: tuple[float, float, float]
     joints_deg: tuple[float, ...]
+    bottle: Bottle  # Final fit used to compute this preview, in the gripper frame.
 
 
 def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:
@@ -180,7 +181,7 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                     if result.problem:
                         raise PosePlanRejected(f"J6 起点未通过，{result.problem}")
                     return ApproachResult(view.pose, bottle.angle(view.pose), moves, result,
-                                          tuple(observed.tolist()), tuple(view.active_joints))
+                                          tuple(observed.tolist()), tuple(view.active_joints), bottle)
                 planned = check_move(model, bottle, view, target, observed, limits, approach_only=approach_only)
                 if (distance+planned.pinch_m > limits.total_m+.00001
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):

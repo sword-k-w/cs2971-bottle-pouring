@@ -144,10 +144,19 @@ class LiveRunnerTests(unittest.TestCase):
     def test_visual_site_gets_test_scenario_for_preflight_and_live_run(self):
         self.load.return_value = SimpleNamespace(build_pulses=Mock())
         with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings) as assemble:
-            self.assertEqual(self.invoke("--scenario", "test", "--check-bindings"), 0)
+            self.assertEqual(self.invoke("--scenario", "test", "--position", "right_far", "--check-bindings"), 0)
             self.sdk.assert_not_called()
-            self.assertEqual(self.invoke("--scenario", "test"), 0, self.stdout.getvalue())
+            self.assertEqual(self.invoke("--scenario", "test", "--position", "right_far"), 0, self.stdout.getvalue())
         self.assertEqual([call.kwargs["scenario"] for call in assemble.call_args_list], ["test", "test"])
+        self.assertEqual([call.kwargs["expected_position"] for call in assemble.call_args_list],
+                         ["right_far", "right_far"])
+        self.assertEqual(self.rows()[0]["expected_position"], "right_far")
+
+    def test_custom_site_cannot_silently_ignore_a_requested_slot(self):
+        with self.assertRaises(SystemExit):
+            self.invoke("--position", "right_far", "--check-bindings")
+        self.assertIn("--position", self.stderr.getvalue())
+        self.sdk.assert_not_called()
 
     def test_invalid_settings_fail_before_site_import(self):
         for changes, extra in (

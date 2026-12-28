@@ -245,8 +245,8 @@ class ReportPlanner:
 
 
 def run_pick(http, color, cal, calibration_dir, planner, *, confirmation: ConfirmationPolicy | None,
-             checker=planner_check, resume=None, expected_position=None):
-    """执行单次抓瓶，退出抓瓶控制会话后向下一阶段交付实际持瓶结果。"""
+             checker=planner_check, resume=None, expected_position=None, session=None):
+    """执行单次抓瓶。宿主可传入 session(trial) 借用当前控制权和心跳。"""
     if confirmation is None:
         confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
     trial = LivePick(http, cal, resume=resume, confirmation=confirmation)
@@ -261,7 +261,7 @@ def run_pick(http, color, cal, calibration_dir, planner, *, confirmation: Confir
         print("警告：全部人工确认直接通过，包括常驻误报、移动、夹稳、松爪和重抓。", flush=True)
     elif isinstance(confirmation, AutomaticConfirmation):
         print("自动确认会额外调用同一 GPT 模型进行视觉判断，产生额外费用。", flush=True)
-    with trial.session():
+    with (trial.session() if session is None else session(trial)):
         return pick_bottle(trial, color, console=trial,
                            planner=ReportPlanner(planner, select_position=select_position,
                                                  confirmation=confirmation),

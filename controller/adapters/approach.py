@@ -25,7 +25,7 @@ from ..types import MotionResult, PourReady, PourResult, PourState, Task
 from ..validation import validate_binding, validate_hold
 from .console import RuntimeJ6Adapter
 from .stage import StageSession
-from .vision import J6Hold
+from .vision import AlignedPreparation, J6Hold
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
@@ -42,11 +42,15 @@ class J6Setup:
         if not callable(self.approach) or not callable(self.bind):
             raise TypeError("Missing J6 approach or executor binding")
 
-    def __call__(self, devices: ArmRobot, ready: PourReady) -> PourExecutor:
+    def __call__(self, devices: ArmRobot, ready: PourReady, *,
+                 resume: bool = False) -> PourExecutor:
         validate_binding(StageSession(devices), ready, "pour")
         if devices.mode != "live":
             raise ValueError("expected_live_hold")
-        result = self.approach(devices, ready)
+        if not resume and isinstance(ready.preparation, AlignedPreparation):
+            result = ready.preparation.approach
+        else:
+            result = self.approach(devices, ready)
         validate_binding(StageSession(devices), ready, "pour")
         if result is None or result.preview.problem:
             raise ValueError("invalid_j6_approach")
@@ -66,6 +70,7 @@ class _Cycle:
     outer: ArmRobotPourExecutor | J6Hold
     prepare: Prepare
     progress: Progress
+    resuming: bool = False
     prepared: PourExecutor | None = None
 
     @property
@@ -83,8 +88,13 @@ class _Cycle:
                 self.outer.verify_start()
             else:
                 validate_hold(self.outer.get_state())
-            self.progress("approach")
-            bound = self.prepare(self.outer.devices, self.ready)
+            if isinstance(self.prepare, J6Setup):
+                aligned = not self.resuming and isinstance(self.ready.preparation, AlignedPreparation)
+                self.progress("bind_j6" if aligned else "approach")
+                bound = self.prepare(self.outer.devices, self.ready, resume=self.resuming)
+            else:
+                self.progress("approach")
+                bound = self.prepare(self.outer.devices, self.ready)
             validate_binding(StageSession(self.outer.devices), self.ready, "pour")
             if bound.ready != self.ready:
                 raise ValueError("invalid_prepared_handoff")
@@ -133,7 +143,7 @@ class ApproachPour:
         if (not isinstance(executor, (ArmRobotPourExecutor, J6Hold)) or executor.ready != ready
                 or isinstance(executor, J6Hold) != (ready.preparation is not None)):
             raise ValueError("invalid_hold_monitor")
-        cycle = _Cycle(executor, self.prepare, self.progress)
+        cycle = _Cycle(executor, self.prepare, self.progress, resuming=previous is not None)
         if previous is None:
             # A pre-tilted handoff is not the policy's zero. Establish the
             # actual pulse reference before the searcher checks its baseline.
