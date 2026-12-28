@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from math import isfinite
 from pathlib import Path
@@ -17,6 +18,9 @@ from .monitor import monitor_progress
 from .records import result_record
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
 from .types import Color, PourResult, ReadingStatus, Scenario, Task
+
+_POSITIONS = ("left_near", "left_far", "right_near", "right_far")
+_SERIAL_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "live-round-trip"
 
 
 def _sample(text: str) -> dict[str, object]:
@@ -68,9 +72,49 @@ def _save(result: TaskResult, path: Path, volume_source: str, stop: StopResult |
         stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
 
 
+def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Task) -> int:
+    """Hand the terminal and exit status to the same launcher used by the team."""
+    from .validation import validate_initial_conditions
+
+    if not args.position:
+        parser.error("--mode serial requires --position")
+    if (args.config or args.check_config or args.check_bindings or args.gpt or args.readings
+            or args.interactive or args.scenario or args.log or args.read_timeout_s is not None
+            or args.warn_s is not None or args.check_s is not None):
+        parser.error("--mode serial accepts only --color, --target-ml, --position, "
+                     "--robot-ip, --volume-url and --execute")
+    try:
+        validate_initial_conditions(task, 0.0)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.robot_ip == "" or args.volume_url == "":
+        parser.error("Empty --robot-ip or --volume-url")
+
+    target = str(int(task.target_ml)) if task.target_ml.is_integer() else str(task.target_ml)
+    env = dict(os.environ, COLOR=task.color, POSITION=args.position, TARGET_ML=target)
+    if args.robot_ip is not None:
+        env["ROBOT_IP"] = args.robot_ip
+    if args.volume_url is not None:
+        env["VOLUME_URL"] = args.volume_url
+    command = [str(_SERIAL_SCRIPT)]
+    if args.execute:
+        command.append("--execute")
+    try:
+        # No parent X1 lease or Python signal handler while a stage is in control.
+        os.execve(_SERIAL_SCRIPT, command, env)
+    except OSError as exc:
+        print(f"无法启动五步联调脚本，{exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["mock", "live"], default="mock")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--mode", choices=["mock", "live", "serial"], default="mock",
+                        help="mock simulation, live shared session, or serial five-step launcher (preview by default)")
+    serial = parser.add_argument_group("serial mode")
+    serial.add_argument("--position", choices=_POSITIONS, help="Required original tray slot")
+    serial.add_argument("--robot-ip", help="Override the launcher's ROBOT_IP (host without port)")
+    serial.add_argument("--execute", action="store_true", help="Execute the five real robot steps")
     parser.add_argument("--config", type=Path, help="Local X1 site JSON for --mode live")
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--check-bindings", action="store_true",
@@ -80,13 +124,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpt", action="store_true",
                         help="Use paid Astra planning for staged mock grasp, transfer and reset")
     parser.add_argument("--round-trip", nargs="?", const="left_near",
-                        choices=("left_near", "left_far", "right_near", "right_far"),
+                        choices=_POSITIONS,
                         help="Rehearse both trips with volume onset search (default simulated slot: left_near)")
-    parser.add_argument("--scenario", choices=get_args(Scenario), default="experiment",
+    parser.add_argument("--scenario", choices=get_args(Scenario),
                         help="Live visual pick/place confirmation: experiment uses GPT, test skips checkpoints")
     parser.add_argument("--interactive", action="store_true", help="Prompt for operator decisions")
-    parser.add_argument("--warn-s", type=float, default=30, help="Idle warning threshold")
-    parser.add_argument("--check-s", type=float, default=60, help="Idle operator check threshold")
+    parser.add_argument("--warn-s", type=float, help="Idle warning threshold (default: 30)")
+    parser.add_argument("--check-s", type=float, help="Idle operator check threshold (default: 60)")
     parser.add_argument("--color", choices=get_args(Color), required=True)
     parser.add_argument("--target-ml", type=float, required=True, help="5 to 50 mL")
     source = parser.add_mutually_exclusive_group()
@@ -101,8 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.round_trip and (args.mode != "mock" or args.gpt):
         parser.error("--round-trip requires mock mode without --gpt")
-    if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
-        parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
+    if args.mode != "serial" and (args.execute or args.position or args.robot_ip is not None):
+        parser.error("--execute, --position and --robot-ip require --mode serial")
     if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
         parser.error("--read-timeout-s requires --volume-url")
     reader = None
@@ -113,6 +157,14 @@ def main(argv: list[str] | None = None) -> int:
             reader = HttpVolumeReader(args.volume_url, timeout_s=timeout)
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.mode == "serial":
+        return _serial(parser, args, task)
+    args.scenario = args.scenario or "experiment"
+    args.warn_s = 30 if args.warn_s is None else args.warn_s
+    args.check_s = 60 if args.check_s is None else args.check_s
+    if not 0 < args.warn_s < args.check_s or not isfinite(args.check_s):
+        parser.error("Expected finite thresholds with 0 < --warn-s < --check-s")
 
     if args.mode == "live":
         from .live_runner import LiveConfig, check_bindings, run_live

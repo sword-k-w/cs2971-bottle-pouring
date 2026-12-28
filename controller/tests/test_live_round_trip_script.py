@@ -1,10 +1,11 @@
 """Exercise the five-command launcher with isolated, recording Python stubs."""
 
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 
@@ -22,8 +23,50 @@ class LiveRoundTripScriptTests(TestCase):
     def run_script(self, *args, **env):
         return subprocess.run(
             ["bash", str(self.script), *args], cwd=self.root.parent,
-            env={"PATH": os.defpath, **env}, text=True, capture_output=True, timeout=10,
+            env={"PATH": os.defpath, **env}, text=True, capture_output=True, timeout=10, check=False,
         )
+
+    def run_controller(self, *args, **env):
+        # execve replaces the CLI process. Point it at the isolated script before
+        # parsing arguments, including in tests that intentionally pass --execute.
+        return subprocess.run(
+            [sys.executable, "-B", "-c",
+             ("import sys; from pathlib import Path; import controller.run as cli; "
+              "cli._SERIAL_SCRIPT = Path(sys.argv.pop(1)); sys.exit(cli.main())"),
+             str(self.script), "--mode", "serial", "--color", "green", *args],
+            cwd=Path(__file__).resolve().parents[2], env={"PATH": os.defpath, **env},
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+
+    def test_serial_matches_all_five_commands_for_every_slot(self):
+        url = "http://volume.local:8444/read?camera=1&sample=2"
+        for position, target in (("left_near", "5"), ("left_far", "32.5"),
+                                 ("right_near", "40"), ("right_far", "50")):
+            with self.subTest(position=position):
+                direct = self.run_script(POSITION=position, COLOR="green", TARGET_ML=target,
+                                         ROBOT_IP="robot.local", VOLUME_URL=url)
+                serial = self.run_controller("--position", position, "--target-ml", target,
+                                             "--robot-ip", "robot.local", "--volume-url", url,
+                                             POSITION="wrong", COLOR="red", TARGET_ML="11",
+                                             ROBOT_IP="wrong", VOLUME_URL="wrong")
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                self.assertEqual(serial.returncode, 0, serial.stderr)
+                self.assertEqual(serial.stdout, direct.stdout)
+                self.assertIn(f"--target-ml {target} ", serial.stdout)
+                self.assertIn("--direction -1 " if position.startswith("right") else "--direction 1 ",
+                              serial.stdout)
+
+    def test_serial_rejects_ambiguous_or_incompatible_requests(self):
+        for args in ((), ("--position", "unknown"), ("--position", "right_near", "--target-ml", "51"),
+                     ("--position", "left_far", "--config", "ignored.json"),
+                     ("--position", "left_far", "--readings", "40"),
+                     ("--position", "left_far", "--exec"),
+                     ("--position", "left_far", "--mode", "live", "--execute"),
+                     ("--mode", "mock", "--execute")):
+            with self.subTest(args=args):
+                result = self.run_controller("--target-ml", "40", *args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("[1/5", result.stdout)
 
     def test_preview_needs_no_venv_and_propagates_overrides(self):
         result = self.run_script(POSITION="right_far", COLOR="green", ROBOT_IP="robot.local",
@@ -36,6 +79,7 @@ class LiveRoundTripScriptTests(TestCase):
         for cmd in (commands[0], commands[2], commands[4]):
             self.assertEqual(cmd[cmd.index("--color") + 1], "green")
         pour = commands[2]
+        self.assertEqual(pour[pour.index("--target-ml") + 1], "40")
         self.assertEqual(pour[pour.index("--volume-url") + 1], "http://volume.local:8444/read")
         self.assertEqual(pour[pour.index("--onset-mode") + 1], "volume")
         for command in commands[1:4]:
@@ -48,6 +92,9 @@ class LiveRoundTripScriptTests(TestCase):
         for env in ({}, {"POSITION": "unknown"}, {"POSITION": "left_far", "COLOR": "purple"}):
             with self.subTest(env=env):
                 self.assertEqual(self.run_script("--execute", **env).returncode, 2)
+        for target in ("", "4.99", "50.01", "nan", "40 --execute"):
+            with self.subTest(target=target):
+                self.assertEqual(self.run_script(POSITION="left_far", TARGET_ML=target).returncode, 2)
 
     def test_execution_stops_on_first_failure(self):
         # Neither interpreter can import project modules or contact a device.
@@ -64,9 +111,16 @@ if [ "$3" = "$FAIL" ]; then exit 9; fi
                    "pouring.live_cli", "grab_and_move.test.live_trip", "grab_and_move.test.live_place"]
         calls = self.root / "calls"
         for fail, expected in (("pouring.live_cli", modules[:3]), ("", modules)):
-            with self.subTest(fail=fail):
-                calls.write_text("")
-                result = self.run_script("--execute", POSITION="left_near", OPENAI_MODEL="offline",
-                                         OPENAI_API_KEY="offline", FAIL=fail)
-                self.assertEqual(result.returncode, 9 if fail else 0, result.stderr)
-                self.assertEqual(calls.read_text().splitlines(), expected)
+            env = {"OPENAI_MODEL": "offline", "OPENAI_API_KEY": "offline", "FAIL": fail}
+            for serial in (False, True):
+                with self.subTest(fail=fail, serial=serial):
+                    calls.write_text("")
+                    if serial:
+                        result = self.run_controller("--execute", "--position", "left_near",
+                                                     "--target-ml", "40", **env)
+                    else:
+                        result = self.run_script("--execute", POSITION="left_near", **env)
+                    self.assertEqual(result.returncode, 9 if fail else 0, result.stderr)
+                    self.assertEqual(calls.read_text().splitlines(), expected)
+                    if fail:
+                        self.assertIn("[3/5 定量倾倒 40 mL]", result.stderr)

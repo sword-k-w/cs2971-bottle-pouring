@@ -45,20 +45,24 @@ python -m unittest discover -s controller/tests -v
 
 [WALL-OSS 公共工具](docs/wall-oss.md)支持只读采集、从本地观测请求云端预测和离线预览。运行 `python -m controller.wall_oss --help` 查看用法。左爪持瓶联调可参考[单步微调与试倒交接](docs/wall-oss-pour-handoff.md)。
 
-## 五步真机联调脚本
+## 五步串行总控
 
-在仓库根目录用 Bash 运行 [live-round-trip](scripts/live-round-trip)。默认只打印命令，不连接设备、请求模型或导入 SDK。
+在仓库根目录运行。以下两条命令调用同一份 [live-round-trip](scripts/live-round-trip)，任选一条即可。默认只打印五步命令，不连接设备、请求模型或导入 SDK。
 
 ```bash
-COLOR=red POSITION=right_far ./scripts/live-round-trip
+python -m controller.run --mode serial --color red --position left_near --target-ml 40
+COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip
 ```
 
-脚本依次执行抓瓶去程、视觉粗调、持瓶臂倾倒 40 mL、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出，后续返程和放瓶也会跳过。请勿与真机总控同时运行。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。
+脚本依次执行抓瓶去程、视觉粗调、持瓶臂定量倾倒、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出并报告步骤与退出码。请勿同时运行多个入口。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。共享会话模式仍用 `--mode live`，两种模式的检查和日志差异见[真机总控说明](docs/live-controller.md#五步串行模式)。
+
+串行总控必填 `--color`、`--position` 和 `--target-ml`。可选 `--robot-ip` 和 `--volume-url` 分别覆盖脚本环境变量 `ROBOT_IP` 和 `VOLUME_URL`。直接运行 Bash 脚本时使用下表中的环境变量。
 
 | 环境变量 | 用途与默认值 |
 | --- | --- |
 | `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于核对首帧瓶位、选择持瓶臂和放回原位。右侧全程由右手操作，暂用左侧镜像参考，尚未真机验证 |
 | `COLOR` | 默认 `red`，也可用 `green`、`blue`、`yellow`，抓、倒、放使用相同颜色 |
+| `TARGET_ML` | 默认 40，接受 5～50 mL，可带小数 |
 | `ROBOT_IP` | 默认 `192.168.31.125`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
 | `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |
 
