@@ -18,7 +18,10 @@ class LiveRoundTripScriptTests(TestCase):
         self.root = Path(tmp.name)
         self.script = self.root / "scripts/live-round-trip"
         self.script.parent.mkdir()
-        shutil.copy2(Path(__file__).resolve().parents[2] / "scripts/live-round-trip", self.script)
+        repo = Path(__file__).resolve().parents[2]
+        shutil.copy2(repo / "scripts/live-round-trip", self.script)
+        (self.root / "pouring").mkdir()
+        shutil.copy2(repo / "pouring/round_trip.args", self.root / "pouring")
 
     def run_script(self, *args, **env):
         return subprocess.run(

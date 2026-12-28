@@ -128,10 +128,10 @@ assert result.success and result.ready is not None
 倾倒动作、反馈和控制阶段的约定见[执行层接口](execution-handoff.md#执行层接口)。
 
 1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
-2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。倾倒模块的 `PourExecutor` 负责对准、轨迹设计和瓶口补偿，公共执行模块检查限速、夹持与净空。腕关节增量需要结合运动学换算。具体停留时间和允许范围待实测。
+2. 通用 `tilt_to` 请求相对于竖直参考的绝对倾角。X1 视觉往返的内层脉冲执行器使用粗调参考位起算的 J6 相对转角，0° 表示回到该参考位。两者均以朝量筒方向为正。倾倒模块的 `PourExecutor` 负责对准、轨迹设计和瓶口补偿，公共执行模块检查限速、夹持与净空。腕关节增量需要结合运动学换算。具体停留时间和允许范围待实测。
 3. 每段执行都读取 `MotionResult`。成功需提供实测 `state`，确认夹持稳定和底盘停稳。`return_upright()` 还需确认 `state.upright`。动作失败或反馈丢失时请求停止，禁止继续倾倒、盲目回正或自动松爪。`stop()` 仅请求停止，不能代替现场急停。
 4. 回正确认后按液面模块建议先静置约 2 s，再请求新读数。读数不足时由控制器决定是否继续，需限制轮数和等待时间。超过目标或量程后停止加液。
-5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。现行总控要求精确命中。停止加液余量与达标判据分别处理，真机阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
+5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认回到参考位。X1 带预倾交接另须复核停流。现行总控要求精确命中。停止加液余量与达标判据分别处理，真机阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
 
 ### 倾倒未成功时的处理
 
@@ -161,7 +161,7 @@ assert result.success and result.ready is not None
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
-[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。总控装配时设置 `retry_read_errors=False`，将 `error` 直接交给总控处理。独立使用 `AdaptivePourController` 时默认允许对 `error` 补读。
+[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。通用装配设置 `retry_read_errors=False`。X1 视觉往返按[五步脚本策略](live-controller.md#现场往返装配)处理空筒试流和有限补读，正式脉冲后允许读数回退。
 
 连接或读取超时返回 `error` 和 `read_timeout`，连接失败返回 `bridge_unavailable` 及异常类型。非 200 响应保留 HTTP 状态码和桥接服务返回的错误原因，例如 `http_503: USB disconnected`。非法读数返回 `invalid_read_response`。以上情况均保留 `volume_ml=None`。
 

@@ -6,7 +6,7 @@
   "flow_url": "http://127.0.0.1:8446/read",
   "read_timeout_s": 15,
   "settle_s": 2,
-  "max_attempts": 20,
+  "max_attempts": 40,
   "status_interval_s": 1,
   "runtime": {
     "calibration_id": "example-only",

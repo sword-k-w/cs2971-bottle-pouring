@@ -390,19 +390,19 @@ class VisionTests(unittest.TestCase):
 
     def visual_route(self, flow_ok, warnings=(), scenario="experiment"):
         from contextlib import nullcontext
+        from functools import partial
 
+        from controller.adapters.approach import volume_pour
         from controller.adapters.round_trip import RoundTrip
         from controller.examples.round_trip import samples
         from controller.examples.volume_example import DemoReader
         from controller.live_runner import LiveConfig
         from controller.tests.test_live_runner import EXAMPLE
         from controller.types import MotionResult, PourState, Task
-        from controller.x1_site import Pulses, build_visual_bindings
+        from controller.x1_site import build_visual_bindings
         from grab_and_move.test import test_live_place
         from grab_and_move.test import test_pivot as pivot
-        from pouring.controller import PourProfile
-        from pouring.integration import VolumeAngleSearchConfig
-        from pouring.source_level import FixedStartAnglePlanner
+        from pouring.site_pour import build_pulses
         from robot.errors import StopUnconfirmed
         from robot.supervision import SupervisionPolicy
 
@@ -493,6 +493,10 @@ class VisionTests(unittest.TestCase):
             self.assertIs(result, ready.preparation.approach)
             self.assertEqual(result.bottle.axis_local.tolist(), list(ready.bottle.axis_local))
             self.assertAlmostEqual(wrist.ready_deg, q[5])
+            self.assertEqual(result.preview.pour_tilt_deg, 65.)
+            self.assertAlmostEqual(result.sweep.end_j6_deg, q[5] - 55.)
+            self.assertIsNone(result.sweep.obstruction)
+            json.dumps(asdict(result), allow_nan=False)
             # Exercise the actual site geometry and reference binding. Only pulses are simulated.
             self.assertTrue(bind_pulses(devices, ready, result, wrist).get_state().upright)
             pulse.ready = ready
@@ -502,8 +506,8 @@ class VisionTests(unittest.TestCase):
             pulse.return_upright.return_value = MotionResult(True, state)
             return pulse
 
-        plan = Pulses(bind, FixedStartAnglePlanner(), PourProfile(20., 0., 1.),
-                      VolumeAngleSearchConfig(empty_baseline_zero=True, settle_s=0.))
+        plan = replace(build_pulses(task), bind=bind)
+        self.enterContext(patch("controller.x1_site.volume_pour", partial(volume_pour, sleep_fn=lambda _: None)))
         self.enterContext(patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"))
         load = self.enterContext(patch("controller.x1_site.import_module"))
         load.return_value.OpenAI.return_value = nullcontext(self.client)
@@ -532,6 +536,9 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(result.before_pour.upright)
         self.assertEqual(visual_stages, ["grip", "approach"])
         self.assertEqual(messages.count("approach"), 1)
+        self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
+        self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=55.00" in m
+                            for m in messages))
         self.assertIn("bind_j6", [event.progress for event in result.events])
         self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
                          [35., 40., 35.] if flow_ok else [35., 40.])
@@ -555,7 +562,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(routes[0][1].initial_detection.position, "right_near")
         self.assertTrue(place.moves)
         self.assertEqual(bool(place.checks), scenario == "experiment")
-        self.assertEqual(pulse.tilt_to.call_count, 2)
+        self.assertEqual([call.args for call in pulse.tilt_to.call_args_list], [(36., 12.), (38., 38 / 3)])
         self.assertEqual(self.fake.calls.count("acquire"), 1)
         self.assertEqual(self.fake.calls.count("release"), 1)
 
