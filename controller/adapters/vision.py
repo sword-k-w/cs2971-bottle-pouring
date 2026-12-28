@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import radians
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,7 +39,7 @@ from robot.x1_console import X1VisionConsole
 
 from ..interfaces import HoldReport
 from ..types import Color, J6Preparation, MotionResult, PourReady, PourState
-from ..validation import validate_binding, validate_hold, validate_start
+from ..validation import validate_binding, validate_stationary_hold
 from .stage import StageSession
 
 if TYPE_CHECKING:
@@ -291,41 +291,46 @@ def physical_hold(state, session_id, axis_local, arm) -> PourState:
 
 
 @dataclass
+class J6Reference:
+    """Keep the latest alignment across stage changes, without retaining device grants."""
+
+    joints_rad: tuple[float, ...] | None = None
+
+    def measure(self, devices: RobotView, ready: PourReady) -> PourState:
+        feedback = devices.get_state(timeout_s=1)
+        state = physical_hold(feedback, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
+        if ready.preparation is not None:
+            expected = self.joints_rad or ready.preparation.joints_rad
+            actual = feedback.arms[ready.arm].positions_rad
+            require(all(abs(a-b) <= radians(.5) for a, b in zip(actual, expected, strict=True)),
+                    "持瓶臂偏离粗调参考位")
+        return state
+
+
+@dataclass
 class J6Hold:
     """Read absolute tilt throughout the pour. Only the bound wrist may move."""
 
     devices: ArmRobot
     ready: PourReady
-
-    _reference: tuple[float, ...] | None = None
-
-    def capture_reference(self) -> None:
-        """Record the stationary pose after visual approach, before any pulse."""
-        state = self._feedback()
-        physical_hold(state, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
-        self._reference = tuple(state.arms[self.ready.arm].positions_rad)
-
-    def _feedback(self):
-        validate_binding(StageSession(self.devices), self.ready, "pour")
-        state = self.devices.get_state(timeout_s=1)
-        pose = self.ready.preparation
-        require(pose is not None and holding_opening(state.grippers[self.ready.arm].opening_rad, self.ready.arm),
-                "交接后持瓶爪开度异常")
-        if self._reference is not None:
-            require(max(abs(a-b) for a, b in zip(state.arms[self.ready.arm].positions_rad, self._reference, strict=True))
-                    <= radians(.5), "倾倒结束后未回到粗调起点")
-        return state
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def get_state(self) -> PourState:
-        return physical_hold(self._feedback(), self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        return self.reference.measure(self.devices, self.ready)
 
-    def verify_start(self) -> None:
-        state = self._feedback()
-        pose = self.ready.preparation
-        require(pose is not None and max(
-            abs(a-b) for a, b in zip(state.arms[self.ready.arm].positions_rad, pose.joints_rad, strict=True)
-        ) <= radians(.5), "倾倒前关节反馈变化")
-        validate_start(self.ready, physical_hold(state, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm))
+    def capture_reference(self) -> None:
+        """Only a new, verified alignment can replace the initial handoff pose."""
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        feedback = self.devices.get_state(timeout_s=1)
+        physical_hold(feedback, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
+        self.reference.joints_rad = tuple(feedback.arms[self.ready.arm].positions_rad)
+
+    def relative_state(self) -> PourState:
+        """The policy can reread at its verified zero before deciding to realign."""
+        state = self.get_state()
+        validate_stationary_hold(self.ready, state)
+        return PourState(0., True, state.grip_verified, state.base_stopped)
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         raise RobotError("j6_binding_required")
@@ -341,10 +346,8 @@ class J6Hold:
 class PausedHold:
     devices: RobotView
     ready: PourReady
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def get_state(self) -> PourState:
         validate_binding(StageSession(self.devices), self.ready, "paused")
-        state = physical_hold(self.devices.get_state(timeout_s=1), self.ready.robot.session_id,
-                              self.ready.bottle.axis_local, self.ready.arm)
-        validate_hold(state)
-        return state
+        return self.reference.measure(self.devices, self.ready)

@@ -6,13 +6,19 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from http.client import HTTPException
 from importlib import import_module
 from time import sleep
 from typing import TYPE_CHECKING
 
 from grab_and_move.console_feedback import CarryMonitor
 from pouring.controller import PourProfile
-from pouring.flow_alignment import FlowAlignmentConfig, FlowHttpClient, read_probe
+from pouring.flow_alignment import (
+    FlowAlignmentConfig,
+    FlowAlignmentError,
+    FlowHttpClient,
+    read_probe,
+)
 from pouring.integration import AdaptivePourConfig, VolumeAngleSearchConfig
 from pouring.source_level import FixedStartAnglePlanner
 from pouring_api import J6Controller
@@ -20,7 +26,7 @@ from robot.interfaces import ArmRobot
 
 from .adapters.approach import ApproachPour, J6Setup, volume_pour
 from .adapters.round_trip import Progress, RoundTrip
-from .adapters.vision import PausedHold, Vision
+from .adapters.vision import J6Reference, PausedHold, Vision
 from .interfaces import PourExecutor
 from .live_runner import LiveBindings, LiveConfig
 from .types import Color, PourReady, Scenario, Task
@@ -125,20 +131,37 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                      with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
     setup = J6Setup(with_client(Vision.approach, timeout=40.), plan.bind, verified, carry=carry)
 
-    flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
-    limits = FlowAlignmentConfig()
+    reference = J6Reference()
 
-    def confirm_no_flow() -> bool:
-        # /read buffers the last detected stream until a new probe starts.
-        # Open exactly one fresh window after the final pulse has returned.
-        flow.reset()
-        sleep(limits.settle_s)
-        return read_probe(flow, limits).outcome == "no_flow"
+    def make_pour(settings: AdaptivePourConfig, report: Progress) -> ApproachPour:
+        return replace(plan.make_pour(settings, report, setup=setup), reference=reference)
+
+    confirm = None
+    if config.flow_url is not None:
+        flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
+        confirm = partial(_confirm_no_flow, flow)
+    progress("停流复核=" + ("相机" if confirm else "未启用"))
 
     return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
-                                   trip=trip, hold_factory=PausedHold,
-                                   pour_factory=partial(plan.make_pour, setup=setup),
-                                   confirm_no_flow=confirm_no_flow, check_load=carry.supervise)
+                                   trip=trip, hold_factory=partial(PausedHold, reference=reference),
+                                   pour_factory=make_pour, confirm_no_flow=confirm, check_load=carry.supervise)
+
+
+def _confirm_no_flow(flow: FlowHttpClient) -> bool:
+    """Read one fresh window. Never retry the pulse or use a cached stream."""
+    limits = FlowAlignmentConfig()
+    try:
+        flow.reset()
+        sleep(limits.settle_s)
+        reading = read_probe(flow, limits)
+    except FlowAlignmentError as exc:
+        reason = "flow_service_unavailable" if isinstance(exc.__cause__, OSError) else "flow_reading_unreliable"
+        raise ValueError(f"{reason} {exc}") from exc
+    except (OSError, HTTPException) as exc:
+        raise ValueError(f"flow_service_unavailable {exc}") from exc
+    if reading.outcome == "flow":
+        raise ValueError("flow_detected")
+    return reading.outcome == "no_flow"
 
 
 if __name__ == "__main__":

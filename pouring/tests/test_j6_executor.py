@@ -280,7 +280,7 @@ class J6ExecutorTests(TestCase):
             prepare=lambda devices, ready: plan.bind(devices, ready, self.result, self.wrist),
             planner=plan.planner, probe=plan.probe, search=plan.search, sleep_fn=lambda _: None,
         )
-        with patch.object(monitor, "verify_start"), patch(
+        with patch(
             "controller.adapters.vision.physical_hold", return_value=PourState(20., False, True, True)
         ):
             result = policy.run(task, self.ready, monitor, reader)

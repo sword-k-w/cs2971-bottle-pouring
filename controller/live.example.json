@@ -3,7 +3,7 @@
   "console_port": 8088,
   "site_module": null,
   "volume_url": "http://127.0.0.1:8444/read",
-  "flow_url": "http://127.0.0.1:8446/read",
+  "flow_url": null,
   "read_timeout_s": 15,
   "settle_s": 2,
   "max_attempts": 40,

@@ -82,14 +82,53 @@ class LiveRunnerTests(unittest.TestCase):
     def test_flow_url_config_validation(self):
         from controller.live_runner import LiveConfig
 
-        self.assertEqual(LiveConfig.load(EXAMPLE).flow_url, "http://127.0.0.1:8446/read")
+        self.assertIsNone(LiveConfig.load(EXAMPLE).flow_url)
+        del self.config["flow_url"]
+        self.site.write_text(json.dumps(self.config))
+        self.assertIsNone(LiveConfig.load(self.site).flow_url)
+        self.config["flow_url"] = "http://127.0.0.1:8446/read"
+        self.site.write_text(json.dumps(self.config))
+        self.assertEqual(LiveConfig.load(self.site).flow_url, self.config["flow_url"])
         for bad in ("127.0.0.1:8446/read", "ftp://127.0.0.1:8446/read",
                     "http://127.0.0.1:0/read", "http://127.0.0.1:8446/volume",
-                    "http://127.0.0.1:8446/read?x=1", None, 42):
+                    "http://127.0.0.1:8446/read?x=1", "", 42):
             self.config["flow_url"] = bad
             self.site.write_text(json.dumps(self.config))
             with self.subTest(flow_url=bad), self.assertRaisesRegex(ValueError, "Invalid flow_url"):
                 LiveConfig.load(self.site)
+
+    @patch("controller.x1_site.sleep")
+    def test_optional_flow_check_distinguishes_service_and_observation_failures(self, wait):
+        from controller.x1_site import _confirm_no_flow
+        from pouring.flow_alignment import FlowReading
+
+        flow = Mock()
+        flow.reset.side_effect = ConnectionRefusedError("offline")
+        with self.assertRaisesRegex(ValueError, "flow_service_unavailable"):
+            _confirm_no_flow(flow)
+        flow.read.assert_not_called()
+        wait.assert_not_called()
+
+        flow.reset.side_effect = None
+        flow.read.side_effect = TimeoutError("camera")
+        with self.assertRaisesRegex(ValueError, "flow_service_unavailable"):
+            _confirm_no_flow(flow)
+        flow.read.side_effect = None
+        flow.read.return_value = FlowReading("unreadable", reason="occlusion")
+        with self.assertRaisesRegex(ValueError, "flow_reading_unreliable.*occlusion"):
+            _confirm_no_flow(flow)
+
+    @patch("controller.x1_site.sleep")
+    def test_optional_flow_rereads_use_one_window(self, wait):
+        from controller.x1_site import _confirm_no_flow
+        from pouring.flow_alignment import FlowReading
+
+        flow = Mock()
+        flow.read.side_effect = [FlowReading("ok", confidence=.1), FlowReading("ok", confidence=.9)]
+        self.assertTrue(_confirm_no_flow(flow))
+        flow.reset.assert_called_once_with()
+        wait.assert_called_once()
+        self.assertEqual(flow.read.call_count, 2)
 
     def test_verified_warnings_require_explicit_adapter_entries(self):
         from controller.live_runner import LiveConfig
