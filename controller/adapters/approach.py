@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from time import sleep
 from typing import TYPE_CHECKING
 
@@ -25,7 +25,7 @@ from ..types import MotionResult, PourReady, PourResult, PourState, Task
 from ..validation import validate_binding, validate_hold
 from .console import RuntimeJ6Adapter
 from .stage import StageSession
-from .vision import AlignedPreparation, J6Hold
+from .vision import AlignedPreparation, J6Hold, J6Reference
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
@@ -79,17 +79,20 @@ class _Cycle:
 
     def get_state(self) -> PourState:
         if self.prepared is None:
+            if isinstance(self.outer, J6Hold):
+                return self.outer.relative_state()
             return self.outer.get_state()
         return self.prepared.get_state()
 
     def bind(self) -> PourExecutor:
         if self.prepared is None:
-            if isinstance(self.outer, J6Hold):
-                self.outer.verify_start()
-            else:
-                validate_hold(self.outer.get_state())
+            # The initial handoff has just been measured by TaskController.
+            # After a reread, check again before granting a new approach.
+            if self.resuming or not isinstance(self.outer, J6Hold):
+                validate_hold(self.get_state())
+            aligned = (isinstance(self.prepare, J6Setup) and not self.resuming
+                       and isinstance(self.ready.preparation, AlignedPreparation))
             if isinstance(self.prepare, J6Setup):
-                aligned = not self.resuming and isinstance(self.ready.preparation, AlignedPreparation)
                 self.progress("bind_j6" if aligned else "approach")
                 bound = self.prepare(self.outer.devices, self.ready, resume=self.resuming)
             else:
@@ -99,7 +102,7 @@ class _Cycle:
             if bound.ready != self.ready:
                 raise ValueError("invalid_prepared_handoff")
             validate_hold(bound.get_state())
-            if isinstance(self.outer, J6Hold):
+            if isinstance(self.outer, J6Hold) and not aligned:
                 self.outer.capture_reference()
             self.prepared = bound
             self.progress("approach_verified")
@@ -125,6 +128,7 @@ class ApproachPour:
     policy: AdaptivePourController
     prepare: Prepare
     progress: Progress
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def __post_init__(self) -> None:
         if not callable(self.prepare) or not callable(self.progress):

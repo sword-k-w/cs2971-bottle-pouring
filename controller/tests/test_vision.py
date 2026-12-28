@@ -341,7 +341,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(self.runtime.phase, "stopped")
 
     def test_visual_route_from_team_pose(self):
-        self.visual_route(flow_ok=True)
+        self.visual_route(flow_ok=None)
 
     def test_visual_route_with_locally_verified_warnings(self):
         self.visual_route(flow_ok=True, warnings=("body", "left_gripper", "right_gripper"))
@@ -382,13 +382,49 @@ class VisionTests(unittest.TestCase):
                               warnings=("body", "left_gripper", "right_gripper"))
         review.assert_not_called()
 
-    def test_formal_route_still_requires_no_flow(self):
+    def test_formal_route_honors_opt_in_flow_check(self):
         self.visual_route(flow_ok=False, scenario="test")
 
     def test_visual_route_unverified_flow_blocks_return(self):
         self.visual_route(flow_ok=False)
 
-    def visual_route(self, flow_ok, warnings=(), scenario="experiment"):
+    def test_pretilted_resume_rereads_without_more_motion(self):
+        operator = Mock(side_effect=["check", "resume"])
+        result = self.visual_route(True, operator=operator, interrupt=True)
+        self.assertEqual(operator.call_count, 2)
+        self.assertEqual(result.pour.attempts, 2)
+        self.assertIn("hold_verified", [event.progress for event in result.events])
+
+    def test_pretilted_resume_realigns_only_when_more_liquid_needed(self):
+        result = self.visual_route(None, operator=lambda _: "resume", interrupt=True, top_up=True)
+        self.assertEqual(result.pour.attempts, 3)
+        self.assertEqual([e.progress for e in result.events].count("approach"), 1)
+
+    def test_drift_during_pause_blocks_resume(self):
+        def drift(_):
+            from math import radians
+
+            from grab_and_move.prepare_pour import RIGHT_POUR_POSE_DEG
+
+            q = list(map(radians, RIGHT_POUR_POSE_DEG["right"]))
+            q[0] += radians(1)
+            self.fake.set_joints("right", tuple(q))
+            return "resume"
+
+        self.visual_route(None, operator=drift, interrupt=True, error="持瓶臂偏离粗调参考位")
+
+    def test_pretilted_finish_checks_flow_from_pause(self):
+        result = self.visual_route(True, operator=lambda _: "finish", interrupt=True, early=True)
+        self.assertTrue(result.completed)
+        self.assertIsNone(result.pour.measured_ml)
+        self.assertEqual(result.pour.issue, "reading_unavailable")
+
+    def test_pretilted_read_error_retains_its_cause_in_formal_test(self):
+        result = self.visual_route(True, scenario="test", interrupt=True, error="phone_offline")
+        self.assertEqual(result.events[-1].state.value, "ABORTED")
+
+    def visual_route(self, flow_ok, warnings=(), scenario="experiment", *, operator=None,
+                     interrupt=False, early=False, error=None, top_up=False):
         from contextlib import nullcontext
         from functools import partial
 
@@ -490,7 +526,11 @@ class VisionTests(unittest.TestCase):
         def bind(devices, ready, result, wrist):
             from pouring.site_pour import bind_pulses
 
-            self.assertIs(result, ready.preparation.approach)
+            if pulse.tilt_to.called:
+                self.assertTrue(top_up)
+                self.assertIsNot(result, ready.preparation.approach)
+            else:
+                self.assertIs(result, ready.preparation.approach)
             self.assertEqual(result.bottle.axis_local.tolist(), list(ready.bottle.axis_local))
             self.assertAlmostEqual(wrist.ready_deg, q[5])
             self.assertEqual(result.preview.pour_tilt_deg, 65.)
@@ -513,58 +553,89 @@ class VisionTests(unittest.TestCase):
         load.return_value.OpenAI.return_value = nullcontext(self.client)
         self.enterContext(patch("controller.x1_site.RoundTrip",
                                 side_effect=lambda *args, **kw: RoundTrip(*args, transport=transport)))
+        from pouring.flow_alignment import FlowReading
+
         messages = []
+        flow = self.enterContext(patch("controller.x1_site.FlowHttpClient"))
+        self.enterContext(patch("controller.x1_site.sleep"))
+        if flow_ok is not None:
+            site = replace(site, flow_url="http://127.0.0.1:8446/read")
+            flow.return_value.read.return_value = FlowReading("ok", flow_detected=not flow_ok, confidence=1.)
         hooks = build_visual_bindings(site, task, messages.append, lambda task: plan, scenario=scenario)
-        confirm = Mock(return_value=flow_ok)
+        if flow_ok is None:
+            self.assertIsNone(hooks.confirm_no_flow)
+            flow.assert_not_called()
+        records = samples(task)
+        if interrupt:
+            records[-1:-1] = [{"status": "unreadable", "reason": "phone_offline"}] * 2
+        if top_up:
+            records.insert(-1, {"status": "ok", "volume_ml": 5.})
         runtime, controller = build(
-            self.fake, reader=DemoReader(samples(task)), pinch_pose=hooks.pinch_pose, ik=hooks.ik, scenario=scenario,
+            self.fake, reader=DemoReader(records), operator=operator, scenario=scenario,
+            pinch_pose=hooks.pinch_pose, ik=hooks.ik,
             adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526),
             grasp_factory=hooks.grasp_factory, reset_factory=hooks.reset_factory,
             hold_factory=hooks.hold_factory, pour_factory=hooks.pour_factory,
-            confirm_no_flow=confirm, policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
+            confirm_no_flow=hooks.confirm_no_flow,
+            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
         )
         # The fixture console does not confirm a stop left behind by a failed
         # pour handoff, so the session exit reports it instead.
-        exit_check = nullcontext() if flow_ok else self.assertRaises(StopUnconfirmed)
+        exit_check = nullcontext() if flow_ok is not False and not error else self.assertRaises(StopUnconfirmed)
         with exit_check, runtime:
             result = controller.run(task, initial_volume_ml=0.)
+        if error:
+            self.assertEqual(result.error, error)
+            flow.return_value.reset.assert_not_called()
+            self.assertEqual([route for route, _ in routes], ["to_tray_2"])
+            return result
+        if flow_ok is not False:
+            self.assertTrue(result.completed, result.error)
         self.assertIsNotNone(result.before_pour, result.error)
         self.assertEqual(sum("持物标志未知（UNKNOWN）" in msg for msg in messages), 1)
         self.assertFalse(result.ready.robot.upright)
         self.assertAlmostEqual(result.before_pour.angle_deg, result.ready.preparation.tilt_deg)
         self.assertAlmostEqual(result.before_pour.angle_deg, 22.56, places=2)
         self.assertFalse(result.before_pour.upright)
-        self.assertEqual(visual_stages, ["grip", "approach"])
+        self.assertEqual(visual_stages, ["grip", "approach"] * (2 if top_up else 1))
         self.assertEqual(messages.count("approach"), 1)
         self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
         self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=55.00" in m
                             for m in messages))
         self.assertIn("bind_j6", [event.progress for event in result.events])
         self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
-                         [35., 40., 35.] if flow_ok else [35., 40.])
-        confirm.assert_called_once_with()
+                         [35., 40.] + ([40.] if top_up else []) + ([35.] if flow_ok is not False else []))
         steps = [e.progress for e in result.events if e.progress]
-        self.assertIn("checking_no_flow", steps)
-        if not flow_ok:
+        if flow_ok is None:
+            flow.return_value.reset.assert_not_called()
+            self.assertNotIn("checking_no_flow", steps)
+        else:
+            flow.return_value.reset.assert_called_once_with()
+            flow.return_value.read.assert_called_once_with()
+            self.assertIn("checking_no_flow", steps)
+        if flow_ok is False:
             self.assertFalse(result.success)
-            self.assertEqual(result.error, "flow_stop_unverified")
+            self.assertEqual(result.error, "flow_detected")
             self.assertFalse(any(p.startswith("reset_handoff") for p in steps))
             self.assertEqual([route for route, _ in routes], ["to_tray_2"])
             self.assertFalse(place.checks)
             return
-        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.success, not early, result.error)
         # The pour ends at the coarse reference; the reset owner takes the pre-tilted handoff.
         self.assertFalse(result.after_pour.upright)
         self.assertAlmostEqual(result.after_pour.angle_deg, 22.56, places=2)
-        self.assertTrue(any(p.startswith("reset_handoff no_flow=true") for p in steps))
+        outcome = "unchecked" if flow_ok is None else "true"
+        self.assertTrue(any(p.startswith(f"reset_handoff no_flow={outcome}") for p in steps))
         self.assertEqual([route for route, _ in routes], ["to_tray_2", "return_home"])
         self.assertIs(routes[0][1], routes[1][1])
         self.assertEqual(routes[0][1].initial_detection.position, "right_near")
         self.assertTrue(place.moves)
         self.assertEqual(bool(place.checks), scenario == "experiment")
-        self.assertEqual([call.args for call in pulse.tilt_to.call_args_list], [(36., 12.), (38., 38 / 3)])
+        expected_angles = [36., 38.] + ([38.] if top_up else [])
+        self.assertEqual([call.args for call in pulse.tilt_to.call_args_list], [(a, a / 3) for a in expected_angles])
         self.assertEqual(self.fake.calls.count("acquire"), 1)
         self.assertEqual(self.fake.calls.count("release"), 1)
+        return result
 
     def test_camera_group_uses_only_authenticated_image_requests(self):
         from grab_and_move.test.pick_console import CAMERAS
@@ -620,7 +691,33 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(self.http.calls)
         self.assertEqual(self.runtime.phase, "stopped")
 
-    def test_only_initial_verified_pose_allows_tilt(self):
+    def test_new_alignment_replaces_initial_reference_across_stage_grants(self):
+        from controller.adapters.vision import J6Hold, J6Reference, PausedHold
+        from controller.types import J6Preparation, PourState
+
+        ready = prepare_pour()[2]
+        robot = replace(ready.robot, mode="live", upright=False)
+        prep = J6Preparation(robot.observation_id, 22.56, .48, (0.,) * 6)
+        ready = replace(ready, robot=robot, preparation=prep)
+        devices = Mock(mode="live", session_id=robot.session_id, handoff_id=robot.handoff_id,
+                       observation_id=robot.observation_id, phase="pour")
+        latest = (0.02,) + (0.,) * 5
+        arm = Mock(positions_rad=latest)
+        devices.get_state.return_value.arms = {ready.arm: arm}
+        reference = J6Reference()
+        state = PourState(22.56, False, True, True)
+        with patch("controller.adapters.vision.physical_hold", return_value=state):
+            J6Hold(devices, ready, reference).capture_reference()
+            paused = Mock(mode="live", session_id=robot.session_id, handoff_id=robot.handoff_id,
+                          observation_id=robot.observation_id, phase="paused")
+            paused.get_state.return_value.arms = {ready.arm: arm}
+            monitor = PausedHold(paused, ready, reference)
+            self.assertEqual(monitor.get_state(), state)
+            arm.positions_rad = prep.joints_rad
+            with self.assertRaisesRegex(RobotError, "持瓶臂偏离粗调参考位"):
+                monitor.get_state()
+
+    def test_ordinary_hold_requires_upright_and_visual_start_checks_tilt(self):
         from controller.types import J6Preparation, PourState
         from controller.validation import validate_hold, validate_start
 

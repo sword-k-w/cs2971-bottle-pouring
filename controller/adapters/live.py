@@ -96,9 +96,7 @@ def build_live_controller(
 
             if not policy.measured_only or not isinstance(pour, ApproachPour):
                 raise ValueError("j6_approach_required")
-            if not callable(confirm_no_flow):
-                raise ValueError("missing_flow_check")
-            return J6Hold(devices, ready)
+            return J6Hold(devices, ready, pour.reference)
         return ArmRobotPourExecutor(devices, ready, measured_only=policy.measured_only)
 
     pour_config = AdaptivePourConfig(settle_s=settle_s, max_attempts=max_attempts, retry_read_errors=False)

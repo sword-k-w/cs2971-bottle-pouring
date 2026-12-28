@@ -70,7 +70,7 @@ python -m unittest controller.tests.test_round_trip
 | `site_module` | 可信的本地 Python 模块名，例如 `local_x1`。实际运行时会执行模块代码 |
 | `verified_warnings` | 视觉往返任务的本机常驻误报名单，默认空数组。仅在现场逐项核实后填写，须属于 `adapter.benign_component_faults`，且只允许机身和左右夹爪。与现场模块已核实的名单合并使用。换机或故障情况变化时须清空并重新核实 |
 | `volume_url`、`read_timeout_s` | 相机桥的 HTTP `/read` 地址与超时。命令行 `--volume-url`、`--read-timeout-s` 可分别覆盖 |
-| `flow_url` | 停流检查服务的 HTTP `/read` 地址，默认 `http://127.0.0.1:8446/read`，与手机液量 8444 不同。总控在带预倾交接前用它新开一次观测窗口确认 no_flow |
+| `flow_url` | 可选的头部相机液流服务。省略或填 `null` 时不检查停流。填 `http://127.0.0.1:8446/read` 等地址后启用返程前复核。手机液量服务仍使用 `volume_url` |
 | `status_interval_s` | 终端与日志的状态采样间隔，示例为 1 秒。读取后台缓存，不增加 SDK 请求 |
 | `settle_s`、`max_attempts` | 正式脉冲返回后等待读数的秒数和总次数预算（含试流）。示例为 2 秒、40 次。已有本地配置中的较低预算仍生效 |
 | `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
@@ -106,18 +106,18 @@ def build_bindings(task, progress):
 
 ### 现场往返装配
 
-[总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放确认策略由 `--scenario` 选择，启动和 `--check-bindings` 时都会显示。真机视觉规划会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶臂做视觉调整，不能开闭爪或回零。暂停时仅从反馈复核持瓶与直立。
+[总控装配](../controller/x1_site.py) 复用 [视觉适配器](../controller/adapters/vision.py)、[RoundTrip](../controller/adapters/round_trip.py) 和 [J6Setup](../controller/adapters/approach.py)。抓放确认策略由 `--scenario` 选择，启动和 `--check-bindings` 时都会显示。真机视觉规划会产生模型费用。四路相机、双臂、夹爪、底盘和 J6 共用一个 X1 连接和租约。倾倒阶段只允许持瓶臂做视觉调整，不能开闭爪或回零。暂停时通过只读接口复核持瓶、停稳和参考位。
 
-- 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、桌面支撑和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和停流检查仍然生效。
+- 正式测试 `--scenario test` 使用 `ConfirmationFree`（`free`）。抓瓶和放瓶跳过逐步 GPT 确认和人工确认，包括移动、开闭爪、桌面支撑和松爪。现场需事先核实路径净空并值守急停。瓶位识别、动作规划、抓取质量判断、异常重观测和倒液对准仍使用视觉模型。组件告警、运动限制、持瓶反馈和显式启用的停流检查仍然生效。
 - 实验 `--scenario experiment`（默认）使用 `AutomaticConfirmation`（`automatic`），由 GPT 复核抓放检查点。`--interactive` 只控制任务暂停后的交互。
 
-**共享会话与独立入口**　两者共用 `run_pick`、`live_round_trip.run` 的去程和返程、`live_pivot.align_prepared` 和 `run_place`。总控提供当前阶段的设备接口和持瓶记录。使用 `build_pulses` 时可选填 `--position`，由抓瓶模块在开爪前核对首帧识别的瓶位。不填时自动识别。正式测试的抓放确认策略与五步脚本一致。默认视觉装配还与脚本共用液量试流和补倒策略，保留共享会话的停流确认。
+**共享会话与独立入口**　两者共用 `run_pick`、`live_round_trip.run` 的去程和返程、`live_pivot.align_prepared` 和 `run_place`。总控提供当前阶段的设备接口和持瓶记录。使用 `build_pulses` 时可选填 `--position`，由抓瓶模块在开爪前核对首帧识别的瓶位。不填时自动识别。正式测试的抓放确认策略与五步脚本一致。默认视觉装配还与脚本共用液量试流和补倒策略。
 
 **准备位与交接**　总控沿用 `grab_and_move` 的双臂目标和 `verify_prepared` 到位检查。参考标定下摆姿后的瓶身倾角约为 22.56°。随后在 `grasp` 阶段运行一次粗调，只允许持瓶臂调整。粗调可按组员算法多轮采图、移动和复核。收到 `j6_ready` 后，交接使用最后一次拟合的瓶轴、瓶口、筒口和实测关节，并与 SDK 反馈比对。`ready.preparation.tilt_deg` 和 `before_pour.angle_deg` 记录粗调后的实测倾角。进入 `pour` 时用同一份结果和预览绑定 J6，无需再次请求模型。
 
-**倾倒与回正**　粗调参考位的瓶身倾角须低于 `J6_POUR_TILT_DEG`（当前为 65°）。该值用于预测瓶口位置，表示瓶轴与竖直向上的夹角。实际起流可能晚于预测。共享倾倒按下述 J6 运动范围执行。脉冲结束后回到粗调参考位，`J6Hold` 复查六关节与夹爪开度。总控确认停流、持瓶和停稳后带预倾从 `pour` 交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停仍按实测瓶轴复核直立，容差 0.5°。
+**倾倒与回正**　粗调参考位的瓶身倾角须低于 `J6_POUR_TILT_DEG`（当前为 65°）。该值用于预测瓶口位置，表示瓶轴与竖直向上的夹角。实际起流可能晚于预测。共享倾倒按下述 J6 运动范围执行。脉冲结束后回到粗调参考位，`J6Hold` 复查六关节与夹爪开度。总控确认持瓶和停稳后可带预倾交给 `reset`，撤离、回正、返程和原位放瓶全部由归位流程完成。暂停、恢复和提前收尾沿用最近一次粗调参考位，持瓶臂各关节容差为 0.5°。只有倾倒策略把这个位置视作相对零点。总控记录实测瓶身倾角，普通直立交接仍要求直立。
 
-使用带抓放和粗调依赖的 Python 环境运行以下离线检查。第一条加载仓库标定和运动学，检查参考姿态。第二条使用假设备、合成图像与模型回复。整轮测试使用仓库中的准备位关节目标和瓶身标定，模拟转运、倾倒和交接动作，并覆盖停流未确认时禁止交接返程。视觉测试需要 Python 3.11+、Pillow、NumPy、SciPy 和 OpenCV。
+使用带抓放和粗调依赖的 Python 环境运行以下离线检查。第一条加载仓库标定和运动学，检查参考姿态。第二条使用假设备、合成图像与模型回复。整轮测试使用仓库中的准备位关节目标和瓶身标定，模拟转运、倾倒和交接动作，并覆盖默认不请求液流服务、启用复核后检测到液流时禁止返程等情况。视觉测试需要 Python 3.11+、Pillow、NumPy、SciPy 和 OpenCV。
 
 ```bash
 python -m controller.x1_site
@@ -136,7 +136,11 @@ python -m unittest -v controller.tests.test_vision pouring.tests.test_round_trip
 - 若后段有障碍，保留首个障碍之前连续通过检查的范围。`j6_sweep` 记录预计出液相对转角 `onset_delta_deg`、可用相对转角 `available_delta_deg` 和受限原因。仅在请求越界时报告 `tilt_outside_j6_sweep`，不截断或下发这次动作。暂停后重新粗调时重新计算范围。
 - 离线示例中，参考姿态下从瓶身约 22.56° 倾至 65° 对应 J6 转动约 43.22°。模拟筒口在预计出液点正下方 90 mm 时，两臂均可通过 55° 的路径检查。间距改为 40 mm 时，53° 处出现净空不足。实际可用转角依赖本次抓取和筒口位置。通过几何检查不能证明液流落在量筒内。
 
-共享会话按目标转角除以 3 秒设置去程、回程速度。独立入口通过 SDK 分步发送轨迹，两者实际运动时间和速度曲线可能不同。共享会话仍用 8446 复核停流，归位阶段负责撤离和回正。
+共享会话按目标转角除以 3 秒设置去程、回程速度。独立入口通过 SDK 分步发送轨迹，两者实际运动时间和速度曲线可能不同。归位阶段负责撤离和回正。
+
+**可选停流复核**　实验与正式测试沿用五步脚本的默认做法，倾倒结束后不单独确认停流。未配置 `flow_url` 时不会请求 8446，也不增加人工确认。日志记录 `reset_handoff no_flow=unchecked`。回到参考位或达到目标液量都不能证明已经停流。
+
+若沿用了填有 `flow_url` 的旧配置，复核仍然启用。要关闭这项复核，可将该字段改为 `null` 或删除。启动和 `--check-bindings` 会显示是否启用复核。启用后，[液流服务](../perception/flow/README.md)在最后一次回到参考位后新开观测窗口。只有确认无流并重新核对当前持瓶反馈后才记录 `no_flow=true` 并归位。检测到出液（`flow_detected`）、观测不可靠（`flow_reading_unreliable`）或服务不可用（`flow_service_unavailable`）均停止返程。补读不会重复倾倒。
 
 自定义模块只需导出 `build_pulses(task)`，不要同时导出 `build_bindings`。以下为接口示意。
 
@@ -167,7 +171,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 | `observe_hold(devices, held)` | 摆姿后调用 `Vision.align_and_observe` 完成粗调，返回包含 `chassis_base_link` 下瓶口、筒口及粗调结果的 `HoldReport`。 |
 | `approach(devices, ready)` | 视觉往返仅在暂停恢复后仍需加液时，用新的持瓶臂授权重新粗调。 |
 | `bind_pulses(devices, ready, approach, wrist)` | 初次绑定直接使用交接中的 `ready.preparation.approach`。总控用粗调结果和 `RuntimeJ6Adapter` 构造使用本次运动范围的 `J6Controller`。现场直接返回绑定同一个 `ready` 的 `PourExecutor`，负责把策略角度和速度转换为可执行动作、等待 Future 和复核反馈。 |
-| `confirm_no_flow()` | 仅初始交接带预倾时调用。总控在倾倒模块返回后新开一次停流观测窗口，只有返回 `True`（no_flow）才从 `pour` 交给 `reset`；未知或仍有流一律停止，不可用达到目标、回到粗调角或历史缓存代替。 |
+| `confirm_no_flow()` | 可选。视觉交接启用复核时，在正常结束或暂停收尾后调用。只有返回 `True` 才交给 `reset`。 |
 | `place(devices, held)` | 归位流程用归位阶段的新授权完成撤离、回正、回程和移动结束，总控再把同一份抓取记录传给 `run_place`。放置、撤离和释放核验均完成后返回。 |
 
 所有动作回调同步完成，失败须抛出异常。禁止在总控租约内启动自行接管的 `live_trip`、`live_pivot`、`live_place` 或独立倾倒 CLI。底盘健康、导航、避障与路线定位检查仍须通过。
@@ -180,7 +184,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 - 每轮定位检查要求连续 3 帧有效地图位姿。连续两轮没有新位姿时，确认停稳、地图可用和控制权空闲，按原流程启动一次 `tray_map_01` 定位。行驶中断流时先停车、退出速度模式并核实停稳和释放，再核对原阶段、进度与断点。短暂的只读反馈异常可以在零速后原地复核。
 - 单次中断最多连续恢复 3 次，30 秒内第 4 次独立断流终止。运动写入应答不明、定位启动应答缺失、持瓶异常、断点偏差超限、未确认停车或意外丢失控制权都会中止。不会重发运动或重做抓瓶、倾倒。仅同一次运行可自动续跑，进程退出后重启总控会开始新任务。
 - 检查和行驶期间保留总控的底盘独占授权，单次授权最长 900 秒。计划内释放控制台时会短暂显示 `控制权=False` 和未知心跳，后台仍检查设备反馈、持瓶和动作期限。重新接管后须通过心跳和令牌归属检查。中断、定位重启与续跑阶段见 `logs/live.jsonl` 的进度事件。
-- 正式测试使用免确认抓放和 `align(..., approach_only=True)` 粗调。交接复用粗调结果并核对 SDK 反馈，倾倒后须通过停流检查。
+- 正式测试使用免确认抓放和 `align(..., approach_only=True)` 粗调。交接复用粗调结果并核对 SDK 反馈。
 
 ### 持瓶监测
 
@@ -188,9 +192,9 @@ python -m controller.run --mode live --config controller/live.local.json \
 
 - 整机 `is_holding_object` 一直缺失时保留 `UNKNOWN`，首次提醒后依靠持瓶爪的实时开度。开度必须 ≥ 0.10 rad，且与全开限位相差 > 0.10 rad。控制台有实测限位时使用该值，默认全开 1.526 rad。
 - 明确未持物、曾确认持物后信号消失、开度越界或未能取得有效的开度反馈都会中止。持瓶记录本身不会把未知信号变成已确认。仅凭开度不能识别开度不变的滑脱，现场须持续监护。
-- 普通转运和 J6 脉冲按实际开度范围监测。粗调按 `live_pivot` 另检查开度与该次进入视觉监测时的偏差不超过 0.04 rad。同一交接时刻的 SDK 与控制台读数仍须一致。该设置不改变独立断点恢复、关节到位和停流检查。
+- 普通转运和 J6 脉冲按实际开度范围监测。粗调按 `live_pivot` 另检查开度与该次进入视觉监测时的偏差不超过 0.04 rad。同一交接时刻的 SDK 与控制台读数仍须一致。该设置不改变独立断点恢复和关节到位检查。
 
-每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。读数来自总控的同一个 HTTP 客户端。读数不可用时不自动发撤离动作，只有实测仍直立才可按实验规则暂停。恢复后先补读，如需再倒，须重新通过准备位校验和粗调。未通过则停止。
+每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。读数来自总控的同一个 HTTP 客户端。读数不可用时不自动发撤离动作，核实持瓶臂仍在粗调参考位后可按交互实验规则暂停。恢复后先补读，仍需加液才重新粗调并更新参考位。正式测试或未启用交互时保留原始读数错误并终止本轮。
 
 ### 在同一任务中保留原瓶位
 

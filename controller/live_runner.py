@@ -80,7 +80,7 @@ class LiveConfig:
     runtime: X1RuntimeConfig
     supervision: SupervisionLimits
     adapter: AdapterLimits
-    flow_url: str = "http://127.0.0.1:8446/read"
+    flow_url: str | None = None
     verified_warnings: tuple[str, ...] = ()
 
     @classmethod
@@ -109,10 +109,11 @@ class LiveConfig:
                 or server.path or server.query or server.fragment or ":" in server.hostname
                 or any(c.isspace() for c in self.server)):
             raise ValueError("Expected server host:port")
-        flow = urlsplit(self.flow_url) if isinstance(self.flow_url, str) else None
-        if (flow is None or flow.scheme not in ("http", "https") or not flow.hostname
-                or flow.port == 0 or not flow.path.endswith("/read") or flow.query or flow.fragment):
-            raise ValueError("Invalid flow_url")
+        if self.flow_url is not None:
+            flow = urlsplit(self.flow_url) if isinstance(self.flow_url, str) else None
+            if (flow is None or flow.scheme not in ("http", "https") or not flow.hostname
+                    or flow.port == 0 or not flow.path.endswith("/read") or flow.query or flow.fragment):
+                raise ValueError("Invalid flow_url")
         if type(self.console_port) is not int or not 1 <= self.console_port <= 65535:
             raise ValueError("Invalid console_port")
         if self.site_module is not None and (not isinstance(self.site_module, str)

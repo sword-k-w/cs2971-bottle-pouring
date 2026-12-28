@@ -31,10 +31,9 @@ from .types import (
 )
 from .validation import (
     validate_binding,
-    validate_hold,
     validate_session,
     validate_start,
-    validate_reset_hold,
+    validate_stationary_hold,
 )
 
 
@@ -203,7 +202,7 @@ class TaskController:
     ) -> PourState:
         self._check_binding(monitor, ready, phase)
         state = monitor.get_state()
-        validate_hold(state)
+        validate_stationary_hold(ready, state)
         self._check_binding(monitor, ready, phase)
         return state
 
@@ -288,26 +287,25 @@ class TaskController:
                     or pour.success != (pour.measured_ml == task.target_ml)):
                 raise ValueError("inconsistent_pour_result")
             if after_pour is None:
+                # Retain the actual feedback in the result even if validation fails.
                 self._check_binding(executor, ready, "pour")
                 after_pour = executor.get_state()
-                validate_reset_hold(ready, after_pour)
+                validate_stationary_hold(ready, after_pour)
                 self._check_binding(executor, ready, "pour")
 
             if ready.preparation is not None:
-                self.log.progress("checking_no_flow")
-                if self.confirm_no_flow is None or self.confirm_no_flow() is not True:
-                    raise ValueError("flow_stop_unverified")
-                # Re-sample after the camera wait. Never reuse a revoked pour
-                # view when the operator has chosen to finish from pause.
-                if self.robot.phase == "paused":
-                    view = self.robot.stage.view
-                    after_pour = self._verify_hold(self.hold_factory(view, ready), ready, "paused")
-                else:
-                    self._check_binding(executor, ready, "pour")
-                    after_pour = executor.get_state()
-                    validate_reset_hold(ready, after_pour)
-                    self._check_binding(executor, ready, "pour")
-                self.log.progress(f"reset_handoff no_flow=true tilt_deg={after_pour.angle_deg:.2f}")
+                if self.confirm_no_flow is not None:
+                    self.log.progress("checking_no_flow")
+                    if self.confirm_no_flow() is not True:
+                        raise ValueError("flow_stop_unverified")
+                    # Re-sample after the camera wait using the current stage grant.
+                    if self.robot.phase == "paused":
+                        monitor = self.hold_factory(self.robot.stage.view, ready)
+                        after_pour = self._verify_hold(monitor, ready, "paused")
+                    else:
+                        after_pour = self._verify_hold(executor, ready, "pour")
+                no_flow = "unchecked" if self.confirm_no_flow is None else "true"
+                self.log.progress(f"reset_handoff no_flow={no_flow} tilt_deg={after_pour.angle_deg:.2f}")
 
             reset_devices = self.robot.start_reset()
             self.log.transition(TaskState.RETURNING)
