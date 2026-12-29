@@ -81,6 +81,71 @@ def build(round_data=None, *, limits=BENIGN_LIMITS, clock=lambda: 105.0):
 
 
 class BackendTests(unittest.TestCase):
+    def lift_backend(self, *, request=lambda: "lifting", check_load=None):
+        data = make_round(lift=device({"position": .786}, 100.12))
+        connection = FakeX1Connection(data)
+        connection.read_lift_pair = Mock(return_value=make_round(100.25))
+        backend = X1Backend(connection, synthetic_pinch, BENIGN_LIMITS, clock=lambda: 101.,
+                            lift_request=request, check_load=check_load)
+        backend.connect("session", 1.)
+        return backend, connection
+
+    def test_lift_retry_requires_an_active_job_and_no_other_rejections(self):
+        for active in (False, True):
+            with self.subTest(active=active):
+                request = Mock(return_value="lifting" if active else None)
+                backend, connection = self.lift_backend(request=request)
+                if active:
+                    del connection.round_data["head"]
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                connection.read_lift_pair.assert_not_called()
+                event, = backend.drain_lift_checks()
+                self.assertAlmostEqual(event["original"]["skew_ms"], 120.)
+                self.assertEqual(event["outcome"], "rejected")
+
+    def test_lift_retry_never_discards_a_load_fault(self):
+        check = Mock(side_effect=RobotError("hold_lost"))
+        backend, connection = self.lift_backend(check_load=check)
+        with self.assertRaisesRegex(RobotError, "hold_lost"):
+            backend.feedback(1.)
+        connection.read_lift_pair.assert_not_called()
+
+    def test_emergency_stop_does_not_wait_for_a_second_read(self):
+        backend, connection = self.lift_backend()
+        connection.round_data["start"]["msg"]["safety"]["emergency_stop_active"] = True
+        with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+            backend.feedback(1.)
+        connection.read_lift_pair.assert_not_called()
+
+    def test_lift_retry_must_be_fresh_complete_and_consistent(self):
+        for values in (make_round(100.25, lift=device({"position": .79}, 100.27)),
+                       make_round(100.25, lift=None), make_round(), make_round(102.), {}):
+            with self.subTest(times=values.get("lift")):
+                backend, connection = self.lift_backend()
+                connection.read_lift_pair.return_value = values
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                self.assertFalse(backend.latest_sample.usable)
+                connection.read_lift_pair.assert_called_once()
+
+    def test_lift_retry_cannot_outlive_job_or_io_budget(self):
+        for reason in ("job_changed", "timeout", "read_failed"):
+            with self.subTest(reason=reason):
+                request = Mock(return_value="lift")
+                backend, connection = self.lift_backend(request=request)
+                backend._clock = Mock(side_effect=[101., 101.25, 101.25, 101.25, 101.5,
+                                                   102. if reason == "timeout" else 101.5])
+                if reason == "job_changed":
+                    request.side_effect = ["lift", "lift", None]
+                elif reason == "read_failed":
+                    connection.read_lift_pair.side_effect = TimeoutError
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                connection.read_lift_pair.assert_called_once_with(.75)
+                event, = backend.drain_lift_checks()
+                self.assertEqual(event["outcome"], reason)
+
     def test_connect_and_feedback(self):
         connection = FakeX1Connection(make_round())
         backend = X1Backend(connection, synthetic_pinch, BENIGN_LIMITS, clock=lambda: 105.0)

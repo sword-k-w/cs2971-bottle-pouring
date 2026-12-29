@@ -328,6 +328,8 @@ python -m controller.run --mode live --config controller/live.local.json \
 - `start` 记录任务、场景和生效参数。日志无法打开时不会连接设备。
 - `event` 记录阶段、动作进度、倾倒次数与目标角度。`idle` 记录原有的进展超时提醒。
 - `sample` 记录连接、控制权、心跳、当前设备、请求编号、双臂、夹爪、底盘、头部、升降及告警。终端用 `?` 表示缺测，JSON 保留 `null` 或 `UNKNOWN`。
+- `lift_check` 记录升降两路高度不一致时的原始读数、主机接收时间和时间差 `skew_ms`。仅当控制台升降任务仍在执行、唯一拒绝原因是两路高度不一致且本轮还有时间时，连续重读关节和升降各一次。重读通过记为 `resampled`，只表示这一帧反馈可用。不会重发动作，静止时的一致性检查和动作结束后的目标高度检查照旧。
+- `route_feedback` 在持瓶去程或返程退出后写入，包括失败退出。`console_errors` 记录控制台接口、耗时和原始报错，`feedback_errors` 记录行驶阶段和采样耗时，`recoveries` 记录逐次复核结果。`map_interruptions` 和 `read_interruptions` 记录退出速度模式后处理的中断。缺少某类记录表示本段未记录该类事件。这里的 `stopped`、`released` 仅对应路线模块的底盘停稳和控制权释放复核，整机停止证据见 `result`。
 - `reading` 每次实际读取一行，包含目标、读数、状态与原因。补读不增加倾倒次数。
 - `result` 分别记录归位完成、液量达标、失败阶段、停止证据与运行时错误。即使退出时抛出 `StopUnconfirmed`，原始任务错误仍会保留。
 

@@ -79,6 +79,7 @@ class _ConsoleJobs:
             raise
         finally:
             with self._control.lock:
+                self._runtime._pending_lift = None
                 self._owner, self._ctx = None, None
                 self._control.complete(ctx)
 
@@ -116,6 +117,8 @@ class _ConsoleJobs:
             else:
                 done = job.get("state") == "succeeded"
             if done and not job.get("error"):
+                if self._pending == "lift":
+                    self._runtime._pending_lift = None
                 self._pending = None
         if not self._pending:
             self._last_id = job_id
@@ -161,6 +164,8 @@ class _ConsoleJobs:
         def enqueue() -> Future[_Submission]:
             if self._device is None:
                 self._control.select_console_device(ctx, device)
+                if job == "lift":
+                    self._runtime._pending_lift = ctx.request_id
             elif self._device != device or job != "joints":
                 raise RobotError("wrong_device")
             return self._runtime._pool.submit(submit)

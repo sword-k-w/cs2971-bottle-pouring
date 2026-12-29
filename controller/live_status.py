@@ -65,7 +65,16 @@ class LiveOutput:
             message = ""  # ReportingReader already printed the sample.
         self.emit("event", message, state=event.state, progress=event.progress)
 
+    def route_feedback(self, record: dict) -> None:
+        try:
+            self.emit("route_feedback", "", **record)
+        except (TypeError, ValueError) as exc:
+            # A malformed diagnostic must not hide the original route failure.
+            self.emit("route_log_error", "底盘日志格式异常", error=str(exc))
+
     def sample(self, runtime: X1Runtime, log: TaskLog | str) -> None:
+        for check in runtime.drain_lift_checks():
+            self.emit("lift_check", "", session_id=runtime.session_id, **check)
         stop = runtime.stop_result
         self.snapshot(runtime.session_id, log if isinstance(log, str) else log.state.value,
                       runtime.latest_sample, runtime.status, stop.reason if stop else None)

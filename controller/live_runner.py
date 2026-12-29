@@ -141,7 +141,8 @@ class LiveConfig:
 
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
               scenario: Scenario, expected_position: str | None = None,
-              manual_pour: bool = False) -> tuple[LiveBindings, AdapterLimits]:
+              manual_pour: bool = False,
+              route_log: Callable[[dict], None] | None = None) -> tuple[LiveBindings, AdapterLimits]:
     module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
@@ -153,7 +154,8 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
 
         from .x1_site import build_visual_bindings
         hooks = build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
-                                      expected_position=expected_position, manual_pour=manual_pour)
+                                      expected_position=expected_position, manual_pour=manual_pour,
+                                      route_log=route_log)
         # The SDK polls several services in sequence. Match the visual driver's
         # per-reading freshness policy instead of requiring simultaneous replies.
         age = config.adapter.max_age_s
@@ -227,7 +229,8 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
 
     try:
         hooks, adapter = _bindings(config, task, site_progress, scenario=scenario,
-                                   expected_position=expected_position, manual_pour=manual_pour)
+                                   expected_position=expected_position, manual_pour=manual_pour,
+                                   route_log=output.route_feedback)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=adapter,
