@@ -100,6 +100,8 @@ class VisionTest(TestCase):
         position = data["arms"][data["arm"]]["endpoint"]["position_m"]
         if data["subtask"]["action"] == "lift":
             position[2] += .05 if data["arm"] == "right" else .10
+        elif data["subtask"]["action"] == "regrasp" and data["initial_detection"]["position"] == "left_far":
+            position[2] -= .05
         elif data["subtask"]["action"] == "retreat" and data["arm"] == "right":
             position[0] -= .10
         else:
@@ -269,8 +271,8 @@ class VisionTest(TestCase):
         self.api.side_effect = overshoot
         with self.assertRaisesRegex(PlanError, "累计目标"):
             self.run_pick()
-        self.checker.assert_called_once()
-        self.console.move_and_wait.assert_called_once()
+        self.assertEqual(self.checker.call_count, 2)
+        self.assertEqual(self.console.move_and_wait.call_count, 2)
         self.console.stop.assert_called_once()
 
     def test_left_flow(self):
@@ -281,7 +283,7 @@ class VisionTest(TestCase):
         calls = [unpack(c.kwargs) for c in self.api.call_args_list[1:]]
         self.assertTrue(all(item["arm"] == "left" for item in calls))
         self.assertEqual([item["subtask"]["action"] for item in calls],
-                         ["grasp", "lift", "stage", "lower", "retreat", "regrasp", "lift"])
+                         ["above_bottle", "grasp", "lift", "stage", "lower", "regrasp", "lift"])
 
     def test_no_right_release_if_right_unconfirmed(self):
         self.console.grip_verified.side_effect = lambda arm, sample: arm != "right"

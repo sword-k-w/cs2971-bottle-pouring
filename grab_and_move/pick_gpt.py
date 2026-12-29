@@ -65,6 +65,17 @@ LEFT_TASK = (
 RIGHT_TASK = tuple(Subtask("right", step.action, step.requirement.replace("左", "右"))
                    for step in LEFT_TASK)
 TASKS = {"left": LEFT_TASK, "right": RIGHT_TASK}
+FAR_TASKS = {
+    arm: (
+        TASKS[arm][0],
+        Subtask(arm, "above_bottle", f"{label}爪保持张开，避开前排瓶子，到达{label}远目标瓶上方，夹爪与桌面平行"),
+        Subtask(arm, "grasp", f"{label}爪保持张开且与桌面平行，从瓶子上方下降，使两指包围瓶身，准备闭爪"),
+        *TASKS[arm][2:7],  # 闭爪、抬升、移瓶、落桌、松爪
+        Subtask(arm, "regrasp", f"{label}爪保持张开，固定末端 X、Y，原地下降到重抓高度，Roll、Pitch、Yaw 均为 0°"),
+        *TASKS[arm][-2:],  # 闭爪、抬升
+    )
+    for arm, label in (("left", "左"), ("right", "右"))
+}
 
 POSITION_SIDES: dict[str, Arm] = {
     "left_near": "left", "left_far": "left",
@@ -149,7 +160,7 @@ tcp_offset_m 是各臂末端局部坐标系下从末端到指垫中心的向量�
 返回本轮 capture_seq、指定的 frame、position_m、rpy_deg 和布尔值 is_final_step。
 is_final_step 表示本次目标是否为当前移动子任务的最后一步。预计成功执行后满足当前子任务全部空间要求时返回 true，
 仍需接近、调整姿态或绕行时返回 false。仅预测本次位姿执行后的结果，范围限于当前子任务。
-例如斜向接近时，两指预计已包围指定瓶身并留有闭合净空才可返回 true。中间路点必须返回 false。
+例如接近瓶身时，两指预计已包围指定瓶身并留有闭合净空才可返回 true。中间路点必须返回 false。
 抬升按本子任务起点累计，最终由程序按实测高度判断。预测不代表已接触桌面、夹稳或允许开闭爪。
 不开闭爪，不输出速度、后续路点或流程指令。"""
 
@@ -257,7 +268,9 @@ class Snapshot:
         return self.left if arm == "left" else self.right
 
     def tray_height_limits(self, arm: Arm) -> dict[str, float] | None:
-        """近排也使用张爪示范作为保守边界。"""
+        """远排水平抓放均不套用近排斜抓限高。"""
+        if self.calibration.get("position") == arm+"_far":
+            return None
         refs = [self.calibration.get(arm+"_tray_grasp_reference")]
         if self.calibration.get("position") == arm+"_near":
             refs.append(self.calibration.get(arm+"_tray_pregrasp_reference"))
@@ -377,11 +390,16 @@ def reobserve_instruction(sample: Snapshot, data: dict) -> str:
 不要照搬旧目标，也不要重复已完成的移动。累计抬升或下降仍按 subtask_start 计算剩余行程。"""
 
 
+def pick_tasks(detection: BottleDetection) -> tuple[Subtask, ...]:
+    tasks = FAR_TASKS if detection.position == detection.side+"_far" else TASKS
+    return tasks.get(detection.side, ())
+
+
 def build_request(model: str, detection: BottleDetection, index: int, sample: Snapshot,
                   start: EndPose, previous: EndPose | None, *,
                   rejections: tuple[RejectedPlan, ...] = ()) -> dict:
     color, side = detection.target_color, detection.side
-    tasks = TASKS.get(side, ())
+    tasks = pick_tasks(detection)
     if color not in get_args(Color) or not 0 <= index < len(tasks):
         raise PlanError("无效的抓瓶任务")
     task = tasks[index]
@@ -393,12 +411,14 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     calibration = sample.calibration.copy()
     if "position" in calibration and calibration["position"] != detection.position:
         raise PlanError("首帧瓶位与已选标定不符")
+    tray_above = calibration.get(side+"_tray_above_reference")
     pregrasp = calibration.pop(side+"_tray_pregrasp_reference", None)
     alternatives = calibration.pop(side+"_tray_pregrasp_alternatives", [])
     ref = calibration.get(side+"_tray_grasp_reference")
     tray_lift_ref = calibration.get(side+"_tray_lift_reference")
     above_ref = calibration.get(side+"_table_above_reference")
     place_ref = calibration.get(side+"_table_place_reference")
+    lower_ref = calibration.get(side+"_table_lower_reference")
     release_ref = calibration.get(side+"_table_release_reference")
     retreat_ref = calibration.get(side+"_table_retreat_reference")
     table_ref = calibration.get(side+"_table_regrasp_reference")
@@ -417,22 +437,49 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     label = "左" if arm == "left" else "右"
     lateral = "+Y" if arm == "left" else "-Y"
     after_regrasp = any(step.action == "regrasp" for step in tasks[:index])
-    if task.action == "lift" and not after_regrasp and tray_lift_ref:
+    far = detection.position == arm+"_far"
+    if task.action == "lift" and not after_regrasp and far:
+        # 旧远排标定只有斜抓示范，没有张爪到瓶上方的步骤。
+        if tray_above is not None and ref is not None:
+            data["tray_closed"] = dict(reference_endpoint=ref, reference_lift_m=calibration["lift_m"])
+            instruction += """
+tray_closed.reference_endpoint 是同侧远排初抓闭爪后、抬升前的实测示范。仅供对照，不要先移到示范位姿，
+不要按示范修正本次闭爪位置或姿态，也不要用示范高度计算剩余行程。"""
+            if tray_lift_ref is not None:
+                data[arm+"_tray_lift"] = dict(reference_endpoint=tray_lift_ref, reference_lift_m=calibration["lift_m"])
+                instruction += f"""
+{arm}_tray_lift.reference_endpoint 是同侧远排初抓抬升后的实测示范。示范高度差可能超过 10 cm，
+仅参考抬升方向，不要照搬示范终点或示范高度差。"""
+        instruction += """
+远排水平初抓后，保持本次 subtask_start 的 XY 和姿态，从本次闭爪高度累计竖直抬升 10 cm，只规划剩余行程。"""
+    elif task.action == "lift" and not after_regrasp and tray_lift_ref:
         data[arm+"_tray_lift"] = dict(reference_endpoint=tray_lift_ref, reference_lift_m=calibration["lift_m"])
         instruction += f"""
 {arm}_tray_lift 是托盘斜抓后抬升的实测终点，仅供参考。保持本次 subtask_start 的 XY 和姿态，
 从本次闭爪高度累计竖直抬升 10 cm，只规划剩余行程。"""
-    if task.action == "lower" and place_ref and arm == "right":
+    if task.action == "lower" and far and lower_ref:
+        data[arm+"_table_place"] = dict(reference_endpoint=lower_ref, reference_lift_m=calibration["lift_m"])
+        instruction += f"""
+{arm}_table_place.reference_endpoint 是{label}远瓶瓶底已接触桌面、松爪前的示范，仅供估计落桌高度。
+保持本次 subtask_start 的 XY 和姿态，依据最新四图及当前夹持位置判断剩余下降距离，只规划竖直下降。
+预计瓶底刚受桌面支撑时返回 is_final_step=true，不要为追到示范高度而继续下压，不松爪。"""
+    elif task.action == "lower" and place_ref and arm == "right":
         data["right_table_place"] = dict(reference_endpoint=place_ref, reference_lift_m=calibration["lift_m"])
         instruction += """
 right_table_place 是当前右侧瓶位下降后、松爪前的观测。保持本次暂放点 XY 和姿态，依据最新四图判断桌面支撑，
 不要为达到参考高度继续下压。"""
     if task.action == "retreat" and (release_ref or retreat_ref):
-        data[arm+"_table_retreat"] = dict(released_reference=release_ref, reference_endpoint=retreat_ref,
-                                         reference_lift_m=calibration["lift_m"])
-        instruction += f"""
-{arm}_table_retreat 中 released_reference 是松爪后的观测起点，reference_endpoint 是撤离终点。
-仅参考撤离方向与距离，从本次实际位姿撤离，避免碰到瓶身，不要先移动到示范起点。"""
+        refs = data[arm+"_table_retreat"] = dict(reference_lift_m=calibration["lift_m"])
+        if release_ref:
+            refs["released_reference"] = release_ref
+            instruction += f"""
+{arm}_table_retreat.released_reference 是松爪后、撤离前的示范起点。不要先移动到示范起点。"""
+        if retreat_ref:
+            refs["reference_endpoint"] = retreat_ref
+            instruction += f"""
+{arm}_table_retreat.reference_endpoint 是撤离终点示范，仅参考撤离方向与距离。"""
+        instruction += """
+保持张爪，根据最新四图和本次实测位姿规划剩余撤离动作，避开瓶身、桌面及盘沿。"""
     if sample.grip_failure:
         data["previous_grip_failure"] = asdict(sample.grip_failure)
         instruction += """
@@ -441,13 +488,24 @@ grasp_pose 为上次夹取附近的末端位姿，stopped_pose 为停止后实�
 本次为唯一一次重抓。接近时依据新四图重新定位，调整接近方向和两指包围深度，避开瓶口、瓶颈和斜肩，
 优先对准平直瓶身，避免原样重复失败抓法。保留本步骤的高度和净空约束。若已重新夹稳并进入抬升，
 保持本次闭爪姿态，从新的 subtask_start 计算剩余竖直距离，不补偿上一次抬升。"""
-    if task.action == "grasp" and detection.position == "right_far":
-        instruction += """
-右后排（右上角）斜抓曾因低位前伸压到前排蓝瓶。无论本轮瓶色如何，都要用最新四图和深度定位前排障碍。
-采用先抬高、再高位前伸、最后斜向下接近的分段路径。从低位起步时先向上留出净空，不要边前伸边加大俯角。
+    if task.action == "above_bottle":
+        if tray_above is not None:
+            data["tray_above"] = dict(reference_endpoint=tray_above, reference_lift_m=calibration["lift_m"])
+        if arm == "right":
+            instruction += "\n右后排（右上角）曾因低位前伸压到前排蓝瓶。"
+        instruction += f"""
+tray_above.reference_endpoint 如有提供，是{label}爪张开到达目标瓶上方时的实测位姿，按本轮图像修正位置和姿态。
+无论本轮瓶色如何，都要用最新四图和深度定位前排障碍。
+跨越前排时先抬高、再高位前伸。保持{label}爪与桌面近似平行，避免加大俯角。
 结合当前和目标姿态旋转 tcp_offset_m。即使末端 Z 升高，增大俯角仍可能压低指垫和指尖。
 跨越前排时，整段路径中张开的两指最低点、爪身及腕部都要高于前排瓶顶并留出余量。
-越过前排且下降路径有净空后，才向右后排目标瓶斜向下接近。抬高和跨越的中间步骤均返回 is_final_step=false。"""
+本步只到瓶子上方，不下降抓取。仅当预计两指之间的中心已在目标瓶上方、偏航角已对齐且下方有接近净空时，
+才返回 is_final_step=true。抬高、跨越和调姿的中间步骤均返回 false。"""
+    if task.action == "grasp" and far:
+        instruction += """
+根据到达瓶子上方后的最新四图复核对齐和净空。保持张爪和水平姿态，沿瓶身两侧下降至初抓到位参考附近。
+按实测瓶位微调，避免碰到瓶口、盘沿、前排及邻瓶。只规划剩余行程，不重复上方接近步骤。
+只有预计两指已包围瓶身、闭合路径有净空时才返回 is_final_step=true。"""
     if task.action == "grasp" and pregrasp is not None:
         data["tray_pregrasp"] = dict(reference_endpoint=pregrasp, reference_lift_m=calibration["lift_m"])
         instruction += """
@@ -472,14 +530,26 @@ tray_pregrasp.alternative_endpoints 是同一瓶位的其他张爪示范。各�
     if task.action == "stage":
         if above_ref:
             data[arm+"_table_above"] = dict(reference_endpoint=above_ref, reference_lift_m=calibration["lift_m"])
-        instruction += f"""
+        full_pose = far and above_ref is not None and sample.calibration.get("use_full_table_above_pose") is True
+        if full_pose:
+            instruction += f"""
+{arm}_table_above.reference_endpoint 是{label}远瓶初抓后移至暂放点上方的完整参考位姿。参考 XYZ 和 Roll、Pitch、Yaw，
+以最新四图和实测夹持关系修正目标。保持瓶身直立、夹爪近似水平、升降柱不动，允许操作臂分步抬高和调整偏航角。
+结合 tcp_offset_m 检查转动时指垫和瓶身扫过的区域，避开盘沿、邻瓶和另一臂。只规划剩余位移和转角，
+每轮都从实测位姿重新计算。若高度已足够，不要为匹配示范而下降。若还需调高或转向，is_final_step 返回 false。
+本步结束时应已到达选定暂放点上方，姿态适合下一步竖直下降。"""
+        else:
+            instruction += f"""
 {label}爪已夹瓶且已完成抬升。以最新画面和当前实测位姿为准，仅规划剩余水平平移，保持当前高度和姿态。
-{arm}_table_above 如有提供，是下降前的{label}臂示范，仅用于参考暂放区域，不改变当前高度和姿态。
+{arm}_table_above 如有提供，是下降前的{label}臂示范，仅用于参考暂放区域，不改变当前高度和姿态。"""
+        regrasp_clearance = ("落桌松爪后有足够空间原地下降调平" if far
+                             else f"{label}爪有足够空间撤离并从侧面水平重抓")
+        instruction += f"""
 {label}近和{label}远瓶共用托盘外{label}侧、靠远排的桌面暂放区。{label}近瓶通常需要向前（+X，远离机身）并向{label}（{lateral}）移动，
 不要只向{label}平移后在靠近机身的位置放下。若单步无法到达，分多轮规划，中间点返回 is_final_step=false。
 不重复之前的位移，不下降、不开爪。只有预计瓶身外缘距托盘{label}外缘至少 7 cm、桌面空闲有支撑、
-{label}爪有足够空间撤离并从侧面水平重抓时，才返回 is_final_step=true。"""
-        if place_ref:
+{regrasp_clearance}时，才返回 is_final_step=true。"""
+        if place_ref and not full_pose:
             place = EndPose(place_ref["frame"], tuple(place_ref["position_m"]), tuple(place_ref["rpy_deg"]))
             if place.frame != frame:
                 raise PlanError("桌面暂放参考坐标系错误")
@@ -502,8 +572,8 @@ current_pinch_xy_m 是本轮实测指垫中心 XY。参考值不等于瓶底中�
 previous_target 仅记录上次执行成功的目标。根据最新四图、实测末端位姿和关节角，继续同一子任务。
 避开已失败的直线路径，不要重复被拒绝的位姿。优先缩短单步距离，必要时在子任务允许范围内调整接近方向或姿态。
 若单步超限，从最新实测位姿重新规划更小的一步，给位移和整体转角都留余量。剩余行程分多轮完成，中间点返回 is_final_step=false。
-抬升时只能缩短竖直步长，保持姿态和原累计目标。仅对本轮新目标重新估计 is_final_step。"""
-    if task.action == "grasp" and ref is not None:
+如果当前子任务是 lift，只能缩短竖直步长，保持姿态和原累计目标。仅对本轮新目标重新估计 is_final_step。"""
+    if task.action == "grasp" and ref is not None and limits:
         z = limits["min_endpoint_z_m"]
         data[arm+"_tray_grasp"] = dict(reference_endpoint=ref, reference_lift_m=calibration["lift_m"],
                                        min_endpoint_z_m=z)
@@ -515,14 +585,28 @@ previous_target 仅记录上次执行成功的目标。根据最新四图、实�
 不要逐轮用当前高度替换下限，也不要把参考位姿当作目标。
 为执行误差留出向上的余量。到达临界高度时不要再下降，优先保持或提高高度进行水平对齐。
 改变姿态会改变指尖最低点，结合最新画面为两指整个闭合过程留出盘沿净空。"""
-    if task.action == "regrasp":
+    if task.action == "regrasp" and far:
+        refs = data[arm+"_table_regrasp"] = dict(fixed_xy_m=start.position_m[:2], target_rpy_deg=(0., 0., 0.))
+        in_place = sample.calibration.get(arm+"_table_in_place_reference")
+        if in_place:
+            refs["reference_endpoint"] = asdict(EndPose(frame, (*start.position_m[:2], in_place["position_m"][2]),
+                                                        refs["target_rpy_deg"]))
+        if release_ref:
+            refs["released_reference"] = release_ref
+        instruction += f"""
+{arm}_table_regrasp 是远排原地重抓。保持张爪，不撤离、不前伸、不横移。released_reference 如有提供，仅为松爪后示范。
+每一步都使用 fixed_xy_m 和 target_rpy_deg=[0,0,0]，只改变末端 Z。reference_endpoint 是以本次起点 XY 和示范高度
+构成的闭爪前目标。按最新四图检查瓶身、桌面、盘沿和调平时的指尖净空。路径可行时直接下降到目标，
+分步时只规划剩余下降量，不低于目标 Z。未提供目标高度时根据图像对齐瓶底上方约 6 cm 的瓶身。
+仅当预计已到重抓高度、两指包围瓶身且闭合路径有净空时，才返回 is_final_step=true。"""
+    elif task.action == "regrasp":
         instruction += f"""
 水平重抓时，先依据最新四图判断指垫到瓶身的水平距离和高度差。若瓶子仍在前方且前伸路径有净空，
 优先保持指垫与桌面、盘沿的间隙，向前（+X）分步接近，留出调姿空间，再逐步调整高度和俯仰，最后水平接近。
 若下降并减小俯仰时路径被拒绝，结合 arms.{arm}.joints_rad 和拒绝记录改变接近方向，避免在同一处反复下探。
 以夹爪相对桌面的实际方向判断平行，不强求 Pitch 为 0°。仅当预计两指已包围瓶底上方约 6 cm 的瓶身、
 夹爪平行于桌面且闭合路径有净空时才返回 is_final_step=true。"""
-    if task.action == "regrasp" and (table_ref or closed_ref):
+    if task.action == "regrasp" and not far and (table_ref or closed_ref):
         refs = data[arm+"_table_regrasp"] = dict(reference_lift_m=calibration["lift_m"])
         if table_ref:
             refs["reference_endpoint"] = table_ref

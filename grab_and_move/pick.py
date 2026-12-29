@@ -12,8 +12,8 @@ from robot.types import Arm, Vector3
 
 from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
                          completed, descent_complete, lift_complete, planner_check)
-from .pick_gpt import TASKS, VIEWS, BottleDetection, EndPose, GripFailure, PlannedMove, RejectedPlan, Snapshot
-from .pick_motion import MAX_ROTATION_DEG, MAX_STEP_M, pose_error
+from .pick_gpt import VIEWS, BottleDetection, EndPose, GripFailure, PlannedMove, RejectedPlan, Snapshot, pick_tasks
+from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M, pose_error
 from .pick_plan import PlanError
 
 
@@ -108,6 +108,31 @@ def _check_target(current: EndPose, target: EndPose, offset: Vector3, *, rejecti
         raise PlanError("末端目标没有变化")
 
 
+def _in_place_regrasp(arm: Arm, start: Snapshot, current: Snapshot, plan: PlannedMove, *,
+                      upward: bool) -> PlannedMove:
+    """锁定松爪后的末端 XY，允许模型将米制坐标四舍五入到毫米。"""
+    target = plan.target
+    xy = start.pose(arm).position_m[:2]
+    z = target.position_m[2]
+    if any(abs(a-b) > .0005 for a, b in zip(target.position_m[:2], xy)) or any(target.rpy_deg):
+        raise PosePlanRejected("远排原地重抓必须保持起点 XY，Roll、Pitch、Yaw 均为 0°，未下发运动")
+    key = "_table_release_reference" if upward else "_table_in_place_reference"
+    ref = start.calibration.get(arm+key)
+    if ref:
+        goal_z = ref["position_m"][2]
+        if plan.is_final_step:
+            if abs(z-goal_z) > .0005:
+                raise PosePlanRejected("远排重抓末步必须到达参考高度，未下发运动")
+            z = goal_z
+        elif (z >= goal_z if upward else z <= goal_z):
+            raise PosePlanRejected("远排重抓中间点须在到达参考高度之前，未下发运动")
+    dz = z-current.pose(arm).position_m[2]
+    if (dz < 0 if upward else dz > 0):
+        direction = "上移" if upward else "下降"
+        raise PosePlanRejected(f"远排原地重抓只能{direction}，未下发运动")
+    return PlannedMove(EndPose(target.frame, (*xy, z), (0., 0., 0.)), plan.is_final_step)
+
+
 class Planner(Protocol):
     def review_open(self, color: Color, sample: Snapshot, arm: Arm, requirement: str) -> bool: ...
 
@@ -138,9 +163,11 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
-                    failure=None, rejected=None) -> Snapshot:
+                    failure=None, rejected=None, vertical_m: float | None = None) -> Snapshot:
     """抓放共用单个移动子任务。废弃失效观测上的计划，已执行动作不重发。"""
     arm = task.arm
+    if vertical_m is None:
+        vertical_m = LIFT_M[arm]
     descending = task.action in ("table_down", "tray_down")
     check_tray = task.action in ("grasp", "tray_down", "above_tray", "tray_retreat")
     start, previous = current, None
@@ -149,10 +176,10 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
     for turn in range(max_rounds+1):
         verify(current)
         if task.action == "lift":
-            if lift_complete(arm, start, current):
+            if lift_complete(arm, start, current, vertical_m):
                 break
         elif descending:
-            if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down"):
+            if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down", goal=vertical_m):
                 break
         # 接近后重采时，不能沿用旧图的末步预测。下降完成后只复核支撑，不能重复下压。
         elif (previous is not None and not rejections and not mode_retries and not observation_retries
@@ -174,11 +201,14 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         if not devices.confirms_observation(current.observation.observation_id):
             raise PlanError("规划期间观测已被替换")
         try:
+            if task.action in ("regrasp", "table_grasp") and detection.position == arm+"_far":
+                plan = _in_place_regrasp(arm, start, current, plan, upward=task.action == "table_grasp")
+                target = plan.target
             _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
             if task.action == "lift":
-                check_lift_target(arm, start, current, target)
+                check_lift_target(arm, start, current, target, vertical_m)
             if descending:
-                check_descent_target(arm, start, current, target)
+                check_descent_target(arm, start, current, target, vertical_m)
             if check_tray:
                 reason = current.tray_height_error(arm, target)
                 if reason:
@@ -268,7 +298,7 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
             raise PlanError("首帧瓶位与已选标定不符")
         if not devices.confirms_observation(current.observation.observation_id):
             raise PlanError("识别期间观测已被替换")
-        tasks = TASKS[detection.side]
+        tasks = pick_tasks(detection)
         first = 0
         if resuming:
             if detection.side != resume_arm or (resume_regrasp is not None and resume_regrasp.target.frame != resume_arm+"_zero"):
@@ -375,7 +405,8 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                         raise PlanError("滑脱后目标瓶位变化或观测失效，停止重抓")
                     detection = fresh
                     retried = True
-                    index = grasp_index
+                    # 远排初抓滑脱后已经重新张爪，先回到瓶子上方再下降。
+                    index = grasp_index - 1 if tasks[grasp_index-1].action == "above_bottle" else grasp_index
                     continue
                 finally:
                     console.set_lift_arm(None)

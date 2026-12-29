@@ -80,10 +80,12 @@ class PlaceTest(TestCase):
         p = data["arms"][data["arm"]]["endpoint"]
         action = data["subtask"]["action"]
         final = True
-        if "vertical_delta_m" in data:
+        if "in_place_target" in data:
+            p = data["in_place_target"]
+        elif "vertical_delta_m" in data:
             # 从实测起点计算总行程，下降拆成两步。
             dz = data["vertical_delta_m"]
-            if action == "table_down":
+            if action == "table_down" and data["position"].endswith("_near"):
                 dz = -.0937
             if dz < 0 and data["previous_target"] is None:
                 dz /= 2
@@ -91,7 +93,7 @@ class PlaceTest(TestCase):
             p["position_m"][2] = data["subtask_start"]["position_m"][2]+dz
         elif "goal" in data["reference"]:
             goal = data["reference"]["goal"]
-            if action == "above_tray":
+            if action == "above_tray" and data["position"].endswith("_near"):
                 goal["position_m"][2] += .002
             step = max(1., dist(p["position_m"], goal["position_m"])/.09,
                        sum(abs(a-b) for a, b in zip(p["rpy_deg"], goal["rpy_deg"]))/15.)
@@ -190,16 +192,19 @@ class PlaceTest(TestCase):
                 self.place(slot)
                 self.assertEqual(self.grips(), [(side, 1.526), (side, 0.)]*2)
                 self.assertTrue(all(move["arm"] == side for move in self.moves))
-                self.assertEqual(list(dict.fromkeys(m["subtask"]["action"] for m in self.moves)),
-                                 ["above_table", "table_down", "table_retreat", "table_grasp",
-                                  "lift", "above_tray", "tray_down", "tray_retreat"])
+                far = slot.endswith("_far")
+                expected = ["above_table", "table_down", "table_grasp", "lift", "above_tray", "tray_down", "tray_retreat"]
+                if not far:
+                    expected.insert(2, "table_retreat")
+                self.assertEqual(list(dict.fromkeys(m["subtask"]["action"] for m in self.moves)), expected)
                 cal = calibration(slot)
                 for move in self.moves:
                     ref = move["reference"]
                     for p in ref.values():
                         self.assertEqual(p["frame"], side+"_zero")
                     if move["subtask"]["action"] == "table_grasp":
-                        self.assertEqual(ref["goal"], json.loads(json.dumps(cal[side+"_table_place_reference"])))
+                        key = "_table_release_reference" if far else "_table_place_reference"
+                        self.assertEqual(ref["goal"], json.loads(json.dumps(cal[side+key])))
                 self.assertEqual([b["sides"] for k,b in self.http.calls if k == "joints"], [[side]])
 
     def test_final_empty_close_incomplete_blocks_same_arm_home(self):
@@ -249,12 +254,125 @@ class PlaceTest(TestCase):
         self.assertEqual(self.grips()[-1], ("left", 0.))
         self.assertEqual(self.checks[-1]["checkpoint"], "joint_home")
 
+    def test_far_uses_measured_horizontal_poses_in_reverse_order(self):
+        for arm in ("left", "right"):
+            with self.subTest(arm=arm):
+                slot = arm+"_far"
+                self.reset(arm)
+                self.place(slot)
+                raw = json.loads((DEFAULT_CALIBRATION_DIR / (slot+".json")).read_text())
+                def pose(key):
+                    return {k: raw[key+"_reference"][k] for k in ("frame", "position_m", "rpy_deg")}
+                moves = {m["subtask"]["action"]: m for m in self.moves}
+                refs = {k: v["reference"] for k, v in moves.items()}
+                low = pose("table_in_place_closed")
+                high = pose(arm+"_table_release")
+                self.assertEqual(refs["table_down"]["goal"], low)
+                above = refs["above_table"]["goal"]
+                self.assertEqual(above["position_m"][:2], low["position_m"][:2])
+                self.assertAlmostEqual(above["position_m"][2], low["position_m"][2]+.1)
+                self.assertEqual(above["rpy_deg"], [0.]*3)
+                self.assertEqual(refs["table_grasp"], dict(origin=pose("table_in_place"), goal=high))
+                self.assertEqual(refs["lift"], dict(origin=pose("table_lower"), goal=pose(arm+"_table_above")))
+                self.assertEqual(refs["above_tray"]["goal"], pose("tray_lift"))
+                self.assertEqual(refs["tray_down"], dict(origin=pose("tray_lift"), goal=pose("tray_grasp")))
+                self.assertEqual(refs["tray_retreat"], dict(origin=pose("tray_pregrasp"), goal=pose("tray_above")))
+                for action in ("lift", "tray_down"):
+                    ref = refs[action]
+                    self.assertAlmostEqual(moves[action]["vertical_delta_m"],
+                                           ref["goal"]["position_m"][2]-ref["origin"]["position_m"][2])
+                self.assertFalse(any("tray_height_limits" in m for m in self.moves))
+                self.assertNotIn("斜", "".join(self.moves[0]["full_task"]))
+                self.assertEqual(len(self.moves[0]["full_task"]), 12)
+                self.assertGreater(sum(m["subtask"]["action"] == "above_tray" for m in self.moves), 2)
+
+    def test_far_table_regrasp_replans_without_sending_wrong_targets(self):
+        for arm in ("left", "right"):
+            with self.subTest(arm=arm):
+                self.reset(arm)
+                attempts = []
+                def plan(**request):
+                    data = unpack(request)
+                    if data.get("subtask", {}).get("action") != "table_grasp":
+                        return self.model(**request)
+                    attempts.append((data, self.http.pose_count))
+                    p = deepcopy(data["in_place_target"])
+                    if len(attempts) == 1:
+                        p["position_m"][0] += .01
+                    elif len(attempts) == 2:
+                        p["rpy_deg"][2] = 5.
+                    elif len(attempts) == 3:
+                        p["position_m"][2] = data["subtask_start"]["position_m"][2]-.01
+                    elif len(attempts) == 4:
+                        p["position_m"][2] += .01
+                    else:
+                        return self.model(**request)
+                    return answer(dict(capture_seq=data["capture_seq"], blocked=False,
+                                       is_final_step=len(attempts) != 3, **p))
+                self.api.chat.completions.create.side_effect = plan
+                self.place(arm+"_far", confirmation=ConfirmationFree())
+                self.assertEqual(len(attempts), 5)
+                self.assertEqual(len({count for _, count in attempts}), 1)
+                last = attempts[-1][0]
+                self.assertEqual(len(last["rejected_plans"]), 4)
+                self.assertTrue(all(not failure["motion_sent"] for failure in last["rejected_plans"]))
+                start = last["subtask_start"]["position_m"]
+                target = last["in_place_target"]
+                self.assertEqual(target["position_m"][:2], start[:2])
+                self.assertEqual(target["rpy_deg"], [0.]*3)
+                self.assertGreater(target["position_m"][2], start[2])
+                self.assertEqual(target["position_m"][2], last["reference"]["goal"]["position_m"][2])
+                self.assertEqual(self.grips(), [(arm, 1.526), (arm, 0.)]*2)
+
+    def test_far_missing_or_reversed_references_fail_before_control(self):
+        for arm in ("left", "right"):
+            slot = arm+"_far"
+            target = PlaceTarget("green", slot)
+            self.reset(arm)
+            for key in ("table_in_place_closed", "table_release", "tray_above", "tray_lift", "tray_grasp"):
+                with self.subTest(slot=slot, key=key):
+                    cal = calibration(slot)
+                    del cal[arm+"_"+key+"_reference"]
+                    with self.assertRaisesRegex(PlanError, "缺少放瓶参考"):
+                        run_place(self.http, target, cal, self.planner)
+            cal = calibration(slot)
+            cal[arm+"_tray_lift_reference"] = cal[arm+"_tray_grasp_reference"]
+            with self.assertRaisesRegex(PlanError, "参考高度顺序错误"):
+                run_place(self.http, target, cal, self.planner)
+            self.assertFalse(self.http.calls)
+            self.assertFalse(self.moves)
+
+    def test_far_cannot_substitute_common_near_table_height(self):
+        common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
+        raw = json.loads((DEFAULT_CALIBRATION_DIR / "left_far.json").read_text())
+        del raw["left_table_above_reference"]
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "left_far.json").write_text(json.dumps(raw))
+            cal = position_calibration(Path(directory), common, "left_far")
+            with self.assertRaisesRegex(PlanError, "缺少放瓶参考 left_table_above_reference"):
+                references(cal, PlaceTarget("blue", "left_far"))
+
+    def test_far_tray_descent_cannot_exceed_calibrated_distance(self):
+        def wrong(**request):
+            data = unpack(request)
+            if data.get("subtask", {}).get("action") == "tray_down":
+                p = data["subtask_start"]
+                p["position_m"][2] += data["vertical_delta_m"]-.003
+                return answer(dict(capture_seq=data["capture_seq"], blocked=False, is_final_step=True, **p))
+            return self.model(**request)
+        self.api.chat.completions.create.side_effect = wrong
+        for arm in ("left", "right"):
+            self.reset(arm)
+            with self.assertRaisesRegex(PlanError, "下降"):
+                self.place(arm+"_far")
+            self.assertEqual(self.grips(), [(arm, 1.526), (arm, 0.)])
+
     def test_right_far_replans_above_tray_after_singularity(self):
         self.reset("right")
         error = "逆解在奇异点附近不连续，未下发运动"
         def plan(**request):
             data = unpack(request)
-            if data.get("subtask_number") == 8 and not self.http.pose_failures:
+            if data.get("subtask", {}).get("action") == "above_tray" and not self.http.pose_failures:
                 self.http.pose_failures[self.http.pose_count+1] = dict(
                     state="failed", phase="planning", progress=0., error=error)
                 self.moves.append(data)
@@ -264,7 +382,7 @@ class PlaceTest(TestCase):
             return self.model(**request)
         self.api.chat.completions.create.side_effect = plan
         self.assertEqual(self.cli("right_far", "--execute", "--confirmation-mode", "free"), 0)
-        first, retry = [m for m in self.moves if m["subtask_number"] == 8][:2]
+        first, retry = [m for m in self.moves if m["subtask"]["action"] == "above_tray"][:2]
         failure, = retry["rejected_plans"]
         self.assertEqual(failure["error"], error)
         self.assertFalse(failure["motion_sent"])
