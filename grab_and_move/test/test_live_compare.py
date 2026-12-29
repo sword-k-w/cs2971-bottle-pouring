@@ -411,6 +411,33 @@ class LiveCompareTests(TestCase):
         self.assertLess(event["pause_s"], 6.)
         self.assertNotIn("map_interruptions", log)
 
+    def test_recovery_reprojects_behind_old_progress_without_driving_back_to_checkpoint(self):
+        stage = live.load_standard_route("return_home").stages[1]
+
+        def shifted(r, n):
+            if n == 1:
+                r.p = stage.reference[4]
+
+        rc, log, tail = self.run_interruption(shifted, straight=True)
+        self.assertEqual(rc, 0, log.get("error"))
+        event, = log["recoveries"]
+        self.assertLess(event["projected_progress_m"], event["progress_m"]-.25)
+        self.assertGreater(tail[1][0], 0)
+        self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
+    def test_recovery_at_turn_goal_sends_zero_and_advances_once(self):
+        stage = live.load_standard_route("return_home").stages[2]
+
+        def at_goal(r, n):
+            if n == 1:
+                r.p = stage.goal
+
+        rc, log, tail = self.run_interruption(at_goal)
+        self.assertEqual(rc, 0, log.get("error"))
+        self.assertEqual(tail[1], (0., 0.))
+        self.assertGreater(tail[2][0], 0)
+        self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
     def test_map_gap_while_driving_still_aborts_before_next_command(self):
         stage = live.load_standard_route("to_tray_2").stages[3]
         base, guard, recover = Mock(), Mock(), Mock()
@@ -491,10 +518,10 @@ class LiveCompareTests(TestCase):
         self.assertEqual(sum(bool(v or w) for v, w in self.rig.commands), 1)
         self.assertEqual(self.rig.commands[-1], (0., 0.))
 
-    def test_position_change_after_502_never_restarts(self):
+    def test_off_route_after_502_never_restarts(self):
         rc, log, tail = self.run_interruption(lambda r, n: setattr(r, "p", live.BaseGoal(1., 1., 0.)))
         self.assertEqual(rc, 1)
-        self.assertIn("起点不符", log["error"])
+        self.assertIn("偏离当前转向区域", log["error"])
         self.assertFalse(any(v or w for v, w in tail))
 
     def test_resume_from_interrupted_log_and_reject_wrong_location(self):

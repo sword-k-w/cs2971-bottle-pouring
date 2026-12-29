@@ -196,7 +196,7 @@ class TripRecoveryTests(TestCase):
         r = self.rig
         r.drop_map = lambda: sum(v > 0 for v, w in r.commands) >= 12
         r.on_restart = lambda: setattr(r, "p", load_standard_route("to_tray_2").goal)
-        with self.assertRaisesRegex(RobotError, "起点不符"), self.runtime:
+        with self.assertRaisesRegex(RobotError, "无法跟踪当前行驶段"), self.runtime:
             self.outbound()
         self.assertEqual(r.restarts, [len(r.commands)])
         self.assertEqual(r.commands[-1], (0., 0.))

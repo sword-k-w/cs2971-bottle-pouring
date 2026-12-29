@@ -22,7 +22,7 @@ from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_compare, live_pick, live_round_trip as trip
 from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.pick_gpt import POSITION_SIDES
-from grab_and_move.test.route_recovery import manual_drive_position, read_drive_checkpoint
+from grab_and_move.test.route_recovery import read_drive_checkpoint, remaining_motion, resume_position
 from grab_and_move.test.pick_console import (PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume,
                                              opening, stationary)
 from grab_and_move.tools import RUNS
@@ -326,10 +326,11 @@ def run(args):
         precheck = dict(start=monotonic(), samples=[])
         with live_compare.sdk_transport(console, lambda: None, server=server) as base:
             live_compare.route_probe(console, base, precheck)
-        current = manual_drive_position(drive_resume, precheck["samples"])
+        current = resume_position(route, drive_resume, precheck["samples"])
         delta = current.pose.relative_to(drive_resume.pose)
-        print(f"连续 3 帧符合断点要求。相对最后记录前移 {100*delta.x_m:.2f} cm，"
-              f"左移 {100*delta.y_m:.2f} cm，当前阶段进度 {current.progress_m:.3f} m。")
+        detail = remaining_motion(route.stages[current.stage-1], current.pose, current.progress_m)
+        print(f"连续 3 帧符合当前阶段要求。相对最后记录前移 {100*delta.x_m:.2f} cm，"
+              f"左移 {100*delta.y_m:.2f} cm，{detail}。")
     elif not args.resume_prepared or args.check:
         trip.check_start(console, server, route.start, auto_localize=args.execute)
     if args.check:
