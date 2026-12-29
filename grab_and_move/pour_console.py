@@ -22,7 +22,21 @@ class ConsoleHTTPError(RobotError):
 
     def __init__(self, operation, status):
         super().__init__(f"控制台 {operation} HTTP {status}")
+        self.operation = operation
         self.status = status
+
+
+class ControlLost(RobotError):
+    """查询状态时发现本会话不再持有控制权。"""
+
+
+class ReleaseDenied(ConsoleHTTPError):
+    """释放返回 403。由姿态联测核对最后已应答的任务，其余调用方仍按异常处理。"""
+
+    def __init__(self, job_id, prior):
+        super().__init__("control/release", 403)
+        self.job_id = job_id
+        self.prior = prior
 
 
 class PourConsole:
@@ -38,6 +52,7 @@ class PourConsole:
         if not 1 <= self.port <= 65535:
             raise ValueError("控制台端口无效")
         self._token = None
+        self._submitted_job_id = None
         self._next_pulse = 0.
 
     def _call(self, path, body=None, *, timeout_s=1.):
@@ -78,7 +93,7 @@ class PourConsole:
             self._next_pulse = monotonic() + 1.
         status = self._call("status?page=lift-head" if lift else "status?page=arms")
         if self._token and status.get("mine") is not True:
-            raise RobotError("控制台控制权已丢失")
+            raise ControlLost("控制台控制权已丢失")
         if (status.get("estopped") is not False or status.get("fault")
                 or status.get("recovery_only") or (status.get("drive") or {}).get("active")):
             raise RobotError("控制台急停、故障、恢复模式或底盘正在驾驶")
@@ -136,11 +151,14 @@ class PourConsole:
             raise RobotError("未取得控制台令牌")
         self._token = token
         self._next_pulse = 0.
+        self._submitted_job_id = None
+        prior = None
         try:
             if reply.get("recovery_only"):
                 raise RobotError("控制台仅允许恢复")
             yield
-        except BaseException:
+        except BaseException as exc:
+            prior = exc
             # Includes Ctrl+C and ambiguous POST timeouts. Never retry a motion.
             if motion:
                 try:
@@ -151,15 +169,29 @@ class PourConsole:
         finally:
             try:
                 self._call("control/release", {}, timeout_s=lease_timeout)
+            except ConsoleHTTPError as release:
+                if release.status != 403:
+                    raise
+                # 不能让清理阶段的 403 掩盖急停、夹持异常、任务失败、人工中止等。
+                if prior is not None and not (
+                        isinstance(prior, (ControlLost, TransientReadError))
+                        or (isinstance(prior, ConsoleHTTPError) and prior.status == 403
+                            and prior.operation == "control/heartbeat")):
+                    logging.warning("归还控制权时另有异常，%s，保留原故障", release)
+                    raise prior from release
+                raise ReleaseDenied(self._submitted_job_id, prior) from release
             finally:
                 self._token = None
+                self._submitted_job_id = None
 
     def _submit_job(self, path, body):
         if not self._token:
             raise RobotError("尚未取得控制台控制权")
+        self._submitted_job_id = None  # 新请求应答不明时不能使用上一条任务。
         reply = self._call(path, body)
         job = reply.get("job", reply)
-        return reply.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
+        self._submitted_job_id = reply.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
+        return self._submitted_job_id
 
     def joints(self, side, target, speed):
         return self._submit_job("joints", {"side": side, "targets": [list(target)], "speed": speed})

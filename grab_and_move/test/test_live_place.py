@@ -144,6 +144,8 @@ class PlaceTest(TestCase):
                 def disconnect(**request):
                     data = unpack(request)
                     if data["subtask"]["action"] == "tray_down" and data["previous_target"] is not None:
+                        if attempts:
+                            self.assertEqual(request["timeout"], 15.)
                         attempts.append((data["capture_seq"], self.http.pose_count, self.grips()))
                         if len(attempts) <= failures:
                             raise APIConnectionError(request=Mock(headers={}))

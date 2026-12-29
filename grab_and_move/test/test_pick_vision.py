@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 import zlib
 
-from openai import APIConnectionError
+from openai import APIConnectionError, APITimeoutError
 
 from grab_and_move.pick import PickConsole, pick_bottle
 from grab_and_move.pick_check import CheckResult
@@ -125,15 +125,17 @@ class VisionTest(TestCase):
         self.assertEqual([c.args[0] for c in wait.call_args_list], [.2, .4, .8, 1., 1.]*2)
         self.assertEqual([unpack(c.kwargs)["capture_seq"] for c in self.api.call_args_list], [1]*6+[2]*6)
 
-    def test_connection_retry_keeps_original_timeout_budget(self):
-        self.client.timeout = 35.
-        self.api.side_effect = APIConnectionError(request=Mock(headers={}))
-        with patch("grab_and_move.pick_gpt.monotonic", side_effect=[0., 30., 30.2, 34.9]), \
-                patch("grab_and_move.pick_gpt.sleep") as wait, self.assertRaises(APIConnectionError):
-            self.plan.identify_images("blue", observation(1))
-        wait.assert_called_once_with(.2)
-        self.assertEqual(self.api.call_count, 2)
-        self.assertAlmostEqual(self.api.call_args.kwargs["timeout"], 4.8)
+    def test_api_timeout_gives_each_retry_its_own_fifteen_seconds(self):
+        for initial in (35., 40.):
+            with self.subTest(initial=initial), patch("grab_and_move.pick_gpt.sleep") as wait:
+                self.client.timeout = initial
+                self.api.reset_mock()
+                self.api.side_effect = APITimeoutError(request=Mock(headers={}))
+                with self.assertRaises(APITimeoutError):
+                    self.plan.identify_images("blue", observation(1))
+                self.assertEqual([call.kwargs.get("timeout", initial) for call in self.api.call_args_list],
+                                 [initial] + [15.] * 5)
+                self.assertEqual(wait.call_count, 5)
 
     def test_non_connection_error_and_invalid_reply_are_not_retried(self):
         self.api.side_effect = [ValueError("invalid request"), answer({})]
