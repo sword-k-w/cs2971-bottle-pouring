@@ -1365,6 +1365,43 @@ class TripTests(TestCase):
         self.pick_connect.assert_not_called()
         self.openai.assert_not_called()
 
+    def test_return_detects_right_for_read_only_check(self):
+        self.rig.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=0., right=.42)
+        self.assertEqual(self.cli("return", "--check"), 0, self.output.getvalue())
+        self.assertEqual(self.rig.arm, "right")
+        self.assertNotIn("control/acquire", self.rig.calls)
+
+    def test_return_detects_right_for_execution(self):
+        self.rig.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=0., right=.42)
+        self.rig.drive_opening = .41
+        self.assertEqual(self.cli("return", "--execute"), 0, self.output.getvalue())
+        self.assertEqual(self.pick.grips, {"left": 0., "right": .41})
+        log = self.log()
+        self.assertEqual(log["arm"], "right")
+        self.assertEqual(log["right_opening_rad"], .42)
+        self.assertNotIn("left_opening_rad", log)
+
+    def test_return_rejects_ambiguous_grips_or_wrong_explicit_arm(self):
+        self.rig.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=.45, right=.42)
+        self.assertEqual(self.cli("return", "--execute"), 1)
+        self.assertIn("无法唯一判断回程持瓶侧", self.output.getvalue())
+        self.pick.grips["left"] = 1.526
+        self.assertEqual(self.cli("return", "--arm", "left", "--execute"), 1)
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.jobs or self.rig.commands)
+
+    def test_return_stops_on_detected_right_grip_loss(self):
+        self.rig.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=1.526, right=.42)
+        self.rig.drive_opening = .01
+        self.assertEqual(self.cli("return", "--execute"), 1)
+        self.assertIn("right 爪开度异常", self.log()["error"])
+        self.assertEqual(self.rig.commands[-1], (0., 0.))
+        self.assertIsNone(self.rig._token)
+
     def test_right_return_monitors_only_holding_gripper(self):
         self.rig.p = load_standard_route("return_home").start
         self.pick.grips.update(left=1.526, right=.42)
