@@ -33,6 +33,36 @@ class Checkpoint:
     progress_m: float
 
 
+class ZeroAckLost(StopUnconfirmed):
+    """Only a transport failure while sending an explicit SDK zero can enter this path."""
+
+    def __init__(self, source, started, reason):
+        self.started = started
+        self.record = dict(source=source, elapsed_ms=1000*(monotonic()-started), error=reason)
+        super().__init__(f"SDK 零速应答丢失（{source}，{reason}）")
+
+
+def transport_error_name(exc):
+    """gRPC is optional in offline runs. Match the RPC status, not exception text."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return type(exc).__name__
+    code = getattr(exc, "code", None)
+    reason = getattr(code(), "name", None) if callable(code) else None
+    return reason if reason in ("DEADLINE_EXCEEDED", "UNAVAILABLE") else None
+
+
+def request_zero(base, source):
+    """Never classify a rejected command or a nonzero write as a lost zero reply."""
+    started = monotonic()
+    try:
+        base.stop_base()
+    except Exception as exc:
+        reason = transport_error_name(exc)
+        if reason is None:
+            raise
+        raise ZeroAckLost(source, started, reason) from exc
+
+
 def as_goal(p):
     return BaseGoal(p.x_m, p.y_m, p.yaw_rad)
 
@@ -110,7 +140,7 @@ def stationary(base, guard, timeout=3., *, reference=None):
 
 
 def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None,
-              started=None, stopped_pose=None):
+              started=None, stopped_pose=None, recover_watchdog=None):
     changed = monotonic()
     start = changed if started is None else started
     progress = resume.progress_m if resume else 0.
@@ -133,8 +163,10 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
             try:
                 if last is None or stage is None:
                     raise
-                # No retry around a velocity write. Keep the original goal and along-track progress.
-                base.stop_base()
+                if recover_watchdog:
+                    request_zero(base, "feedback")
+                else:
+                    base.stop_base()
                 guard.disarm()
             finally:
                 if log is not None:
@@ -190,13 +222,21 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
                 anchor, changed = p, t
             if not reached and t-changed > 2.:
                 raise RobotError("连续 2 秒无进展")
-        last = sample
         if log is not None:
             row.update(v=v, w=w, progress_m=progress)
         guard.check()
         sent = monotonic()
         if reached:
-            base.stop_base()
+            if recover_watchdog and last is not None:
+                try:
+                    request_zero(base, "stage_end")
+                except ZeroAckLost as exc:
+                    # 已进入到点停车，只做复核和本阶段验收，不能再次追点。
+                    recover_watchdog(base, guard, Checkpoint(index, p, progress), exc)
+                    row["zero_recovered"] = True
+                    break
+            else:
+                base.stop_base()
         else:
             if v or w:
                 guard.arm(MAX_GAP)
@@ -208,6 +248,8 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
             guard.disarm()
             wait_period(t)
             break
+        # 只有已获写入应答的运动采样可作为下一轮的断点。
+        last = sample
         wait_period(t)
 
     actual = stationary(base, guard)
@@ -230,6 +272,8 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
         log.setdefault("origin", point(origin))
     plan = plan_for(origin)
     standard_route = len(plan) == len(END_POSITION_TOL_M)
+    if not standard_route or log is None:
+        recover_watchdog = None
     if resume:
         if not 1 <= resume.stage <= len(plan):
             raise RobotError("续跑阶段无效")
@@ -250,11 +294,12 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
             while True:
                 try:
                     run_stage(base, guard, log, i, stage, standard_route=standard_route,
-                              resume=checkpoint, recover=recover, started=started, stopped_pose=stopped_pose)
+                              resume=checkpoint, recover=recover, started=started, stopped_pose=stopped_pose,
+                              recover_watchdog=recover_watchdog)
                     break
-                except VelocityUpdateTimeout as exc:
-                    # 只恢复当前阶段已收到 SDK 应答的运动。写入异常、退出模式失败等不走此分支。
-                    if not (recover_watchdog and standard_route and log and log["samples"]):
+                except (VelocityUpdateTimeout, ZeroAckLost) as exc:
+                    # 只从当前阶段已应答的运动断点恢复。非零写入异常和模式切换失败不走此分支。
+                    if not (recover_watchdog and log["samples"]):
                         raise
                     last = log["samples"][-1]
                     if last["stage"] != i or "write_ms" not in last or not (last["v"] or last["w"]):

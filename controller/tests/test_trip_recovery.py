@@ -260,6 +260,41 @@ class TripRecoveryTests(TestCase):
         self.assertTrue(row["recoveries"][0]["verified"])
         self.assertIn("TimeoutError arms", row["recoveries"][0]["error"])
 
+    def test_zero_ack_lost_during_feedback_interruption_recovers_in_controller(self):
+        r = self.rig
+        original, command = r._request_once, r.set_velocity
+        interrupted = []
+
+        def request(path, body):
+            if (not interrupted and path == "status?page=arms" and r.mode == 2
+                    and r.commands and r.commands[-1][0] > 0):
+                interrupted.append(len(r.commands))
+                raise TimeoutError("arms")
+            if path == "stop":
+                return {"ok": True}
+            return original(path, body)
+
+        def velocity(msg, timeout):
+            reply = command(msg, timeout)
+            if interrupted and len(r.commands) == interrupted[0]+1:
+                self.assertEqual(r.commands[-1], (0., 0.))
+                raise ConnectionResetError("zero")
+            return reply
+
+        with patch.object(r, "_request_once", request), patch.object(r, "set_velocity", velocity), self.runtime:
+            self.outbound()
+            self.assertTrue(self.runtime.status.lease_active)
+            self.returning()
+            self.runtime.finish()
+        outbound, returning = map(json.loads, self.route_stream.getvalue().splitlines())
+        self.assertTrue(outbound["ok"] and returning["ok"])
+        event, = outbound["recoveries"]
+        self.assertEqual(event["zero_errors"][0]["error"], "ConnectionResetError")
+        self.assertTrue(event["stop_ack"] and event["zero_ack"] and event["verified"])
+        self.assertFalse(r.restarts)
+        self.assertEqual(self.events.count("prepare_move"), 2)
+        self.assertEqual(self.events.count("finish_move"), 2)
+
     def test_stale_grip_is_distinguished_from_arms_request_timeout(self):
         r = self.rig
         original = r._request_once

@@ -336,7 +336,8 @@ def run(args):
         print("只读检查通过，未申请控制权，未调用 GPT。")
         return
     if not drive_resume:
-        print("行驶中看门狗超时会请求停车，原控制权下复核通过后将自动续跑。全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
+        print("行驶中看门狗超时或零速应答丢失会请求独立停车，原控制权下复核通过后将自动续跑。"
+              "全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
     if args.resume_prepared:
         print("将跳过抓瓶和移动准备，继续至托盘 2 倾倒准备位。请核实原瓶直立夹稳、路径净空且有人值守急停。")
         if input("输入 RESUME 确认续跑，其他输入取消 > ").strip() != "RESUME":
