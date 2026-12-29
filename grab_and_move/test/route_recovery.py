@@ -5,7 +5,8 @@ from math import isfinite, radians
 from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
-from grab_and_move.route_execution import Checkpoint, ZeroAckLost, point, stationary, verify_end, verify_start
+from grab_and_move.route_execution import (Checkpoint, RecoveryPoseGap, ZeroAckLost, point, stationary,
+                                            verify_end, verify_start)
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.test.chassis_console import HeartbeatTimeout
 from grab_and_move.tracking import pose_error, track_drive
@@ -88,6 +89,13 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
             else:
                 console.stationary()
             base.verify_velocity_mode()
+        except RecoveryPoseGap as exc:
+            # 仅在已发零速的复核循环内处理。下一轮 stationary 从新帧开始计时、计数。
+            original_lease_only = True
+            attempt.update(error=str(exc), map_gap_ms=exc.gap_ms)
+            error = exc
+            console.report(f"阶段 {checkpoint.stage} {exc}。保持停车，本轮采样作废。")
+            continue
         except HeartbeatTimeout as exc:
             # 当前轮的地图和里程计样本全部作废。沿用剩余次数和截止时间。
             original_lease_only = True

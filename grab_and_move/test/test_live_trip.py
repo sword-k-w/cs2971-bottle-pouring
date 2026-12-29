@@ -736,6 +736,62 @@ class TripTests(TestCase):
         self.assertTrue(event["watchdog"] and event["verified"])
         self.assertEqual(self.rig.calls.count("control/acquire"), 1)
 
+    def map_gap_trial(self, *, gap_ms=251, timeout_first=False, persistent=False):
+        r = self.rig
+        sample = r.map_sample
+        frames = []
+
+        def delayed():
+            if not (r._guard and r._guard.rechecking):
+                return sample()
+            frames.append((r.now, len(r.commands)))
+            if timeout_first and len(frames) == 1:
+                raise TimeoutError("GetPoseStream")
+            row = sample()
+            index = len(frames) - int(timeout_first)
+            if index == 1 or (persistent and index % 2 == 1):
+                # 正常采样周期 100 ms。首帧仍新鲜，下一帧与它的间隔恰好为 gap_ms。
+                stamp = row["header"]["stamp"]
+                ns = stamp["sec"]*10**9 + stamp["nanosec"] - (gap_ms-100)*10**6
+                stamp["sec"], stamp["nanosec"] = divmod(ns, 10**9)
+            return row
+
+        with patch.object(r, "map_sample", delayed):
+            rc, drive, expired = self.watchdog_trial()
+        event, = drive["recoveries"]
+        self.assertTrue(all(count == expired[0]+1 for _, count in frames))
+        self.assertEqual(r.calls.count("control/acquire"), 1)
+        self.assertTrue(event["stop_ack"] and event["zero_ack"])
+        return rc, drive, event, frames
+
+    def test_map_timeout_then_gap_restarts_stationary_window_on_last_attempt(self):
+        rc, drive, event, frames = self.map_gap_trial(timeout_first=True)
+        self.assertEqual(rc, 0, self.output.getvalue())
+        first, second, third = event["attempts"]
+        self.assertIn("GetPoseStream", first["error"])
+        self.assertEqual(second["map_gap_ms"], 251.)
+        self.assertEqual(third["attempt"], 3)
+        self.assertTrue(event["verified"])
+        self.assertLess(event["pause_s"], 10.)
+        # 第一轮超时、第二轮两帧，第三轮必须单独满足 4 帧和 350 ms。
+        self.assertGreaterEqual(len(frames[3:]), 4)
+        self.assertGreaterEqual(frames[-1][0]-frames[3][0], .35)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+
+    def test_map_gap_exactly_250_ms_needs_no_retry(self):
+        rc, _, event, _ = self.map_gap_trial(gap_ms=250)
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertTrue(event["verified"])
+        self.assertEqual(len(event["attempts"]), 1)
+
+    def test_persistent_map_gap_exhausts_shared_attempts_and_stays_stopped(self):
+        rc, drive, event, frames = self.map_gap_trial(persistent=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual([a["map_gap_ms"] for a in event["attempts"]], [251.]*3)
+        self.assertFalse(event["verified"])
+        self.assertFalse(any(v or w for v, w in self.rig.commands[frames[0][1]:]))
+        self.assertTrue(drive["stopped"] and drive["released"])
+
     def heartbeat_trial(self, failure=None):
         """回程第二阶段看门狗停车，首次心跳超时后跟踪原会话的复核顺序。"""
         r = self.rig
