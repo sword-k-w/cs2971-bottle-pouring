@@ -12,8 +12,14 @@ from typing import get_args
 from robot.results import StopResult
 
 from .adapters.mock import build_adaptive_controller
-from .adapters.volume import DEFAULT_TIMEOUT_S, DEFAULT_URL, HttpVolumeReader
+from .adapters.volume import (
+    DEFAULT_TIMEOUT_S,
+    DEFAULT_URL,
+    HttpVolumeReader,
+    ManualVolumeReader,
+)
 from .examples.volume_example import DemoReader
+from .interfaces import VolumeReader
 from .monitor import monitor_progress
 from .records import result_record
 from .state_machine import OperatorAction, TaskEvent, TaskLog, TaskResult, TaskState
@@ -82,7 +88,7 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
             or args.interactive or args.scenario or args.log or args.read_timeout_s is not None
             or args.warn_s is not None or args.check_s is not None):
         parser.error("--mode serial accepts only --color, --target-ml, --position, "
-                     "--robot-ip, --volume-url, --manual-pour and --execute")
+                     "--robot-ip, --volume-url, --manual-volume, --manual-pour and --execute")
     try:
         validate_initial_conditions(task, 0.0)
     except ValueError as exc:
@@ -99,6 +105,8 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
     command = [str(_SERIAL_SCRIPT)]
     if args.manual_pour:
         command.append("--manual-pour")
+    if args.manual_volume:
+        command.append("--manual-volume")
     if args.execute:
         command.append("--execute")
     try:
@@ -144,12 +152,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Mock mL values or below_range, above_range, unreadable, disconnected, error",
     )
     source.add_argument("--volume-url", help=f"Use a phone bridge, e.g. {DEFAULT_URL}")
+    source.add_argument("--manual-volume", action="store_true",
+                        help="Read the current total in mL from the terminal while pouring automatically")
     parser.add_argument("--read-timeout-s", type=float,
                         help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
     parser.add_argument("--log", type=Path, help="JSONL output (logs/controller.jsonl or logs/live.jsonl)")
     args = parser.parse_args(argv)
     if args.manual_pour and args.mode == "mock":
         parser.error("--manual-pour requires --mode live or serial")
+    if args.manual_volume and (args.mode == "mock" or args.manual_pour or args.read_timeout_s is not None):
+        parser.error("--manual-volume requires live or serial mode without --manual-pour or --read-timeout-s")
     if args.round_trip and (args.mode != "mock" or args.gpt):
         parser.error("--round-trip requires mock mode without --gpt")
     if args.mode != "serial" and (args.execute or args.robot_ip is not None):
@@ -158,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--position requires --mode live or serial")
     if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
         parser.error("--read-timeout-s requires --volume-url")
-    reader = None
+    reader: VolumeReader | None = None
     try:
         task = Task(args.color, args.target_ml)
         if args.mode == "mock" and args.volume_url is not None:
@@ -184,10 +196,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             validate_initial_conditions(task, 0.0)
             config = LiveConfig.load(args.config)
-            reader = None if args.manual_pour else HttpVolumeReader(
-                config.volume_url if args.volume_url is None else args.volume_url,
-                timeout_s=config.read_timeout_s if args.read_timeout_s is None else args.read_timeout_s,
-            )
+            if args.manual_volume:
+                reader = ManualVolumeReader(task.target_ml)
+                print("自动倾倒，按提示输入量筒当前总量（mL），不连接手机液量服务。")
+            elif not args.manual_pour:
+                reader = HttpVolumeReader(
+                    config.volume_url if args.volume_url is None else args.volume_url,
+                    timeout_s=config.read_timeout_s if args.read_timeout_s is None else args.read_timeout_s,
+                )
         except (OSError, TypeError, ValueError, OverflowError) as exc:
             parser.error(str(exc))
         if args.check_config:

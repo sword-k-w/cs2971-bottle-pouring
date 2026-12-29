@@ -31,8 +31,10 @@ def _show(value: object) -> str:
 class LiveOutput:
     """Append one timeline per run, even if startup or session cleanup fails."""
 
-    def __init__(self, stream: TextIO, *, mode: Mode = "live") -> None:
+    def __init__(self, stream: TextIO, *, mode: Mode = "live", volume_source: str = "http") -> None:
         self.mode = mode
+        self.volume_source = volume_source
+        self.waiting_for_volume = Event()
         self.stream = stream
         self.run_id = uuid4().hex
         self.lock = Lock()
@@ -50,7 +52,7 @@ class LiveOutput:
                 except OSError as exc:
                     self.write_error = exc
                     message += f"  日志写入失败 {exc}"
-            if not message:
+            if not message or (kind == "idle" and self.waiting_for_volume.is_set()):
                 return
             try:
                 print(message, flush=True)
@@ -100,7 +102,7 @@ class LiveOutput:
         self._last_warnings = warnings
         if (changed and warnings) or rejected:
             message += "  " + " | ".join((*warnings, *rejected))
-        elif phase == TaskState.PAUSED and status and not stop_reason:
+        elif (phase == TaskState.PAUSED or self.waiting_for_volume.is_set()) and status and not stop_reason:
             message = ""  # Keep logging without overwriting the operator prompt.
         if stop_reason:
             message += f"  停止原因 {stop_reason}"
@@ -135,9 +137,14 @@ class ReportingReader:
         self.target_ml = target_ml
 
     def read(self) -> VolumeReading:
-        reading = self.reader.read()
+        if self.output.volume_source == "operator":
+            self.output.waiting_for_volume.set()
+        try:
+            reading = self.reader.read()
+        finally:
+            self.output.waiting_for_volume.clear()
         volume = "?" if reading.volume_ml is None else f"{reading.volume_ml:g}"
         self.output.emit("reading", f"液量 {volume} / {self.target_ml:g} mL"
                          f"  {reading.status} {reading.reason or ''}".rstrip(),
-                         target_ml=self.target_ml, **asdict(reading))
+                         target_ml=self.target_ml, volume_source=self.output.volume_source, **asdict(reading))
         return reading

@@ -1,19 +1,42 @@
-"""Read one sample from the phone camera bridge without running a robot task."""
+"""Read the current cylinder volume from an operator or the phone bridge."""
 
 import argparse
+import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from http.client import HTTPConnection, HTTPException
-import json
 from threading import TIMEOUT_MAX
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..state_machine import TaskAbort
 from ..types import VolumeReading
 
 DEFAULT_URL = "http://127.0.0.1:8444/read"
 DEFAULT_TIMEOUT_S = 15.0
 _MAX_BYTES = 16 * 1024
+
+
+class ManualVolumeReader:
+    """Prompt once per requested measurement, including the baseline and rereads."""
+
+    def __init__(self, target_ml: float) -> None:
+        self.target_ml = target_ml
+
+    def read(self) -> VolumeReading:
+        prompt = (f"目标 {self.target_ml:g} mL，请输入量筒当前总量（mL，空筒填 0），"
+                  "输入 ABORT 中止 > ")
+        while True:
+            try:
+                answer = input(prompt).strip()
+            except (EOFError, KeyboardInterrupt, OSError) as exc:
+                raise TaskAbort("人工读数中断，已取消倾倒") from exc
+            if answer.upper() == "ABORT":
+                raise TaskAbort("操作者取消人工读数")
+            try:
+                return VolumeReading("ok", float(answer))
+            except ValueError:
+                print("请输入非负的有限数值，例如 0 或 12.5。")
 
 
 def decode_read(record: Mapping[str, Any]) -> VolumeReading:

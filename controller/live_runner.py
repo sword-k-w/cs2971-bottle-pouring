@@ -26,6 +26,7 @@ from .adapters.live import (
     build_live_controller,
 )
 from .adapters.round_trip import RoundTrip
+from .adapters.volume import ManualVolumeReader
 from .interfaces import VolumeReader
 from .live_status import LiveOutput, ReportingReader
 from .monitor import monitor_progress
@@ -190,8 +191,10 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, sce
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as stream:
-            output = LiveOutput(stream)
+            source = "operator" if isinstance(reader, ManualVolumeReader) else "http"
+            output = LiveOutput(stream, volume_source="manual" if manual_pour else source)
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
+                        volume_source=output.volume_source,
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
                         site_module=config.site_module, verified_warnings=config.verified_warnings,
                         expected_position=expected_position, manual_pour=manual_pour,
@@ -252,11 +255,11 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     if result is None:
         record = {
             "task": asdict(task), "scenario": scenario, "session_id": runtime.session_id if runtime else None,
-            "manual_pour": manual_pour,
+            "manual_pour": manual_pour, "volume_source": output.volume_source,
             "success": False, "completed": False, "goal_reached": False, "stop": stop_record(stop),
         }
     else:
-        record = result_record(result, "manual" if manual_pour else "http", stop, mode="live")
+        record = result_record(result, output.volume_source, stop, mode="live")
         record.pop("mode")
     if error:
         record["success"] = False

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from controller.adapters.volume import ManualVolumeReader
 from controller.interfaces import PourStopError
 from controller.models.wall_oss import EMBODIMENT, MODEL_VERSION, load_api_key
 from controller.types import (
@@ -98,7 +99,10 @@ def build_parser() -> argparse.ArgumentParser:
     pour.add_argument("--color", choices=("red", "green", "blue", "yellow"), required=True)
     pour.add_argument("--onset-mode", choices=("flow", "volume"), default="flow")
     pour.add_argument("--flow-url")
-    pour.add_argument("--volume-url", required=True)
+    volume = pour.add_mutually_exclusive_group(required=True)
+    volume.add_argument("--volume-url")
+    volume.add_argument("--manual-volume", action="store_true",
+                        help="Enter the current total in mL on the terminal at each reading")
     pour.add_argument("--joint-index", type=int, default=5)
     pour.add_argument("--direction", type=int, choices=(-1, 1), help="default -1 for right J6, +1 otherwise")
     add_policy_arguments(pour)
@@ -256,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             controller = VolumePlan.from_args(args).build(progress=print)
         task = Task(args.color, args.target_ml)
-        reader = VolumeHttpClient(args.volume_url)
+        reader = ManualVolumeReader(task.target_ml) if args.manual_volume else VolumeHttpClient(args.volume_url)
         stop_error = None
         try:
             result = controller.run(task, ready, executor, reader)
@@ -279,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
             report["stop_error"] = stop_error
             print(f"pour failed: {report['error']}")
             print(f"stop unconfirmed: {stop_error}" if stop_error else "hold requested")
+        if args.manual_volume:
+            report["volume_source"] = "operator"
         _save(args.output, report)
         return 0 if report["success"] else 1
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - CLI reports SDK failures

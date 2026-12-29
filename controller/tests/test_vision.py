@@ -423,6 +423,15 @@ class VisionTests(unittest.TestCase):
         result = self.visual_route(True, scenario="test", interrupt=True, error="phone_offline")
         self.assertEqual(result.events[-1].state.value, "ABORTED")
 
+    def test_operator_volume_preserves_probe_reread_pulse_and_return(self):
+        from controller.adapters.volume import ManualVolumeReader
+
+        with patch("builtins.input", side_effect=["0", "5", "5", "40"]) as prompt:
+            result = self.visual_route(None, scenario="test", volume_reader=ManualVolumeReader(40))
+        self.assertEqual(prompt.call_count, 4)
+        self.assertTrue(result.goal_reached)
+        self.assertEqual(result.pour.attempts, 2)
+
     def test_manual_pour_releases_and_reclaims_then_places_without_reading(self):
         result = self.visual_route(None, manual="DONE", scenario="test")
         self.assertTrue(result.success)
@@ -443,7 +452,7 @@ class VisionTests(unittest.TestCase):
         self.visual_route(None, manual="drift", error="持瓶臂偏离粗调参考位")
 
     def visual_route(self, flow_ok, warnings=(), scenario="experiment", *, operator=None,
-                     interrupt=False, early=False, error=None, top_up=False, manual=None):
+                     interrupt=False, early=False, error=None, top_up=False, manual=None, volume_reader=None):
         from contextlib import nullcontext
         from functools import partial
 
@@ -611,8 +620,10 @@ class VisionTests(unittest.TestCase):
             records[-1:-1] = [{"status": "unreadable", "reason": "phone_offline"}] * 2
         if top_up:
             records.insert(-1, {"status": "ok", "volume_ml": 5.})
+        if not manual and volume_reader is None:
+            volume_reader = DemoReader(records)
         runtime, controller = build(
-            self.fake, reader=None if manual else DemoReader(records), operator=operator, scenario=scenario,
+            self.fake, reader=volume_reader, operator=operator, scenario=scenario,
             manual_pour=manual is not None,
             pinch_pose=hooks.pinch_pose, ik=hooks.ik,
             adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526),
