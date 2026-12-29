@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from grab_and_move.test import live_compare as live
+from grab_and_move.route_execution import run_stage
 from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.test.simulate_tracking import advance
 from robot.errors import RobotError, TransientReadError
@@ -394,6 +395,31 @@ class LiveCompareTests(TestCase):
                 self.assertEqual(len(event["attempts"]), 3)
                 self.assertTrue(any(v or w for v, w in tail))
                 self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
+    def test_ordinary_stop_rechecks_map_gap_on_original_lease(self):
+        def gap(r, n):
+            if n == 2:
+                r.sleep(.151)
+
+        rc, log, _ = self.run_interruption(gap)
+        self.assertEqual(rc, 0, self.errors.getvalue())
+        event, = log["recoveries"]
+        first, second = event["attempts"]
+        self.assertEqual(first["map_gap_ms"], 251.)
+        self.assertEqual(second["attempt"], 2)
+        self.assertTrue(event["verified"])
+        self.assertLess(event["pause_s"], 6.)
+        self.assertNotIn("map_interruptions", log)
+
+    def test_map_gap_while_driving_still_aborts_before_next_command(self):
+        stage = live.load_standard_route("to_tray_2").stages[3]
+        base, guard, recover = Mock(), Mock(), Mock()
+        guard.health.side_effect = [False, True]
+        base.get_map_pose.side_effect = [NS(**vars(stage.start), stamp_ns=ns) for ns in (0, 251_000_000)]
+        with self.assertRaisesRegex(RobotError, "地图位姿跳变或断帧"):
+            run_stage(base, guard, None, 4, stage, standard_route=True, recover=recover)
+        base.set_base_velocity.assert_called_once()
+        recover.assert_not_called()
 
     def test_separate_sdk_outages_reset_after_verified_motion(self):
         r = self.rig

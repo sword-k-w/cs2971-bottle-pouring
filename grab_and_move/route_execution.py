@@ -33,6 +33,15 @@ class Checkpoint:
     progress_m: float
 
 
+class RecoveryPoseGap(RobotError):
+    """仅停车复核循环可以丢弃本轮采样后重试。"""
+
+    def __init__(self, gap_ns):
+        self.gap_ms = gap_ns / 1e6
+        super().__init__(f"恢复检查期间地图位姿断帧，帧间隔 {self.gap_ms:.3f} ms，"
+                         f"上限 {MAX_GAP*1000:g} ms")
+
+
 class ZeroAckLost(StopUnconfirmed):
     """Only a transport failure while sending an explicit SDK zero can enter this path."""
 
@@ -131,8 +140,12 @@ def stationary(base, guard, timeout=3., *, reference=None):
         pose = as_goal(frame)
         if reference is not None:
             verify_start(pose, reference)
-            if previous_ns is not None and not 0 < frame.stamp_ns-previous_ns <= MAX_GAP*1e9:
-                raise RobotError("恢复检查期间地图位姿断帧")
+            if previous_ns is not None:
+                gap_ns = frame.stamp_ns - previous_ns
+                if gap_ns <= 0:
+                    raise RobotError("恢复检查期间地图位姿时间戳未递增")
+                if gap_ns > MAX_GAP*1e9:
+                    raise RecoveryPoseGap(gap_ns)
             previous_ns = frame.stamp_ns
         return pose, moving
 
