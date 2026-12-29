@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from math import radians
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -561,6 +562,8 @@ class TripTests(TestCase):
     def test_map_loss_mid_drive_restarts_and_resumes_progress(self):
         r = self.rig
         r.drop_map = lambda: sum(v > 0 for v, w in r.commands) >= 12
+        # 定位重启后沿原段前移超过跟踪器正常的 18 cm 搜索窗口。
+        r.on_restart = lambda: setattr(r, "p", load_standard_route("to_tray_2").stages[1].reference[10])
         self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
         self.assertEqual(len(r.restarts), 1)
         self.openai.assert_called_once()
@@ -568,6 +571,7 @@ class TripTests(TestCase):
         event, = drive["map_interruptions"]
         self.assertEqual(event["stage"], 2)
         self.assertGreater(event["progress_m"], 0)
+        self.assertGreater(drive["projected_progress_m"], event["progress_m"] + .3)
         self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
         self.assertEqual(len(r.jobs), 6)
         self.assertIsNone(r._token)
@@ -709,6 +713,36 @@ class TripTests(TestCase):
         self.assertIsNone(r._token)
         self.assertFalse(r.restarts)
         return result, self.log()["steps"][int(returning)], expired
+
+    def test_return_watchdog_recalculates_remaining_turn_after_coasting(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        r.height = .40
+        self.pick.grips["left"] = .52
+        send = r._request_once
+        expired = []
+
+        def delayed(path, body, *, timeout_s):
+            reply = send(path, body, timeout_s=timeout_s)
+            if path == "stop":
+                # 模拟回程第三阶段沿转向方向滑行 3.18° 后停稳。
+                r.p = BaseGoal(r.p.x_m, r.p.y_m, expired[0]-radians(3.18))
+                return {"ok": True}
+            if (path == "status?page=arms" and not expired and r.commands
+                    and r.commands[-1][1] < -.1 and r.p.x_m < .4
+                    and radians(129) < r.p.yaw_rad < radians(131)):
+                expired.append(r.p.yaw_rad + .012)
+                r.sleep(.26)
+            return reply
+
+        with patch.object(r, "_request_once", delayed):
+            self.assertEqual(self.cli("return", "--execute"), 0, self.output.getvalue())
+        drive = self.log()["steps"][1]
+        event, = drive["recoveries"]
+        self.assertTrue(event["watchdog"] and event["verified"])
+        self.assertEqual(event["stage"], 3)
+        self.assertAlmostEqual(event["pose"][2]-event["stopped_pose"][2], radians(3.18))
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
 
     def test_watchdog_resumes_return_on_original_lease_and_monitors_again(self):
         result, drive, expired = self.watchdog_trial(returning=True, outages=2)
@@ -1415,7 +1449,7 @@ class TripTests(TestCase):
         r.on_restart = lambda: setattr(r, "p", load_standard_route("return_home").start)
         self.assertEqual(self.outbound("green"), 1)
         self.assertEqual(r.restarts, [len(r.commands)])
-        self.assertIn("起点不符", self.log()["error"])
+        self.assertIn("偏离当前转向区域", self.log()["error"])
         self.assertEqual(len(r.jobs), 3)
         self.assertIsNone(r._token)
 
@@ -1617,8 +1651,19 @@ class TripTests(TestCase):
         self.assertNotIn("sdk_mode", self.rig.calls)
         self.assertFalse(self.rig.commands or self.rig.jobs or self.rig._token)
 
+    def test_manual_drive_check_accepts_shifts_within_current_stage(self):
+        path = self.drive_checkpoint()
+        stage = load_standard_route("to_tray_2").stages[1]
+        for pose in (stage.reference[1], stage.reference[13], BaseGoal(.112, -.26, -1.51)):
+            with self.subTest(pose=pose):
+                self.rig.p = pose
+                self.assertEqual(self.cli("carry", "--resume-drive", str(path), "--check"), 0,
+                                 self.output.getvalue())
+                self.assertNotIn("control/acquire", self.rig.calls)
+                self.assertFalse(self.rig.commands)
+
     def test_manual_drive_rejects_mismatch_or_lost_localization_before_control(self):
-        for fault in ("grip", "lateral", "forward", "map", "released", "wrong_robot", "no_ack"):
+        for fault in ("grip", "lateral", "map", "released", "wrong_robot", "no_ack"):
             with self.subTest(fault=fault):
                 path = self.drive_checkpoint()
                 data = json.loads(path.read_text())
@@ -1626,9 +1671,7 @@ class TripTests(TestCase):
                 if fault == "grip":
                     self.pick.grips["left"] = .65
                 if fault == "lateral":
-                    self.rig.p = BaseGoal(.112, -.26, -1.51)
-                if fault == "forward":
-                    self.rig.p = BaseGoal(.081, -.32, -1.51)
+                    self.rig.p = BaseGoal(.18, -.26, -1.51)
                 if fault == "released":
                     data["steps"][-1]["released"] = False
                 if fault == "wrong_robot":

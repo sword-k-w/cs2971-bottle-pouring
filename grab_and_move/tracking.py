@@ -47,11 +47,11 @@ def track_rotation(current: BaseGoal, goal: BaseGoal) -> ControlOutput:
     return _turn(error, ROTATION_TOL_RAD)
 
 
-def _project(current: BaseGoal, stage: Stage, progress: float) -> float:
-    """投影到当前行驶段附近的折线。限制进度回退、跳转和横向偏离。"""
+def _project(current: BaseGoal, stage: Stage, progress: float | None) -> float:
+    """恢复时搜索整个当前段，连续行驶时只搜索上次进度附近。"""
     along = 0.
     best = float("inf")
-    result = progress
+    result = 0.
     for a, b in zip(stage.reference, stage.reference[1:]):
         dx, dy = b.x_m-a.x_m, b.y_m-a.y_m
         length = a.distance(b)
@@ -61,11 +61,11 @@ def _project(current: BaseGoal, stage: Stage, progress: float) -> float:
         f = min(1., max(0., f))
         s = along + f*length
         along += length
-        if not progress-MAX_DEVIATION_M <= s <= progress+LOOKAHEAD_M:
+        if progress is not None and not progress-MAX_DEVIATION_M <= s <= progress+LOOKAHEAD_M:
             continue
         d = current.distance(BaseGoal(a.x_m+f*dx, a.y_m+f*dy, 0.))
         if d < best:
-            best, result = d, max(progress, s)
+            best, result = d, s if progress is None else max(progress, s)
     if best > MAX_DEVIATION_M:
         raise TrackingError("偏离参考轨迹或进度跳变")
     return result
@@ -82,9 +82,9 @@ def _ahead(stage: Stage, s: float) -> BaseGoal:
     return stage.goal
 
 
-def track_drive(current: BaseGoal, stage: Stage, progress: float) -> tuple[ControlOutput, float]:
-    """Pure Pursuit。进度单位为米，每个 DRIVE 阶段独立从零开始。"""
-    if stage.kind != "DRIVE" or not 0 <= progress <= stage.length_m:
+def track_drive(current: BaseGoal, stage: Stage, progress: float | None) -> tuple[ControlOutput, float]:
+    """进度单位为米。新阶段从零开始，停车恢复传 None 从地图位姿重新投影。"""
+    if stage.kind != "DRIVE" or (progress is not None and not 0 <= progress <= stage.length_m):
         raise TrackingError("行驶阶段或进度无效")
     distance, yaw_error = pose_error(current, stage.goal)
     progress = _project(current, stage, progress)

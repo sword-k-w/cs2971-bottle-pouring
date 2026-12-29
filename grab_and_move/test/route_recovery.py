@@ -1,12 +1,12 @@
 """标准路线的断流恢复和已退出试验的断点校验。"""
 
 import json
-from math import isfinite, radians
+from math import degrees, isfinite, radians
 from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
-from grab_and_move.route_execution import (Checkpoint, RecoveryPoseGap, ZeroAckLost, point, stationary,
-                                            verify_end, verify_start)
+from grab_and_move.route_execution import (Checkpoint, RecoveryPoseGap, ZeroAckLost, point, stage_command,
+                                            stationary, verify_end, verify_start)
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.test.chassis_console import HeartbeatTimeout
 from grab_and_move.tracking import pose_error, track_drive
@@ -41,12 +41,19 @@ class RouteRecovery:
         return self.attempts
 
 
-def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, auto_localize=False):
+def remaining_motion(stage, pose, progress):
+    if stage.kind == "ROTATE":
+        return f"剩余转角 {degrees(angle(stage.goal.yaw_rad-pose.yaw_rad)):+.2f}°"
+    return f"沿参考线剩余 {stage.length_m-progress:.3f} m"
+
+
+def recover_feedback(console, log, base, guard, checkpoint, error, *, route, recovery, auto_localize=False):
     """普通读故障已有零速应答。看门狗超时须另验独立停车和 SDK 零速，始终使用原租约。"""
     if auto_localize and isinstance(error, MapStreamUnavailable):
         raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
     events = log.setdefault("recoveries", [])
     watchdog = isinstance(error, (VelocityUpdateTimeout, ZeroAckLost))
+    at_goal = isinstance(error, ZeroAckLost) and error.record["source"] == "stage_end"
     start = min(guard.deadline, monotonic()) if watchdog else monotonic()
     if isinstance(error, ZeroAckLost):
         start = min(start, error.started)
@@ -81,8 +88,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
                     break
                 guard.heartbeat()
                 attempt["heartbeat_ack"] = True
-            stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()),
-                                 reference=checkpoint.pose)
+            stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()), recovering=True)
             if original_lease_only and auto_localize:
                 # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
                 console.stationary(retry=False)
@@ -115,12 +121,18 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
             error = exc
             attempt["error"] = str(exc)
             continue
+        detail = "到点停车，验收本阶段"
+        if not at_goal:
+            stage = route.stages[checkpoint.stage-1]
+            _, progress = stage_command(stage, stopped, None)
+            event["projected_progress_m"] = progress
+            detail = remaining_motion(stage, stopped, progress)
         if monotonic() >= deadline:
             break
         if watchdog:
             guard.finish_watchdog_recheck()
         event.update(verified=True, stopped_pose=point(stopped), pause_s=monotonic()-start)
-        console.report(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。")
+        console.report(f"定位、停稳、控制权及模式复核通过，阶段 {checkpoint.stage} {detail}。")
         return stopped
     if console.heartbeat_pending:
         raise RobotError("停车复核未能确认原控制权和心跳，保持停车并退出") from error
@@ -197,24 +209,16 @@ def read_drive_checkpoint(path, server, *, arm="left"):
     return checkpoint, opening, data.get("color")
 
 
-def manual_drive_position(checkpoint, samples):
-    """冷启动只允许在原阶段内核对小幅停车位移，绝不向下一阶段跳转。"""
-    stage = load_standard_route("to_tray_2").stages[checkpoint.stage-1]
+def resume_position(route, checkpoint, samples, *, at_start=False):
+    """接管前逐帧检查当前阶段能否继续，不使用旧位姿和旧进度限制停车位移。"""
+    stage = route.stages[checkpoint.stage-1]
     if len(samples) != 3:
         raise RobotError("需要三帧有效的地图位姿")
     for row in samples:
         pose = _pose(row["pose"])
-        progress = checkpoint.progress_m
-        if stage.kind == "DRIVE":
-            _, progress = track_drive(pose, stage, progress)
-            advance = progress - checkpoint.progress_m
-            delta = pose.relative_to(checkpoint.pose)
-            # 只抵消沿原路线前行的部分。横向、后退及航向仍按断点容差检查。
-            if advance > .05 or pose.distance(checkpoint.pose) > .05:
-                raise RobotError("停车位移超过 5 cm，不能从原断点恢复")
-            verify_start(delta, BaseGoal(advance, 0., 0.))
-        else:
-            verify_start(pose, checkpoint.pose)
+        if at_start:
+            verify_start(pose, stage.start, stage_index=checkpoint.stage)
+        _, progress = stage_command(stage, pose, None)
     return Checkpoint(checkpoint.stage, pose, progress)
 
 

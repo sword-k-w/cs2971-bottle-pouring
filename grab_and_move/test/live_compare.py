@@ -14,8 +14,8 @@ from time import monotonic, sleep
 
 from grab_and_move.routes import BaseGoal, ROUTES, Stage, angle, load_standard_route
 from grab_and_move.test.chassis_console import ChassisConsole
-from grab_and_move.test.route_recovery import (MAX_RECOVERY_ATTEMPTS, RouteRecovery, manual_drive_position,
-                                                read_checkpoint, recover_feedback)
+from grab_and_move.test.route_recovery import (MAX_RECOVERY_ATTEMPTS, RouteRecovery, read_checkpoint,
+                                                recover_feedback, remaining_motion, resume_position)
 from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import read_ground_error
 from grab_and_move.route_execution import (Checkpoint, ZeroAckLost, follow_stages, point, request_zero,
@@ -363,8 +363,6 @@ class Guard(VelocityGuard):
 
 
 def stages_for(trial, origin):
-    if trial in ROUTES:
-        return load_standard_route(trial).stages
     x, y, a = point(origin)
     if trial == "turn":
         goal = BaseGoal(x, y, angle(a+radians(12)))
@@ -470,28 +468,26 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
     guard = Guard(console)
     interruption = None
     recover = None
-    if log["trial"] in ROUTES:
+    route = load_standard_route(log["trial"]) if log["trial"] in ROUTES else None
+    if route:
         if not manual_resume:
-            recover = partial(recover_feedback, console, log, recovery=recovery, auto_localize=auto_localize)
-        log["map_name"] = load_standard_route(log["trial"]).map_name
+            recover = partial(recover_feedback, console, log, route=route, recovery=recovery,
+                              auto_localize=auto_localize)
+        log["map_name"] = route.map_name
     with sdk_transport(console, guard.check, server=server, log=log) as base:
         # Keep these samples separate from motion metrics and never use them to drive.
         precheck = log["precheck"] = {"start": log["start"], "samples": []}
         try:
             route_probe(console, base, precheck, auto_localize=auto_localize,
                         recovering=bool(recovery and recovery.attempts))
-            if manual_resume:
-                resume = manual_drive_position(resume, precheck["samples"])
+            if resume:
+                # 阶段交界处尚未发送下一段指令，仍按新阶段起点验收。
+                at_start = bool(log["stages"] and log["samples"][-1]["stage"] < resume.stage)
+                resume = resume_position(route, resume, precheck["samples"], at_start=at_start)
                 log.update(resume_pose=point(resume.pose), projected_progress_m=resume.progress_m)
-            if resume or auto_localize:
-                expected = resume.pose if resume else load_standard_route(log["trial"]).start
+            elif auto_localize:
                 for sample in precheck["samples"]:
-                    verify_start(BaseGoal(*sample["pose"]), expected, stage_index=None if resume else 1)
-                if resume and log["stages"] and log["samples"][-1]["stage"] < resume.stage:
-                    # 在两阶段交界处断流，下一段的起点容差可能比断点容差更严。
-                    stage = load_standard_route(log["trial"]).stages[resume.stage-1]
-                    for sample in precheck["samples"]:
-                        verify_start(BaseGoal(*sample["pose"]), stage.start, stage_index=resume.stage)
+                    verify_start(BaseGoal(*sample["pose"]), route.start, stage_index=1)
         except (OSError, RobotError) as exc:
             prefix = "行驶前定位检查失败。" if auto_localize else "接管前定位检查失败，未申请控制权，未发送运动指令。"
             raise RobotError(prefix + str(exc)) from exc
@@ -499,7 +495,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
             # 持瓶联测还需要为夹持反馈及停车留出时间。
             base.pose_timeout_s = .10
         if resume and auto_localize:
-            console.report(f"断点复核通过，续跑阶段 {resume.stage}，进度 {resume.progress_m:.3f} m。")
+            detail = remaining_motion(route.stages[resume.stage-1], resume.pose, resume.progress_m)
+            console.report(f"断点复核通过，续跑阶段 {resume.stage}，{detail}。")
         log.update(stopped=False, released=False)
         with trial_control(console, log):
             try:
@@ -508,7 +505,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
                 with guard:
                     try:
                         with console.drive_feedback(guard) if auto_localize or manual_resume else nullcontext():
-                            follow_stages(base, guard, lambda origin: stages_for(log["trial"], origin),
+                            plan_for = (lambda _: route.stages) if route else partial(stages_for, log["trial"])
+                            follow_stages(base, guard, plan_for,
                                           log=log, recover=recover, resume=resume,
                                           recover_watchdog=recover if auto_localize else None)
                     except (MapStreamUnavailable, TransientReadError) as exc:
