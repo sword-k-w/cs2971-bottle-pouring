@@ -26,7 +26,7 @@ authorization**.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -42,8 +42,8 @@ from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdap
 
 # SDK calls each live wrapper must map, for the real-machine verification pass:
 # connect      -> channel setup and read-only handshake
-# read_state   -> sequential getters for status, joints, lift, head, odometry
-#                 (host receive times; whether any call is atomic is unverified)
+# read_state   -> status plus the requested device getters (joints, lift, head,
+#                 odometry); host receive times, atomicity unverified
 # read_frame   -> one camera frame per source; device timestamp if the SDK
 #                 reports one, host receive time otherwise
 # acquire      -> set_work_mode(SDK) plus the console lease, exclusive
@@ -97,7 +97,8 @@ class X1Connection(Protocol):
     """
 
     def connect(self, timeout_s: float) -> None: ...
-    def read_state(self, timeout_s: float) -> Mapping[str, Mapping]: ...
+    def read_state(self, timeout_s: float,
+                   devices: Collection[str] | None = None) -> Mapping[str, Mapping]: ...
     def read_frame(self, source: str, timeout_s: float) -> SensorFrame: ...
     def acquire(self, timeout_s: float) -> None:
         """Return only on exclusive acquisition. Roll back partial work on failure."""
@@ -124,11 +125,20 @@ class X1Connection(Protocol):
         ...
 
 
+# One polling round in the archive entry format. The status report is always
+# read; the other sources are optional per round.
+_ALL_STATE_DEVICES = ("start", "joints", "lift", "head", "odom")
+
+
 class X1Backend:
     """``SessionBackend`` over one injected ``X1Connection``.
 
     Feedback translation reuses the offline adapter; site policy lives in the
     injected ``AdapterLimits`` (sync tolerance, joint ranges, benign faults).
+
+    A partial round (``devices`` given) reuses the last accepted reading for
+    every device it does not cover, marked ``cached`` for the adapter. Only
+    accepted rounds update that cache, so a rejected round never poisons it.
     """
 
     def __init__(self, connection: X1Connection, pinch_pose: PinchPose,
@@ -144,6 +154,7 @@ class X1Backend:
         self._session_id: str | None = None
         self._sample_seq = 0
         self.latest_sample: OfflineFeedback | None = None
+        self._last_round: dict[str, Mapping] = {}
         self._opened = False
         self._acquired = False
         self.rollback_errors: list[Exception] = []
@@ -154,13 +165,30 @@ class X1Backend:
         self._session_id = session_id
         self._opened = True
 
-    def feedback(self, timeout_s: float) -> RobotFeedback:
+    def feedback(self, timeout_s: float,
+                 devices: Collection[str] | None = None) -> RobotFeedback:
         if not self._opened:
             raise RobotError("not_connected")
         assert self._session_id is not None
         deadline = self._clock() + timeout_s
         request = self._lift_request()
-        round_data = self._connection.read_state(timeout_s)
+        fresh = self._connection.read_state(timeout_s, devices)
+        if devices is None:
+            round_data = dict(fresh)
+        else:
+            round_data = {}
+            for name in devices:
+                entry = fresh.get(name)
+                if entry is None:
+                    raise RobotError(f"missing_requested_state:{name}")
+                round_data[name] = entry
+            for name in _ALL_STATE_DEVICES:
+                if name in round_data:
+                    continue
+                cached = self._last_round.get(name)
+                if cached is None:
+                    raise RobotError(f"missing_cached_state:{name}")
+                round_data[name] = {**cached, "cached": True}
         result = self._adapter.adapt(round_data, self._session_id, self._sample_seq + 1,
                                      now_s=self._clock())
         self.latest_sample = result
@@ -170,6 +198,7 @@ class X1Backend:
         if not result.usable:
             raise RobotError("unverified_feedback: " + "; ".join(result.rejections))
         self._sample_seq += 1
+        self._last_round = round_data
         assert result.feedback is not None
         return result.feedback
 

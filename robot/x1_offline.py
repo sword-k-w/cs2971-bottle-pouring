@@ -83,10 +83,13 @@ class AdapterLimits:
     benign_component_faults: tuple[str, ...] = ()
     accepted_missing_health: tuple[str, ...] = ()
     sync_warning_only: bool = False
+    split_base_reads: bool = False
 
     def __post_init__(self) -> None:
         if type(self.sync_warning_only) is not bool:
             raise ValueError("Expected boolean sync_warning_only")
+        if type(self.split_base_reads) is not bool:
+            raise ValueError("Expected boolean split_base_reads")
         for name, value in (("sync_tolerance_s", self.sync_tolerance_s),
                             ("joint_tolerance_rad", self.joint_tolerance_rad),
                             ("lift_tolerance_m", self.lift_tolerance_m)):
@@ -134,6 +137,7 @@ class OfflineFeedback:
     warnings: tuple[str, ...]
     time_sources: Mapping[str, str]
     lift_pair: LiftPair | None = None
+    cached: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         for name, values in (("rejections", self.rejections), ("warnings", self.warnings)):
@@ -144,6 +148,9 @@ class OfflineFeedback:
             raise ValueError("Rejected rounds must not carry feedback")
         if not isinstance(self.time_sources, Mapping):
             raise TypeError("Expected time source provenance")
+        if not isinstance(self.cached, frozenset) or \
+                any(not isinstance(name, str) for name in self.cached):
+            raise ValueError("Expected frozenset of cached source names")
 
     @property
     def usable(self) -> bool:
@@ -169,6 +176,7 @@ class X1OfflineAdapter:
         rejections: set[str] = set()
         sources: dict[str, str] = {}
         times: dict[str, float] = {}
+        cached_names: set[str] = set()
 
         def sample(name: str, *, required: bool) -> Mapping | None:
             device_entry = round_data.get(name)
@@ -178,6 +186,8 @@ class X1OfflineAdapter:
                 return None
             if not isinstance(device_entry, Mapping):
                 raise TypeError(f"Malformed {name} sample")
+            if device_entry.get("cached") is True:
+                cached_names.add(name)
             msg = device_entry.get("msg")
             if not isinstance(msg, Mapping):
                 raise TypeError(f"Malformed {name} message")
@@ -416,20 +426,28 @@ class X1OfflineAdapter:
                     rejections.add(f"invalid_pinch_pose:{side}")
 
         # Synchronization uses host receive times; device clocks stay unverified.
+        # Cached entries only fill in devices the round did not read: they are
+        # exempt from sync, age and future checks and reported as a warning.
         if times:
-            span = max(times.values()) - min(times.values())
-            if span > self._limits.sync_tolerance_s:
-                if not (self._limits.sync_warning_only and now_s is not None
-                        and self._limits.max_age_s is not None):
-                    rejections.add("sampling_out_of_sync")
-                warnings.add(f"sample span {span:.3f}s exceeds "
-                             f"{self._limits.sync_tolerance_s}s tolerance")
-            if now_s is not None:
-                if max(times.values()) > now_s:
-                    rejections.add("future_sample")
-                if self._limits.max_age_s is not None and \
-                        any(t < now_s - self._limits.max_age_s for t in times.values()):
-                    rejections.add("stale_sample")
+            fresh_times = {name: value for name, value in times.items()
+                           if name not in cached_names}
+            if fresh_times:
+                span = max(fresh_times.values()) - min(fresh_times.values())
+                if span > self._limits.sync_tolerance_s:
+                    if not (self._limits.sync_warning_only and now_s is not None
+                            and self._limits.max_age_s is not None):
+                        rejections.add("sampling_out_of_sync")
+                    warnings.add(f"sample span {span:.3f}s exceeds "
+                                 f"{self._limits.sync_tolerance_s}s tolerance")
+                if now_s is not None:
+                    if max(fresh_times.values()) > now_s:
+                        rejections.add("future_sample")
+                    if self._limits.max_age_s is not None and \
+                            any(t < now_s - self._limits.max_age_s
+                                for t in fresh_times.values()):
+                        rejections.add("stale_sample")
+            if cached_names:
+                warnings.add("cached readings: " + ", ".join(sorted(cached_names)))
 
         device_sources = {
             "left_arm": sources.get("joints", "missing"),
@@ -442,7 +460,7 @@ class X1OfflineAdapter:
         }
         result = OfflineFeedback(
             None, tuple(sorted(rejections)), tuple(sorted(warnings)),
-            MappingProxyType(device_sources), lift_pair,
+            MappingProxyType(device_sources), lift_pair, frozenset(cached_names),
         )
         if rejections:
             return result
@@ -493,7 +511,8 @@ class X1OfflineAdapter:
             health=overall,
         )
         return OfflineFeedback(feedback, (), tuple(sorted(warnings)),
-                               MappingProxyType(device_sources), lift_pair)
+                               MappingProxyType(device_sources), lift_pair,
+                               frozenset(cached_names))
 
 
 def _has_device_stamp(msg: Mapping) -> bool:

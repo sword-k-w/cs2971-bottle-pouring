@@ -36,8 +36,8 @@ LIMITS = SupervisionLimits(
 
 
 class PoseConnection(X1SdkConnection):
-    def read_state(self, timeout_s):
-        data = super().read_state(timeout_s)
+    def read_state(self, timeout_s, devices=None):
+        data = super().read_state(timeout_s, devices)
         status = data["start"]["msg"]
         safety = status.get("safety") or {}
         if (safety.get("emergency_stop_active") is not False or safety.get("fault_alerts")

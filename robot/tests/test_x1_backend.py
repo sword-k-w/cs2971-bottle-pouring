@@ -46,8 +46,8 @@ class FakeX1Connection:
         self.calls.append("connect")
         self.connect_hook(timeout_s)
 
-    def read_state(self, timeout_s: float) -> dict:
-        self.calls.append("read_state")
+    def read_state(self, timeout_s: float, devices=None) -> dict:
+        self.calls.append(f"read_state:{sorted(devices)}" if devices else "read_state")
         self.read_hook(timeout_s)
         return self.round_data
 
@@ -185,6 +185,64 @@ class BackendTests(unittest.TestCase):
         backend.connect("session-1", 5.0)
         with self.assertRaisesRegex(RobotError, "read_failed"):
             backend.feedback(2.0)
+
+    def test_partial_round_reuses_accepted_readings(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)  # full round seeds the cache
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        state = backend.feedback(2.0, devices=("start", "odom"))
+        self.assertEqual(state.sample_seq, 2)
+        self.assertEqual(backend.latest_sample.cached, frozenset({"joints", "lift", "head"}))
+        self.assertTrue(any(w.startswith("cached readings")
+                            for w in backend.latest_sample.warnings))
+        self.assertEqual(state.base.sampled_at_s, 101.03)
+        self.assertEqual(state.arms["left"].sampled_at_s, 100.0)
+
+    def test_partial_round_requires_a_seeded_cache(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        with self.assertRaisesRegex(RobotError, "missing_cached_state"):
+            backend.feedback(2.0, devices=("start", "odom"))
+
+    def test_partial_round_rejects_a_missing_requested_entry(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)
+        backend._connection.round_data = {"start": make_round(101.0)["start"]}
+        with self.assertRaisesRegex(RobotError, "missing_requested_state:odom"):
+            backend.feedback(2.0, devices=("start", "odom"))
+
+    def test_rejected_round_never_updates_the_cache(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        fresh["odom"]["received"] = 106.0  # future sample rejects the round
+        backend._connection.round_data = fresh
+        with self.assertRaisesRegex(RobotError, "future_sample"):
+            backend.feedback(2.0, devices=("start", "odom"))
+        self.assertEqual(backend._last_round["joints"]["received"], 100.0)
+
+    def test_cached_entries_are_exempt_from_stale_checks(self):
+        clock = iter([101.0, 101.5, 106.0, 106.0]).__next__
+        backend = X1Backend(FakeX1Connection(make_round(100.5)), synthetic_pinch, STALE_LIMITS,
+                            clock=clock)
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)  # fresh under max_age_s=5 at now=101.5
+        fresh = make_round(101.2)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        state = backend.feedback(2.0, devices=("start", "odom"))  # cached joints 5.5 s old
+        self.assertEqual(backend.latest_sample.cached, frozenset({"joints", "lift", "head"}))
+        self.assertIn("cached readings: head, joints, lift", backend.latest_sample.warnings)
+        self.assertEqual(state.arms["left"].sampled_at_s, 100.5)
 
     def test_acquire_release_flow(self):
         connection = FakeX1Connection(make_round())

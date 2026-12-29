@@ -160,8 +160,10 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         # per-reading freshness policy instead of requiring simultaneous replies.
         age = config.adapter.max_age_s
         max_age = MAX_READING_AGE_S if age is None else min(age, MAX_READING_AGE_S)
-        adapter = replace(config.adapter, sync_warning_only=True, max_age_s=max_age)
+        adapter = replace(config.adapter, sync_warning_only=True, max_age_s=max_age,
+                          split_base_reads=True)
         progress(f"SDK 反馈逐项检查时效 ≤{max_age:g}s，采样跨度超限仅告警")
+        progress("底盘行驶期间仅读状态与里程计，每 2 秒全量复核一次")
         return hooks, adapter
     if manual_pour:
         raise ValueError("--manual-pour requires a visual site with build_pulses")

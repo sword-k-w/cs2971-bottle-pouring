@@ -91,8 +91,8 @@ class FakeX1:
         self.calls.append("connect")
         self.connect_hook(timeout_s)
 
-    def read_state(self, timeout_s):
-        self.calls.append("read_state")
+    def read_state(self, timeout_s, devices=None):
+        self.calls.append(f"read_state:{sorted(devices)}" if devices else "read_state")
         return self.round_data
 
     def read_frame(self, source, timeout_s):
@@ -304,6 +304,21 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("odometry missing", runtime.latest_sample.warnings)
             self.assertEqual(connection.calls.count("move_base"), 1)
             self.assertNotIn("stop:base", connection.calls)
+
+    def test_split_base_reads_limits_rounds_during_base_motion(self):
+        connection = FakeX1(make_round())
+        split = replace(LIVE_LIMITS, split_base_reads=True)
+        runtime = X1Runtime(connection, pinch_pose=synthetic_pinch, ik=fake_ik,
+                            adapter_limits=split, supervision_limits=LIMITS,
+                            policy=POLICY, config=CONFIG, clock=lambda: 101.0)
+        with self.assertRaises(StopUnconfirmed), runtime:
+            robot, obs = observe(runtime)
+            ctx = robot.create_action_context(observation_id=obs.observation_id, timeout_s=1)
+            result = robot.base.move(0.5, context=ctx)
+            self.assertEqual(result.status, "SUCCEEDED")
+        rounds = [c for c in connection.calls if c.startswith("read_state")]
+        self.assertIn("read_state:['odom', 'start']", rounds)
+        self.assertIn("read_state", rounds)  # the first chassis round is full
 
     def test_base_uses_start_heading_and_wraps_yaw(self):
         connection = FakeX1(make_round())

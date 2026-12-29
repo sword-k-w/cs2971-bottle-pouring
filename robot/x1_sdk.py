@@ -8,8 +8,9 @@ authorization** and never imports grpc or x2robot until a connection is built.
 
 Mapping summary (see each method):
 - connect    -> grpc channel + read-only stubs + x2robot.connect + model check
-- read_state -> RobotStatusStub.get_robot_status, StateStub.get_all_joint_states,
-                lift/head/chassis getters, converted to the archive round format
+- read_state -> RobotStatusStub.get_robot_status plus the requested device
+                getters (joints, lift, head, odom), converted to the archive
+                round format
 - read_frame -> HeadCameraStub / arm camera stubs + JPEG/depth decode
 - acquire    -> onboard console lease (HTTP) + work mode + joint-position mode
 - heartbeat  -> console control/heartbeat with the lease token
@@ -29,7 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from http.client import HTTPConnection
 from math import isfinite, radians
 from threading import Event, Lock
@@ -55,6 +56,13 @@ _STATUS_POLL_S = 1.0
 # read is in flight (seen on the real robot). Retry the POST briefly.
 _ACQUIRE_TRIES = 3
 _ACQUIRE_RETRY_S = 1.0
+# Optional read_state sources beyond the always-required robot status report.
+_STATE_DEVICES = {
+    "joints": ("state", "get_all_joint_states"),
+    "lift": ("lift", "get_lift_position"),
+    "head": ("head", "get_pose"),
+    "odom": ("chassis", "get_odometry"),
+}
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -171,22 +179,29 @@ class X1SdkConnection:
             raise RobotTimeout("lift_pair_timeout")
         return {"joints": joints, "lift": lift}
 
-    def read_state(self, timeout_s: float) -> Mapping[str, Mapping]:
+    def read_state(self, timeout_s: float,
+                   devices: Collection[str] | None = None) -> Mapping[str, Mapping]:
         sdk, _ = self._load_modules()
         stubs = self._stubs
         if not stubs:
             raise RobotError("not_connected")
-
+        if devices is None:
+            devices = tuple(_STATE_DEVICES)
+        unknown = set(devices) - set(_STATE_DEVICES)
+        if unknown:
+            raise RobotError(f"unknown_state_devices:{','.join(sorted(unknown))}")
         status = json.loads(stubs["status"].get_robot_status(
             sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s).json)
-        return {
+        # The robot status report is always required; the caller selects the
+        # remaining devices so chassis-only rounds stay light.
+        round_data: dict[str, Mapping] = {
             "start": {"start": self._clock(), "received": self._clock(), "ms": 0.0,
                       "msg": status},
-            "joints": self._reading(stubs["state"].get_all_joint_states, timeout_s),
-            "lift": self._reading(stubs["lift"].get_lift_position, timeout_s),
-            "head": self._reading(stubs["head"].get_pose, timeout_s),
-            "odom": self._reading(stubs["chassis"].get_odometry, timeout_s),
         }
+        for name in devices:
+            stub_key, method = _STATE_DEVICES[name]
+            round_data[name] = self._reading(getattr(stubs[stub_key], method), timeout_s)
+        return round_data
 
     def read_frame(self, source: str, timeout_s: float) -> SensorFrame:
         stubs = self._stubs
