@@ -318,7 +318,7 @@ class TripRecoveryTests(TestCase):
         self.assertIn("帧龄", error["error"])
         self.assertEqual(row["recoveries"][0]["error"], error["error"])
 
-    def test_four_interruptions_log_all_attempts_and_keep_frequency_stop(self):
+    def test_four_rapid_interruptions_log_each_stop_and_resume(self):
         r = self.rig
         original = r._request_once
         indexes = []
@@ -331,20 +331,23 @@ class TripRecoveryTests(TestCase):
                 raise TimeoutError("simulated")
             return original(path, body)
 
-        with (patch.object(r, "_request_once", lost), self.assertRaises(StopUnconfirmed),
-              self.runtime, self.assertRaisesRegex(RobotError, "中断过于频繁")):
+        with patch.object(r, "_request_once", lost), self.runtime:
             self.outbound()
-        row = json.loads(self.route_stream.getvalue())
-        self.assertEqual([e["verified"] for e in row["recoveries"]], [True, True, True, False])
+            self.returning()
+            self.runtime.finish()
+        row, returning = map(json.loads, self.route_stream.getvalue().splitlines())
+        self.assertTrue(row["ok"] and returning["ok"])
+        self.assertEqual([e["verified"] for e in row["recoveries"]], [True]*4)
+        self.assertLess(row["recoveries"][-1]["t"] - row["recoveries"][0]["t"], 30.)
         self.assertEqual(len(row["feedback_errors"]), 4)
         self.assertEqual(len(row["console_errors"]), 4)
         for error in row["console_errors"]:
             self.assertEqual(error["endpoint"], "RobotStatus/GetRobotStatus")
             self.assertAlmostEqual(error["elapsed_ms"], 25.)
-        self.assertIn("中断过于频繁", row["trial_error"])
+        self.assertNotIn("trial_error", row)
         self.assertTrue(row["stopped"] and row["released"])
         self.assertTrue(all(r.commands[index] == (0., 0.) for index in indexes))
-        self.assertFalse(any(v or w for v, w in r.commands[indexes[-1]:]))
+        self.assertTrue(any(v or w for v, w in r.commands[indexes[-1]:]))
 
     def test_pivot_opening_drift_is_relative_to_pivot_entry(self):
         self.pick.grips["left"] = .533

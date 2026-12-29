@@ -972,12 +972,15 @@ class TripTests(TestCase):
         self.assertEqual(r.commands[-1], (0., 0.))
         self.assertIsNone(r._token)
 
-    def test_watchdog_respects_rolling_interruption_limit(self):
+    def test_watchdog_resumes_after_four_verified_stops_within_30_seconds(self):
         result, drive, expired = self.watchdog_trial(outages=4)
-        self.assertEqual(result, 1)
-        self.assertIn("中断过于频繁", self.log()["error"])
-        self.assertFalse(any(v or w for v, w in self.rig.commands[expired[-1]:]))
-        self.assertEqual([e["verified"] for e in drive["recoveries"]], [True, True, True, False])
+        self.assertEqual(result, 0, self.output.getvalue())
+        events = drive["recoveries"]
+        self.assertEqual(len(events), 4)
+        self.assertLess(events[-1]["t"] - events[0]["t"], 30.)
+        self.assertTrue(all(e["stop_ack"] and e["zero_ack"] and e["verified"] for e in events))
+        self.assertTrue(all(self.rig.commands[i] == (0., 0.) for i in expired))
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
 
     def test_stationary_and_precheck_gateway_failures_do_not_restart_map(self):
         r = self.rig
@@ -1044,7 +1047,7 @@ class TripTests(TestCase):
         self.assertFalse(any(v or w for v, w in r.commands))
         self.assertIsNone(r._token)
 
-    def test_spaced_map_losses_age_out_of_window(self):
+    def test_spaced_map_losses_reset_attempts_after_progress(self):
         r = self.rig
         thresholds = [10, 170, 330, 490]
         def schedule():
@@ -1060,7 +1063,7 @@ class TripTests(TestCase):
         self.assertEqual(len(r.restarts), 4)
         self.openai.assert_called_once()
 
-    def test_map_and_console_share_frequency_guard(self):
+    def test_alternating_map_and_console_losses_resume_after_progress(self):
         r = self.rig
         send = r._request_once
         failures = ["map", "read"] * 2
@@ -1082,9 +1085,13 @@ class TripTests(TestCase):
 
         r.drop_map = drop_pose
         with patch.object(r, "_request_once", intermittent):
-            self.assertEqual(self.outbound("blue"), 1)
+            self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
         self.assertFalse(failures)
-        self.assertIn("中断过于频繁", self.log()["error"])
+        drive = self.log()["steps"][2]
+        self.assertEqual([e["attempt"] for e in drive["map_interruptions"]], [1, 1])
+        self.assertEqual([e["verified"] for e in drive["recoveries"]], [True, True])
+        self.assertLess(drive["recoveries"][-1]["t"] - drive["map_interruptions"][0]["t"], 30.)
+        self.assertEqual(len(drive["stages"]), 5)
         self.assertEqual(r.commands[-1], (0., 0.))
         self.assertIsNone(r._token)
 
@@ -1308,18 +1315,22 @@ class TripTests(TestCase):
         self.assertIn("爪开度异常", self.log()["error"])
         self.assertIsNone(r._token)
 
-    def test_repeated_interruptions_are_bounded(self):
+    def test_five_rapid_map_losses_can_restart_and_complete_route(self):
         r = self.rig
         def lose_again():
+            if len(r.restarts) >= 5:
+                return
             since = len(r.commands)
             r.drop_map = lambda: len(r.commands) >= since + 9
         lose_again()
         r.on_restart = lose_again
-        self.assertEqual(self.outbound("blue"), 1)
-        self.assertEqual(len(r.restarts), 3)
-        self.assertIn("中断过于频繁", self.log()["error"])
-        events = self.log()["steps"][2]["map_interruptions"]
-        self.assertEqual([e.get("attempt") for e in events], [1, 1, 1, None])
+        self.assertEqual(self.outbound("blue"), 0, self.output.getvalue())
+        self.assertEqual(len(r.restarts), 5)
+        drive = self.log()["steps"][2]
+        events = drive["map_interruptions"]
+        self.assertEqual([e["attempt"] for e in events], [1]*5)
+        self.assertLess(events[-1]["t"] - events[0]["t"], 30.)
+        self.assertEqual(len(drive["stages"]), 5)
         self.assertEqual(r.commands[-1], (0., 0.))
         self.assertIsNone(r._token)
 
