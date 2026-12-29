@@ -396,8 +396,11 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     pregrasp = calibration.pop(side+"_tray_pregrasp_reference", None)
     alternatives = calibration.pop(side+"_tray_pregrasp_alternatives", [])
     ref = calibration.get(side+"_tray_grasp_reference")
+    tray_lift_ref = calibration.get(side+"_tray_lift_reference")
     above_ref = calibration.get(side+"_table_above_reference")
     place_ref = calibration.get(side+"_table_place_reference")
+    release_ref = calibration.get(side+"_table_release_reference")
+    retreat_ref = calibration.get(side+"_table_retreat_reference")
     table_ref = calibration.get(side+"_table_regrasp_reference")
     closed_ref = calibration.get(side+"_table_regrasp_closed_reference")
     lift_ref = calibration.get(side+"_table_lift_reference")
@@ -413,8 +416,23 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     instruction = INSTRUCTION + reobserve_instruction(sample, data)
     label = "左" if arm == "left" else "右"
     lateral = "+Y" if arm == "left" else "-Y"
-    if arm == "right":
-        instruction += "\n右臂参考均从对应左臂位姿镜像得到，未经实机验证，必须结合当前四图核实净空。"
+    after_regrasp = any(step.action == "regrasp" for step in tasks[:index])
+    if task.action == "lift" and not after_regrasp and tray_lift_ref:
+        data[arm+"_tray_lift"] = dict(reference_endpoint=tray_lift_ref, reference_lift_m=calibration["lift_m"])
+        instruction += f"""
+{arm}_tray_lift 是托盘斜抓后抬升的实测终点，仅供参考。保持本次 subtask_start 的 XY 和姿态，
+从本次闭爪高度累计竖直抬升 10 cm，只规划剩余行程。"""
+    if task.action == "lower" and place_ref and arm == "right":
+        data["right_table_place"] = dict(reference_endpoint=place_ref, reference_lift_m=calibration["lift_m"])
+        instruction += """
+right_table_place 是当前右侧瓶位下降后、松爪前的观测。保持本次暂放点 XY 和姿态，依据最新四图判断桌面支撑，
+不要为达到参考高度继续下压。"""
+    if task.action == "retreat" and (release_ref or retreat_ref):
+        data[arm+"_table_retreat"] = dict(released_reference=release_ref, reference_endpoint=retreat_ref,
+                                         reference_lift_m=calibration["lift_m"])
+        instruction += f"""
+{arm}_table_retreat 中 released_reference 是松爪后的观测起点，reference_endpoint 是撤离终点。
+仅参考撤离方向与距离，从本次实际位姿撤离，避免碰到瓶身，不要先移动到示范起点。"""
     if sample.grip_failure:
         data["previous_grip_failure"] = asdict(sample.grip_failure)
         instruction += """
@@ -449,6 +467,8 @@ tray_pregrasp.alternative_endpoints 是同一瓶位的其他张爪示范。各�
 末端 position_m[2] 不得低于 min_endpoint_z_m。按目标姿态旋转 tcp_offset_m 后计算的指垫中心 Z 不得低于 min_pinch_z_m。
 为实测误差向上留余量。接近示范高度时优先保持高度水平对齐，不能为了再靠近瓶子继续下探或增大俯角压低夹爪。
 左近瓶位曾因下探压到盘沿，两侧都要检查盘沿净空。张爪示范用于限制下降，不代表已测出碰撞临界高度。"""
+        if pregrasp and pregrasp["position_m"][2] < limits["min_endpoint_z_m"]:
+            instruction += "\n张爪示范的末端 Z 低于本轮下限。只参考接近方向与水平位置，禁止照搬示范高度，始终遵守两个下限。"
     if task.action == "stage":
         if above_ref:
             data[arm+"_table_above"] = dict(reference_endpoint=above_ref, reference_lift_m=calibration["lift_m"])
@@ -468,7 +488,7 @@ tray_pregrasp.alternative_endpoints 是同一瓶位的其他张爪示范。各�
                                             preferred_pinch_xy_m=place.pinch(offset).tcp_m[:2],
                                             current_pinch_xy_m=sample.pose(arm).pinch(offset).tcp_m[:2])
             instruction += f"""
-{arm}_table_place.preferred_pinch_xy_m 是{label}远瓶暂放、松爪前的指垫中心 XY，作为共用暂放区的优先参考。
+{arm}_table_place.preferred_pinch_xy_m 是暂放示范中松爪前的指垫中心 XY，作为共用暂放区的优先参考。
 current_pinch_xy_m 是本轮实测指垫中心 XY。参考值不等于瓶底中心或末端目标。根据当前夹持关系和最新四图，
 用两者的水平差值规划剩余平移，输出本轮末端绝对位姿。若参考区被占用或净空不足，在远离机身且满足上述要求的邻近空位暂放。"""
     if rejections:
@@ -487,8 +507,10 @@ previous_target 仅记录上次执行成功的目标。根据最新四图、实�
         z = limits["min_endpoint_z_m"]
         data[arm+"_tray_grasp"] = dict(reference_endpoint=ref, reference_lift_m=calibration["lift_m"],
                                        min_endpoint_z_m=z)
+        description = ("闭爪实测位姿，用于保守限高，未测定碰撞临界高度" if arm == "right"
+                       else "临界闭爪位姿，再低闭合会碰到托盘边缘")
         instruction += f"""
-{arm}_tray_grasp.reference_endpoint 是{label}爪在托盘内斜抓时的临界闭爪位姿，再低闭合会碰到托盘边缘。
+{arm}_tray_grasp.reference_endpoint 是{label}爪在托盘内斜抓时的{description}。
 在盘沿附近接近及准备闭爪时，{frame} 系的末端 position_m[2] 不得低于 {z} m，另须满足指垫中心下限。
 不要逐轮用当前高度替换下限，也不要把参考位姿当作目标。
 为执行误差留出向上的余量。到达临界高度时不要再下降，优先保持或提高高度进行水平对齐。
@@ -515,8 +537,7 @@ opening_rad 是示范时的开度读数，不作为闭合目标或夹稳判据�
 用各自姿态旋转 tcp_offset_m，比较当前与示范指垫中心的水平位置和高度。若高度已接近但前伸不足，
 优先缩小水平偏差，避免继续下降。依据最新四图和实测位姿重新定位瓶身，按实际瓶位调整目标，避免照搬参考坐标。
 参考位姿只用于引导规划，不设定高度下限。仍须遵守单步限制并避开已被拒绝的路径。"""
-    if lift_ref and task.action == "lift" and any(
-            step.action == "regrasp" for step in tasks[:index]):
+    if lift_ref and task.action == "lift" and after_regrasp:
         data[arm+"_table_lift"] = dict(reference_lift_m=calibration["lift_m"], lifted_reference=lift_ref)
         if closed_ref:
             data[arm+"_table_lift"]["closed_reference"] = closed_ref
