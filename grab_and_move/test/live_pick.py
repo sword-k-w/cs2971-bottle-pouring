@@ -13,11 +13,12 @@ from typing import get_args
 from controller.types import Color
 from grab_and_move.console_feedback import finite_number, fresh_stamp
 from grab_and_move.pick import pick_bottle
-from grab_and_move.pick_check import CompletionChecker, LIFT_M, human_check, planner_check
+from grab_and_move.pick_check import CompletionChecker, human_check, planner_check
+from grab_and_move.pick_motion import LIFT_M
 from grab_and_move.pick_confirmation import (
     AutomaticConfirmation, ConfirmationFree, ConfirmationPolicy, HumanConfirmation, confirm,
 )
-from grab_and_move.pick_gpt import EndPose, TASKS, gpt_pose_planner, tray_side
+from grab_and_move.pick_gpt import EndPose, gpt_pose_planner, pick_tasks, tray_side
 from robot.errors import RobotError
 from grab_and_move.test.pick_console import (
     LivePick, PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume, endpoint, grip_limits, healthy,
@@ -27,10 +28,14 @@ from grab_and_move.test.pick_console import (
 
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
+LEFT_FAR_REFS = ("left_table_above_reference", "left_table_release_reference", *TABLE_REFS)
 RIGHT_TABLE_REFS = ("right_table_regrasp_reference", "right_table_regrasp_closed_reference", "right_table_lift_reference")
 RIGHT_STAGING_REFS = ("right_table_above_reference", "right_table_place_reference",
                       "right_table_release_reference", "right_table_retreat_reference")
 PLACE_RECEIVE_REFS = ("place_receive_pregrasp_reference", "place_receive_closed_reference")
+FAR_PLACE_REFS = ("place_tray_down_reference", "place_tray_retreat_reference")
+FAR_PICK_REFS = ("tray_above_reference", "tray_lift_reference", "table_lower_reference",
+                 "table_in_place_reference", "table_in_place_closed_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
 
@@ -128,6 +133,8 @@ def load_references(cal, raw, keys):
     for key in keys:
         ref = raw.get(key)
         if ref is not None:
+            if key.endswith("_table_retreat_reference") and isinstance(ref, dict) and ref.get("enabled") is False:
+                continue
             frame = key.split("_", 1)[0] + "_zero"
             if frame == "left_zero" and isinstance(ref, dict) and "frame" not in ref:
                 ref = dict(ref, frame=frame)  # 兼容旧版左臂标定。
@@ -146,11 +153,14 @@ def _position_data(directory, common, position):
     allowed = {"position", "calibration_id", "tray_grasp_reference", "tray_pregrasp_reference",
                "tray_pregrasp_alternatives", "grip_range_rad", "samples_rad", "notes"}
     if tray_side(position) == "left":
-        allowed.update(TABLE_REFS)
+        allowed.update(LEFT_FAR_REFS if position == "left_far" else TABLE_REFS)
     else:
-        allowed.update(("tray_lift_reference", *RIGHT_STAGING_REFS, *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
+        allowed.update((*RIGHT_STAGING_REFS, *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
-        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference"))
+        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference", "tray_lift_reference"))
+    if position in ("left_far", "right_far"):
+        allowed.update(FAR_PICK_REFS)
+        allowed.update(FAR_PLACE_REFS)
     if position == "right_far":
         allowed.update(("pick_handoff_reference", "place_handoff_reference"))
         allowed.update(("place_mouth_reference", "place_mouth_above_reference", "place_mouth_retreat_reference"))
@@ -159,13 +169,17 @@ def _position_data(directory, common, position):
 
 
 def position_calibration(directory, common, position):
-    """右侧按原瓶位读取斜抓至撤离的示范，水平重抓起使用公共参考。"""
+    """按原瓶位加载参考。远排可单独指定暂放区上方的完整位姿。"""
     arm = tray_side(position)
     refs = _position_data(directory, common, position)
     other_prefix = "right_" if arm == "left" else "left_"
     cal = {k: v for k, v in common.items() if not k.startswith(other_prefix)}
     cal["position"] = position
-    load_references(cal, refs, TABLE_REFS if arm == "left" else RIGHT_STAGING_REFS)
+    if position == "left_far" and refs.get("table_in_place_closed_reference") is not None:
+        # 新版放瓶要用远排同一抓取高度的示范算行程，不能混入左近暂放点。
+        cal.pop("left_table_above_reference", None)
+    left_refs = LEFT_FAR_REFS if position == "left_far" else TABLE_REFS
+    load_references(cal, refs, left_refs if arm == "left" else RIGHT_STAGING_REFS)
     bounds = refs.get("grip_range_rad", {})
     require(isinstance(bounds, dict) and bounds.keys() <= set(SIDES), "瓶位开度区间格式错误")
     cal["grip_range_rad"] = {**common.get("grip_range_rad", {}),
@@ -174,7 +188,17 @@ def position_calibration(directory, common, position):
     def tray_pose(ref):
         return asdict(_reference_pose(ref, arm+"_zero", common["lift_m"], position))
 
-    for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference"):
+    pose_keys = ("tray_grasp_reference", "tray_pregrasp_reference")
+    if position == arm+"_far":
+        # 旧斜抓示范及左侧公共参考只描述暂放区域，不用它们调整持瓶姿态。
+        above = refs.get(arm+"_table_above_reference") or {}
+        if "use_full_pose" in above:
+            require(type(above["use_full_pose"]) is bool, "暂放点上方 use_full_pose 必须为布尔值")
+            cal["use_full_table_above_pose"] = above["use_full_pose"]
+        pose_keys += (*FAR_PICK_REFS, *FAR_PLACE_REFS)
+    elif position == "right_near":
+        pose_keys += ("tray_lift_reference",)
+    for key in pose_keys:
         if refs.get(key) is not None:
             cal[arm+"_"+key] = tray_pose(refs[key])
     alternatives = refs.get("tray_pregrasp_alternatives", [])
@@ -197,7 +221,11 @@ def resume_calibration(args, resume):
 
 
 class ReportPlanner:
-    tasks = TASKS
+    tasks = staticmethod(pick_tasks)
+
+    @staticmethod
+    def lift_distance(task, target, sample):
+        return LIFT_M[task.arm]
 
     def __init__(self, planner, *, select_position=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
         self.confirmation = confirmation
@@ -226,7 +254,7 @@ class ReportPlanner:
         return self.planner.review_open(color, sample, arm, requirement)
 
     def __call__(self, detection, index, sample, start, previous, *, rejections=(), **context):
-        tasks = self.tasks[detection.side]
+        tasks = self.tasks(detection)
         task = tasks[index]
         if rejections:
             print(f"目标被拒绝，{rejections[-1].error}。已更新四图，重新规划当前步骤。", flush=True)
@@ -235,7 +263,8 @@ class ReportPlanner:
             arm = task.arm
             offset = sample.offset(arm)
             dz = sample.pose(arm).pinch(offset).tcp_m[2] - start.pinch(offset).tcp_m[2]
-            print(f"累计抬升 {dz*100:.1f} / {LIFT_M[arm]*100:.0f} cm")
+            goal = self.lift_distance(task, detection, sample)
+            print(f"累计抬升 {dz*100:.1f} / {goal*100:.4g} cm")
         print(f"请求 GPT 规划  帧 {sample.observation.capture_seq}  子任务 {index+1}", flush=True)
         plan = self.planner(detection, index, sample, start, previous, rejections=rejections, **context)
         print(f"GPT 预测 is_final_step={json.dumps(plan.is_final_step)}"
@@ -332,7 +361,7 @@ def main(argv=None, *, checker: CompletionChecker | None = None, confirmation: C
             action = "carry" if args.resume_carry else "release" if args.resume_release else "regrasp"
             require(resume["action"] == action, "恢复记录与指定步骤不符")
             if args.resume_carry:
-                print("从第 5 步操作爪持瓶平移恢复，重新观察后规划剩余位移，不重复抓取或抬升。")
+                print("从操作爪持瓶平移恢复，重新观察后规划剩余位移，不重复抓取或抬升。")
             elif args.resume_release:
                 print("从桌面支撑后的操作爪松开确认恢复，不重复下降。")
             else:

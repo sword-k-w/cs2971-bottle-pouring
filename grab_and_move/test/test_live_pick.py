@@ -6,7 +6,7 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from math import degrees, radians
+from math import ceil, degrees, radians
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -124,6 +124,11 @@ class LivePickTest(TestCase):
         p = data["arms"][data["arm"]]["endpoint"]
         if data["subtask"]["action"] == "lift":
             p["position_m"][2] += .05 if data["arm"] == "right" else .10
+        elif data["subtask"]["action"] == "regrasp" and data["initial_detection"]["position"] == data["arm"]+"_far":
+            ref = data[data["arm"]+"_table_regrasp"]
+            p["position_m"][2] -= .05
+            p["rpy_deg"] = [0., 0., 0.]
+            p = ref.get("reference_endpoint", p)
         elif data["subtask"]["action"] == "retreat" and data["arm"] == "right":
             p["position_m"][0] -= .08
         else:
@@ -634,6 +639,79 @@ class LivePickTest(TestCase):
                 self.assertEqual(cal["position"], slot)
                 self.assertEqual(cal["id"], common["id"])
 
+    def test_table_above_uses_current_slot_only_when_staging(self):
+        directory = DEFAULT_CALIBRATION_DIR
+        common = load_calibration(directory / "common.json")
+        obs = replace(observation(1), calibration_id=common["id"])
+        zero = (0., 0., 0.)
+        for slot in ("left_far", "right_far", "left_near", "right_near"):
+            with self.subTest(slot=slot):
+                arm, row = slot.split("_")
+                cal = position_calibration(directory, common, slot)
+                source = "common" if slot == "left_near" else slot
+                raw = json.loads((directory / (source+".json")).read_text())[arm+"_table_above_reference"]
+                expected = {k: raw[k] for k in ("frame", "position_m", "rpy_deg")}
+                sample = Snapshot(obs, EndPose("left_zero", zero, zero), EndPose("right_zero", zero, zero), cal)
+                detection = BottleDetection(1, "blue", arm, (1, 1), None, (1, 3), slot)
+                stage = 5 if row == "far" else 4
+                for i in (stage-1, stage, stage+1):
+                    request = build_request("offline", detection, i, sample, sample.pose(arm), None)
+                    data = unpack(request)
+                    prompt = request["messages"][0]["content"]
+                    if i == stage:
+                        self.assertEqual(data["subtask"]["action"], "stage")
+                        self.assertEqual(data[arm+"_table_above"]["reference_endpoint"], expected)
+                        self.assertEqual("分步抬高和调整偏航角" in prompt, row == "far")
+                        self.assertEqual("原地下降调平" in prompt, row == "far")
+                        self.assertEqual("撤离并从侧面水平重抓" in prompt, row == "near")
+                        self.assertEqual("仅规划剩余水平平移" in prompt, row == "near")
+                        self.assertEqual(arm+"_table_place" in data, row == "near")
+                    else:
+                        self.assertNotIn(arm+"_table_above", data)
+                        self.assertNotIn("分步抬高和调整偏航角", prompt)
+                    if row == "far" and i == stage+1:
+                        lower = json.loads((directory / (slot+".json")).read_text())["table_lower_reference"]
+                        endpoint = {k: lower[k] for k in ("frame", "position_m", "rpy_deg")}
+                        self.assertEqual(data["subtask"]["action"], "lower")
+                        self.assertEqual(data[arm+"_table_place"], dict(reference_endpoint=endpoint, reference_lift_m=.4))
+                        self.assertIn("松爪前的示范", prompt)
+                        self.assertNotIn(arm+"_table_lower_reference", data["calibration"])
+                        self.assertNotEqual(tuple(endpoint["position_m"]), cal[arm+"_table_place_reference"]["position_m"])
+
+    def test_far_regrasp_uses_release_xy_measured_z_and_zero_angles(self):
+        directory = DEFAULT_CALIBRATION_DIR
+        common = load_calibration(directory / "common.json")
+        obs = replace(observation(1), calibration_id=common["id"])
+        zero = (0., 0., 0.)
+        for arm in SIDES:
+            slot = arm+"_far"
+            cal = position_calibration(directory, common, slot)
+            raw = json.loads((directory / (slot+".json")).read_text())
+            released = raw[arm+"_table_release_reference"]
+            self.assertGreater(released["opening_rad"], raw["table_lower_reference"]["opening_rad"])
+            pose = {k: released[k] for k in ("frame", "position_m", "rpy_deg")}
+            sample = Snapshot(obs, EndPose("left_zero", zero, zero), EndPose("right_zero", zero, zero), cal)
+            detection = BottleDetection(1, "blue", arm, (1, 1), None, (1, 3), slot)
+            current = EndPose(arm+"_zero", (.26, .08, -.06), (1., 2., 3.))
+            sample = replace(sample, **{arm: current})
+            for step in (7, 9, 11):
+                request = build_request("offline", detection, step-1, sample, current, None)
+                data = unpack(request)
+                self.assertNotIn(arm+"_table_retreat", data)
+                self.assertEqual(len(data["full_task"]), 11)
+                self.assertNotIn("撤离", "".join(data["full_task"]))
+                if step == 9:
+                    self.assertEqual(data["subtask"]["action"], "regrasp")
+                    refs = data[arm+"_table_regrasp"]
+                    self.assertEqual(refs["released_reference"], pose)
+                    self.assertNotIn("closed_reference", refs)
+                    z = raw["table_in_place_reference"]["position_m"][2]
+                    self.assertEqual(refs["reference_endpoint"], dict(frame=current.frame,
+                                     position_m=[.26, .08, z], rpy_deg=[0., 0., 0.]))
+                    self.assertNotIn("不强求 Pitch", request["messages"][0]["content"])
+                else:
+                    self.assertNotIn(arm+"_table_regrasp", data)
+
     def test_right_refs_are_slot_specific_through_retreat_then_shared(self):
         directory = DEFAULT_CALIBRATION_DIR
         common = load_calibration(directory / "common.json")
@@ -643,9 +721,11 @@ class LivePickTest(TestCase):
             cal = position_calibration(directory, common, slot)
             raw = json.loads((directory / (slot+".json")).read_text())
             self.assertFalse(any(k.startswith("left_") or "handoff" in k for k in cal))
-            for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
+            extra = ("right_table_retreat_reference",) if slot == "right_near" else (
+                "tray_above_reference", "place_tray_down_reference", "place_tray_retreat_reference")
+            for key in (*extra, "tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
                         "right_table_above_reference", "right_table_place_reference",
-                        "right_table_release_reference", "right_table_retreat_reference"):
+                        "right_table_release_reference"):
                 ref = cal[key if key.startswith("right_") else "right_"+key]
                 self.assertEqual(ref["frame"], "right_zero")
                 self.assertEqual(ref["position_m"], tuple(raw[key]["position_m"]))
@@ -667,37 +747,179 @@ class LivePickTest(TestCase):
             cal = position_calibration(directory, common, slot)
             sample = Snapshot(obs, EndPose("left_zero", zero, zero), EndPose("right_zero", zero, zero), cal)
             detection = BottleDetection(1, "blue", "right", (1, 1), None, (1, 3), slot)
-            requests = {i: build_request("offline", detection, i-1, sample, sample.right, None)
-                        for i in (2, 4, 5, 6, 8, 9, 11)}
-            data = {i: unpack(req) for i, req in requests.items()}
-            for i, req in requests.items():
+            far = slot == "right_far"
+            numbers = dict(grasp=2+far, lift=4+far, stage=5+far, lower=6+far, regrasp=9, table_lift=11)
+            numbers["above_bottle" if far else "retreat"] = 2 if far else 8
+            requests = {step: build_request("offline", detection, number-1, sample, sample.right, None)
+                        for step, number in numbers.items()}
+            data = {step: unpack(req) for step, req in requests.items()}
+            for step, req in requests.items():
                 self.assertNotIn("镜像", req["messages"][0]["content"])
-                self.assertEqual("right_table_regrasp" in data[i], i == 9)
-                self.assertEqual("right_table_lift" in data[i], i == 11)
-            self.assertEqual(data[9]["right_table_regrasp"]["closed_reference"],
-                             data[11]["right_table_lift"]["closed_reference"])
-            self.assertEqual(data[9]["right_table_regrasp"]["reference_endpoint"]["rpy_deg"],
-                             list(common["right_table_regrasp_reference"]["rpy_deg"]))
-            self.assertEqual(data[2]["tray_height_limits"], sample.tray_height_limits("right"))
-            for i, group, field, key in (
-                (2, "tray_pregrasp", "reference_endpoint", "tray_pregrasp"),
-                (2, "right_tray_grasp", "reference_endpoint", "tray_grasp"),
-                (4, "right_tray_lift", "reference_endpoint", "tray_lift"),
-                (5, "right_table_above", "reference_endpoint", "table_above"),
-                (6, "right_table_place", "reference_endpoint", "table_place"),
-                (8, "right_table_retreat", "released_reference", "table_release"),
-                (8, "right_table_retreat", "reference_endpoint", "table_retreat"),
+                self.assertEqual("right_table_regrasp" in data[step], step == "regrasp")
+                self.assertEqual("right_table_lift" in data[step], step == "table_lift")
+                self.assertEqual("tray_above" in data[step], step == "above_bottle")
+                self.assertEqual("tray_pregrasp" in data[step], step == "grasp")
+                self.assertEqual("tray_closed" in data[step], far and step == "lift")
+            if not far:
+                self.assertEqual(data["regrasp"]["right_table_regrasp"]["closed_reference"],
+                                 data["table_lift"]["right_table_lift"]["closed_reference"])
+                self.assertEqual(data["regrasp"]["right_table_regrasp"]["reference_endpoint"]["rpy_deg"],
+                                 list(common["right_table_regrasp_reference"]["rpy_deg"]))
+            initial = (("above_bottle", "tray_above", "reference_endpoint", "tray_above") if far else
+                       ("grasp", "right_tray_grasp", "reference_endpoint", "tray_grasp"))
+            for step, group, field, key in (
+                initial,
+                ("lift", "right_tray_lift", "reference_endpoint", "tray_lift"),
+                ("grasp", "tray_pregrasp", "reference_endpoint", "tray_pregrasp"),
+                ("stage", "right_table_above", "reference_endpoint", "table_above"),
+                ("lower", "right_table_place", "reference_endpoint", "table_lower" if far else "table_place"),
+                ("regrasp" if far else "retreat", "right_table_regrasp" if far else "right_table_retreat",
+                 "released_reference", "table_release"),
             ):
                 expected = cal["right_"+key+"_reference"]
-                self.assertEqual(data[i][group][field]["position_m"], list(expected["position_m"]))
-                self.assertEqual(data[i][group][field]["rpy_deg"], list(expected["rpy_deg"]))
+                self.assertEqual(data[step][group][field]["position_m"], list(expected["position_m"]))
+                self.assertEqual(data[step][group][field]["rpy_deg"], list(expected["rpy_deg"]))
 
-            if slot == "right_far":
-                self.assertIn("先抬高", requests[2]["messages"][0]["content"])
-                self.assertIn("禁止照搬示范高度", requests[2]["messages"][0]["content"])
-                self.assertAlmostEqual(data[2]["tray_height_limits"]["min_endpoint_z_m"], .030649911556628)
-                pregrasp = data[2]["tray_pregrasp"]["reference_endpoint"]
-                self.assertLess(pregrasp["position_m"][2], data[2]["tray_height_limits"]["min_endpoint_z_m"])
+            grasp = data["grasp"]
+            if not far:
+                self.assertEqual(data["retreat"]["right_table_retreat"]["reference_endpoint"],
+                                 json.loads(json.dumps(cal["right_table_retreat_reference"])))
+                self.assertEqual(grasp["tray_height_limits"], sample.tray_height_limits("right"))
+                self.assertIn("斜上方", grasp["subtask"]["requirement"])
+            else:
+                self.assertIn("先抬高", requests["above_bottle"]["messages"][0]["content"])
+                self.assertIn("从瓶子上方下降", grasp["subtask"]["requirement"])
+                self.assertTrue(all(d["full_task"][2] == grasp["subtask"]["requirement"] for d in data.values()))
+                self.assertNotIn("tray_height_limits", grasp)
+                self.assertNotIn("right_tray_grasp", grasp)
+                pose = EndPose(**cal["right_tray_pregrasp_reference"])
+                self.assertIsNone(sample.tray_height_error("right", pose))
+
+    def test_far_closed_and_lifted_poses_only_guide_first_lift_without_changing_start(self):
+        common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
+        obs = replace(observation(1), calibration_id=common["id"])
+        zero = (0., 0., 0.)
+        for arm in SIDES:
+            slot = arm+"_far"
+            cal = position_calibration(DEFAULT_CALIBRATION_DIR, common, slot)
+            sample = Snapshot(obs, EndPose("left_zero", zero, zero), EndPose("right_zero", zero, zero), cal)
+            detection = BottleDetection(1, "blue", arm, (1, 1), None, (1, 3), slot)
+            raw = json.loads((DEFAULT_CALIBRATION_DIR / (slot+".json")).read_text())
+            self.assertIsNone(sample.tray_height_limits(arm))
+            for step in (2, 3, 5, 6, 7, 9, 11):
+                request = build_request("offline", detection, step-1, sample, sample.pose(arm), None)
+                data = unpack(request)
+                if step == 5:
+                    for field, key in (("tray_closed", "tray_grasp_reference"), (arm+"_tray_lift", "tray_lift_reference")):
+                        pose = {k: raw[key][k] for k in ("frame", "position_m", "rpy_deg")}
+                        self.assertEqual(data[field], dict(reference_endpoint=pose, reference_lift_m=.4))
+                    self.assertEqual(data["subtask_start"], data["arms"][arm]["endpoint"])
+                    prompt = request["messages"][0]["content"]
+                    self.assertIn("不要照搬示范终点或示范高度差", prompt)
+                    self.assertIn("从本次闭爪高度累计竖直抬升 10 cm", prompt)
+                else:
+                    self.assertNotIn("tray_closed", data)
+                    self.assertNotIn(arm+"_tray_lift", data)
+
+    def test_far_open_above_then_descend_to_horizontal_reference_before_close(self):
+        self.row = "far"
+        common = load_calibration(DEFAULT_CALIBRATION_DIR / "common.json")
+
+        def plan(**request):
+            data = unpack(request)
+            if data.get("subtask_number") in (2, 3):
+                above = data["subtask_number"] == 2
+                key = "tray_above" if above else "tray_pregrasp"
+                self.assertEqual(data["subtask"]["action"], "above_bottle" if above else "grasp")
+                self.assertNotIn("tray_pregrasp" if above else "tray_above", data)
+                self.assertNotIn("tray_height_limits", data)
+                self.assertNotIn(self.side+"_tray_grasp", data)
+                self.assertIsNone(data["previous_target"])
+                self.assertEqual(self.http.grips[self.side], 1.526)
+                return answer(dict(capture_seq=data["capture_seq"], is_final_step=True,
+                                   **data[key]["reference_endpoint"]))
+            if data.get("subtask_number") == 6:
+                # 模拟每轮从当前位姿向暂放点上方前进，分步调整约 57° 的偏航角。
+                pose = data["arms"][self.side]["endpoint"]
+                goal = data[self.side+"_table_above"]["reference_endpoint"]
+                n = max(1, ceil(abs(goal["rpy_deg"][2]-pose["rpy_deg"][2])/16.))
+                for key in ("position_m", "rpy_deg"):
+                    pose[key] = [a+(b-a)/n for a, b in zip(pose[key], goal[key])]
+                return answer(dict(capture_seq=data["capture_seq"], is_final_step=n == 1, **pose))
+            if data.get("subtask_number") == 7:
+                pose = data["arms"][self.side]["endpoint"]
+                pose["position_m"][2] = data[self.side+"_table_place"]["reference_endpoint"]["position_m"][2]
+                return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **pose))
+            return self.model(**request)
+
+        self.api.chat.completions.create.side_effect = plan
+        for arm, above_z, z, pitch in (("right", .05165523, -.05084047, .91071647),
+                                       ("left", .04986101, -.06997595, .88845874)):
+            with self.subTest(arm=arm):
+                self.side, self.http = arm, Console()
+                self.api.chat.completions.create.reset_mock()
+                cal = position_calibration(DEFAULT_CALIBRATION_DIR, common, arm+"_far")
+                above = EndPose(**cal[arm+"_tray_above_reference"])
+                target = EndPose(**cal[arm+"_tray_pregrasp_reference"])
+                self.assertAlmostEqual(above.position_m[2], above_z)
+                self.assertAlmostEqual(target.position_m[2], z)
+                self.assertAlmostEqual(target.rpy_deg[1], pitch)
+                self.http.positions[arm] = replace(above, position_m=(.31, .00, .08))
+                self.run_trial(cal=cal)
+                calls = [(k, b) for k, b in self.http.calls if k in ("gripper", "pose")]
+                self.assertEqual([k for k, b in calls[:4]], ["gripper", "pose", "pose", "gripper"])
+                self.assertEqual([calls[i][1]["target"] for i in (0, 3)], [1.526, 0.])
+                self.assertEqual([calls[i][1]["xyz"] for i in (1, 2)], [list(above.position_m), list(target.position_m)])
+                release = max(i for i, (k, b) in enumerate(calls) if k == "gripper" and b["target"] > 0.)
+                self.assertEqual([k for k, _ in calls[release:release+3]], ["gripper", "pose", "gripper"])
+                command = calls[release+1][1]
+                self.assertEqual(command["xyz"][:2], calls[release-1][1]["xyz"][:2])
+                self.assertEqual(command["xyz"][2], cal[arm+"_table_in_place_reference"]["position_m"][2])
+                self.assertEqual(command["rpy"], [0., 0., 0.])
+                self.assertEqual(calls[release+2][1]["target"], 0.)
+                first, second = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list[1:3]]
+                self.assertGreater(second["capture_seq"], first["capture_seq"])
+                self.assertEqual(second["subtask_start"], second["arms"][arm]["endpoint"])
+                self.assertEqual(second["subtask_start"]["position_m"], list(above.position_m))
+                for measured, expected in zip(second["subtask_start"]["rpy_deg"], above.rpy_deg, strict=True):
+                    self.assertAlmostEqual(measured, expected, places=10)
+
+    def test_far_regrasp_replans_lateral_motion_tilt_and_wrong_height(self):
+        self.row = "far"
+        ref = dict(frame="right_zero", position_m=[.26, -.08, .09], rpy_deg=[.4, 1., .6])
+        cal = dict(CAL, position="right_far", right_table_in_place_reference=ref)
+        requests = []
+
+        def plan(**request):
+            data = unpack(request)
+            if data.get("subtask_number") != 9:
+                return self.model(**request)
+            requests.append(data)
+            target = data["right_table_regrasp"]["reference_endpoint"]
+            if len(requests) == 1:
+                target["position_m"][0] += .02
+            elif len(requests) == 2:
+                target["rpy_deg"][2] = 1.
+            elif len(requests) == 3:
+                target["position_m"][2] -= .01
+            return answer(dict(capture_seq=data["capture_seq"], **target, is_final_step=True))
+
+        self.api.chat.completions.create.side_effect = plan
+        self.run_trial(cal=cal)
+        self.assertEqual(len(requests), 4)
+        self.assertEqual([r["motion_sent"] for r in requests[-1]["rejected_plans"]], [False]*3)
+        calls = [(k, b) for k, b in self.http.calls if k in ("pose", "gripper")]
+        release = max(i for i, (k, b) in enumerate(calls) if k == "gripper" and b["target"] > 0.)
+        self.assertEqual([k for k, _ in calls[release:release+3]], ["gripper", "pose", "gripper"])
+        self.assertEqual(calls[release+1][1]["rpy"], [0., 0., 0.])
+
+    def test_far_lift_loss_retries_from_above_bottle(self):
+        self.row = "far"
+        self.http.grip_changes[3] = .099
+        self.run_trial()
+        retry = [unpack(c.kwargs) for c in self.api.chat.completions.create.call_args_list]
+        actions = [d["subtask"]["action"] for d in retry if "previous_grip_failure" in d and "subtask" in d]
+        self.assertEqual(actions[:3], ["above_bottle", "grasp", "lift"])
 
     def test_first_identification_selects_slot_and_keeps_it_after_moving(self):
         directory = self.position_directory()
@@ -706,7 +928,7 @@ class LivePickTest(TestCase):
             refs[slot] = dict(frame=slot.split("_")[0]+"_zero", position_m=[.1+i*.01, .01, .015],
                               rpy_deg=[0., 20., 0.])
             (directory/(slot+".json")).write_text(json.dumps(dict(
-                position=slot, calibration_id="test", tray_grasp_reference=refs[slot])))
+                position=slot, calibration_id="test", tray_pregrasp_reference=refs[slot])))
         for color in ("blue", "green"):
             for slot, ref in refs.items():
                 with self.subTest(color=color, position=slot):
@@ -716,13 +938,13 @@ class LivePickTest(TestCase):
                     self.assertEqual(requests[0]["target_color"], color)
                     self.assertNotIn("calibration", requests[0])
                     self.assertEqual(requests[1]["arm"], self.side)
-                    self.assertEqual(requests[1][self.side+"_tray_grasp"]["reference_endpoint"], ref)
+                    self.assertEqual(requests[2 if self.row == "far" else 1]["tray_pregrasp"]["reference_endpoint"], ref)
                     for data in requests[1:]:
                         self.assertEqual(data["initial_detection"]["position"], slot)
                         self.assertEqual(data["calibration"]["position"], slot)
                         self.assertEqual(data["bottle_side"], self.side)
                         if data["subtask"]["action"] != "grasp":
-                            self.assertNotIn(self.side+"_tray_grasp", data)
+                            self.assertNotIn("tray_pregrasp", data)
 
     def test_right_grip_drift_allows_transport_before_release(self):
         self.http.grip_changes[5] = .32
@@ -735,8 +957,8 @@ class LivePickTest(TestCase):
             self.run_trial()
         self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 2)
 
-    def test_high_approach_only_for_right_far_grasp_including_replanning(self):
-        for side, row in (("right", "far"), ("right", "near"), ("left", "far")):
+    def test_high_approach_only_for_far_grasp_including_replanning(self):
+        for side, row in (("right", "far"), ("right", "near"), ("left", "far"), ("left", "near")):
             with self.subTest(side=side, row=row):
                 self.side, self.row, self.color = side, row, "red"
                 self.http = Console()
@@ -749,9 +971,9 @@ class LivePickTest(TestCase):
                     data = unpack(call.kwargs)
                     prompt = call.kwargs["messages"][0]["content"]
                     approaches += data.get("subtask_number") == 2
-                    expected = (side, row) == ("right", "far") and data.get("subtask_number") == 2
+                    expected = row == "far" and data.get("subtask_number") == 2
                     self.assertEqual("先抬高、再高位前伸" in prompt, expected)
-                    self.assertEqual("前排蓝瓶" in prompt, expected)
+                    self.assertEqual("前排蓝瓶" in prompt, expected and side == "right")
                 self.assertEqual(approaches, 2)
 
     def test_move_confirmation_age_includes_planning_and_never_sends_expired_target(self):
@@ -795,8 +1017,12 @@ class LivePickTest(TestCase):
                 requests = self.position_cli(directory, "--execute")
                 regrasp = [(r["subtask_number"], r["left_table_regrasp"]) for r in requests if "left_table_regrasp" in r]
                 lift = [(r["subtask_number"], r["left_table_lift"]) for r in requests if "left_table_lift" in r]
-                self.assertEqual(regrasp, [(9, dict(reference_lift_m=.4, reference_endpoint=opened,
-                                                     closed_reference=closed))] if self.side == "left" else [])
+                if slot == "left_far":
+                    self.assertEqual(regrasp[0][0], 9)
+                    self.assertNotIn("closed_reference", regrasp[0][1])
+                else:
+                    self.assertEqual(regrasp, [(9, dict(reference_lift_m=.4, reference_endpoint=opened,
+                                                        closed_reference=closed))] if self.side == "left" else [])
                 self.assertEqual(lift, [(11, dict(reference_lift_m=.4, lifted_reference=lifted,
                                                   closed_reference=closed))] if self.side == "left" else [])
                 stages = []
@@ -919,15 +1145,20 @@ class LivePickTest(TestCase):
     def test_resume_keeps_original_slot(self):
         directory = self.position_directory()
         saved = dict(self.regrasp_record(), position="left_far")
+        self.http.positions["left"] = EndPose("left_zero", (.268, .102, -.059), (1.2, .4, .6))
+        saved["arms"]["left"] = asdict(self.http.positions["left"])
         (directory/"resume.json").write_text(json.dumps(saved))
         ref = dict(frame="left_zero", position_m=[.24, .1, -.096], rpy_deg=[3., 5., -9.])
         (directory/"left_far.json").write_text(json.dumps(dict(
-            position="left_far", calibration_id="test", left_table_regrasp_reference=ref)))
+            position="left_far", calibration_id="test", table_in_place_reference=ref)))
         requests = self.position_cli(directory, "--resume-regrasp", str(directory/"resume.json"), "--execute")
         self.assertEqual(requests[0]["target_location"], "table_left_of_tray")
         self.assertEqual(requests[1]["initial_detection"]["position"], "left_far")
         self.assertEqual(requests[1]["calibration"]["position"], "left_far")
-        self.assertEqual(requests[1]["left_table_regrasp"]["reference_endpoint"], ref)
+        goal = requests[1]["left_table_regrasp"]["reference_endpoint"]
+        self.assertEqual(goal["position_m"][:2], requests[1]["subtask_start"]["position_m"][:2])
+        self.assertEqual(goal["position_m"][2], ref["position_m"][2])
+        self.assertEqual(goal["rpy_deg"], [0., 0., 0.])
 
     def test_read_only_grip_sample(self):
         self.http.energy["is_charging"] = True

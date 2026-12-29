@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from robot.types import Arm
 
 from .pick_gpt import BottleDetection, EndPose, PlannedMove, Snapshot, Subtask
-from .pick_motion import LIFT_M, pose_error
+from .pick_motion import pose_error
 from .pick_plan import PlanError
 
 if TYPE_CHECKING:
@@ -63,45 +63,42 @@ def completed(result: CheckResult) -> bool:
     return result.status == "completed"
 
 
-def lift_complete(arm: Arm, start: Snapshot, current: Snapshot) -> bool:
+def lift_complete(arm: Arm, start: Snapshot, current: Snapshot, goal: float) -> bool:
     a, b = [s.pose(arm).pinch(s.offset(arm)) for s in (start, current)]
     dz = b.tcp_m[2]-a.tcp_m[2]
-    goal = LIFT_M[arm]
     if not (-.005 <= dz <= goal+.005 and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .01
             and pose_error(a, b)[1] <= 3.):
         raise PlanError("实际抬升偏离竖直路径或超高")
     return dz >= goal-.005
 
 
-def check_lift_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndPose) -> None:
+def check_lift_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndPose, goal: float) -> None:
     a = start.pose(arm).pinch(start.offset(arm))
     b = target.pinch(current.offset(arm))
     z = current.pose(arm).pinch(current.offset(arm)).tcp_m[2]
-    goal = LIFT_M[arm]
     if not (z < b.tcp_m[2] <= a.tcp_m[2]+goal+.002 and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .005
             and pose_error(a, b)[1] <= 1.):
         raise PlanError("规划偏离竖直抬升或超过累计目标")
 
 
-def check_descent_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndPose) -> None:
+def check_descent_target(arm: Arm, start: Snapshot, current: Snapshot, target: EndPose, goal: float) -> None:
     """从上方停稳点累计，下降过程中不横移或转动，不能越过名义行程。"""
     a = start.pose(arm).pinch(start.offset(arm))
     b = target.pinch(current.offset(arm))
     z = current.pose(arm).pinch(current.offset(arm)).tcp_m[2]
-    if not (a.tcp_m[2]-LIFT_M[arm]-1e-9 <= b.tcp_m[2] < z
+    if not (a.tcp_m[2]-goal-1e-9 <= b.tcp_m[2] < z
             and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .005 and pose_error(a, b)[1] <= 1.):
         raise PlanError("规划偏离竖直下降或超过累计目标")
 
 
 def descent_complete(arm: Arm, start: Snapshot, current: Snapshot, previous: PlannedMove | None, *,
-                     on_tray: bool) -> bool:
+                     on_tray: bool, goal: float) -> bool:
     final = previous is not None and previous.is_final_step
     # 瓶底接触托盘可能改变实际位姿。末步停稳后直接核实支撑，不按位姿误差拒绝或补降。
     if on_tray and final:
         return True
     a, b = [s.pose(arm).pinch(s.offset(arm)) for s in (start, current)]
     dz = a.tcp_m[2]-b.tcp_m[2]
-    goal = LIFT_M[arm]
     if on_tray:
         # 中间步若已用完下降行程，也转入支撑确认，避免继续下压。
         return dz >= goal-.002

@@ -16,7 +16,7 @@ from grab_and_move.pick_check import human_check, planner_check
 from grab_and_move.pick_confirmation import confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, tray_side
 from grab_and_move.place import original_target
-from grab_and_move.place_gpt import TASKS, references
+from grab_and_move.place_gpt import place_tasks, references, vertical_distance_m
 from grab_and_move.prepare_pour import joint_degrees
 from grab_and_move.test.live_pick import (DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration,
                                           position_calibration, show_status)
@@ -145,7 +145,11 @@ class LivePlace(LivePick):
 
 
 class ReportPlacePlanner(ReportPlanner):
-    tasks = TASKS
+    tasks = staticmethod(place_tasks)
+
+    @staticmethod
+    def lift_distance(task, target, sample):
+        return vertical_distance_m(task, references(sample.calibration, target))
 
 
 def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check,
@@ -214,7 +218,7 @@ def main(argv=None):
         cal = position_calibration(args.calibration_dir, common, target.position)
         references(cal, target)
         print(f"放回 {target.target_color} → {target.position}")
-        for i, task in enumerate(TASKS[target.side], 1):
+        for i, task in enumerate(place_tasks(target), 1):
             print(f"{i:2} [{task.arm}] {task.requirement}")
         if not (args.check or args.execute):
             print("仅预览，未连接设备。")

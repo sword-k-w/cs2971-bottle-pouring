@@ -20,9 +20,9 @@ from robot.fixtures import sample_feedback, sample_frames
 COLORS = get_args(Color)
 SIDES = ("left", "right")
 LABEL = {"red": "红", "green": "绿", "blue": "蓝", "yellow": "黄", "left": "左", "right": "右"}
-ACTION = {"close_empty": "空载闭合", "open": "张开", "close": "闭合", "grasp": "斜向接近", "lift": "抬升",
+ACTION = {"close_empty": "空载闭合", "open": "张开", "close": "闭合", "above_bottle": "到瓶上方", "grasp": "接近瓶身", "lift": "抬升",
           "stage": "移至盘同侧", "lower": "放至桌面", "retreat": "撤离",
-          "regrasp": "水平重抓", "transfer": "移至机身前方", "receive": "水平接瓶"}
+          "regrasp": "重抓到位", "transfer": "移至机身前方", "receive": "水平接瓶"}
 RGB = {"red": b"\xff\x00\x00", "green": b"\x00\xff\x00",
        "blue": b"\x00\x00\xff", "yellow": b"\xff\xff\x00"}
 ZERO = (0., 0., 0.)
@@ -43,16 +43,18 @@ def expected_steps(side, far):
     x = .50 if far else .36
     left, right = SIDES
 
-    def move(arm, action, x, y, z, pitch=30.):
+    def move(arm, action, x, y, z, pitch=0. if far else 30.):
         return Step(arm, action, EndPose(arm+"_zero", (x, y, z), (0., pitch, 0.)))
 
     y = -.12 if side == left else .12
     table = .11 if side == left else -.11
+    approach = [move(side, "above_bottle", x, y, .24)] if far else []
+    retreat = [] if far else [move(side, "retreat", x-.12, table, .175)]
     return [
-        Step(side, "open"), move(side, "grasp", x, y, .12), Step(side, "close"),
+        Step(side, "open"), *approach, move(side, "grasp", x, y, .12), Step(side, "close"),
         move(side, "lift", x, y, .22), move(side, "stage", x, table, .22),
         move(side, "lower", x, table, .105), Step(side, "open"),
-        move(side, "retreat", x-.12, table, .175),
+        *retreat,
         move(side, "regrasp", x, table, .06, 0.), Step(side, "close"),
         move(side, "lift", x, table, .16, 0.),
     ]

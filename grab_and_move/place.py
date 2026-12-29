@@ -10,7 +10,7 @@ from .pick import HeldBottle, PickConsole, capture_snapshot, run_motion_step
 from .pick_check import CompletionChecker, planner_check
 from .pick_gpt import Snapshot
 from .pick_plan import PlanError
-from .place_gpt import TASKS, PlaceTarget, references
+from .place_gpt import PlaceTarget, place_tasks, references, vertical_distance_m
 
 
 class PlaceConsole(PickConsole, Protocol):
@@ -46,7 +46,7 @@ def place_bottle(devices: RobotView, held: HeldBottle | PlaceTarget, *, console:
     if type(max_rounds) is not int or max_rounds < 1 or not callable(checker) or not callable(planner):
         raise ValueError("无效的放瓶规划器、判断器或规划轮次")
     session = devices.session_id
-    tasks = TASKS[target.side]
+    tasks = place_tasks(target)
     holding = {target.side}
 
     def verify(sample):
@@ -75,7 +75,7 @@ def place_bottle(devices: RobotView, held: HeldBottle | PlaceTarget, *, console:
 
     try:
         current = capture()
-        references(current.calibration, target)
+        refs = references(current.calibration, target)
         if any(abs(q) > radians(3) for a in current.observation.state.arms.values() for q in a.positions_rad):
             raise PlanError("放瓶前双臂须已回零")
         item = f"{target.target_color} 瓶"
@@ -127,7 +127,8 @@ def place_bottle(devices: RobotView, held: HeldBottle | PlaceTarget, *, console:
             try:
                 current = run_motion_step(
                     devices, console, planner=planner, checker=checker, detection=target, task=task,
-                    index=index, current=current, capture=capture, verify=verify, max_rounds=max_rounds)
+                    index=index, current=current, capture=capture, verify=verify, max_rounds=max_rounds,
+                    vertical_m=vertical_distance_m(task, refs))
             finally:
                 if action == "lift":
                     console.set_lift_arm(None)
