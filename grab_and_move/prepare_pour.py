@@ -26,8 +26,14 @@ def mirror_joints(q: JointPositions) -> JointPositions:
     return -j1, j2, j3, j4, -j5, -j6
 
 
-RIGHT_POUR_POSE_DEG = {"right": mirror_joints(POUR_POSE_DEG["left"]),
-                       "left": mirror_joints(POUR_POSE_DEG["right"])}
+# Both arms measured before visual alignment (calibration/pour_right).
+# Insertion order matters: move the holding arm before the observing arm.
+RIGHT_POUR_POSE_DEG: dict[Arm, JointPositions] = {
+    "right": (28.575052619232146, 142.50162442780436, -105.25846069517907,
+              -42.54453800033574, -24.665561621343567, -24.14100309308659),
+    "left": (0.5602940779944859, 108.88392510662183, -103.91821365548248,
+             26.523373075587035, -24.22842951446275, 17.12492349462277),
+}
 
 
 def pour_targets(held):

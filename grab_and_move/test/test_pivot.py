@@ -18,8 +18,8 @@ from grab_and_move.pick_confirmation import ConfirmationFree
 from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
                                  preview_j6, rotation, validate_motion)
 from grab_and_move.pivot_control import ApproachResult, TiltController, align, check_adjustment, check_move
-from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
-from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG
+from grab_and_move.pivot_gpt import PivotPlanner, Reference, View, reference_directory
+from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, mirror_joints, pour_targets
 from grab_and_move.test.live_pivot import (DEFAULT_CAL, DEFAULT_REFERENCE, calibration, capture_reference,
                                            main, monitored, open_pour, precheck)
 from grab_and_move.test.test_live_pick import CAL, Console
@@ -43,11 +43,37 @@ def establish(**updates):
 
 
 class PivotTests(TestCase):
-    def test_right_preparation_and_j6_lip_are_mirrored(self):
+    def test_right_preparation_matches_both_measured_arms_and_four_images(self):
+        cal = calibration(DEFAULT_CAL)
+        root = DEFAULT_CAL.parent
+        self.assertEqual(reference_directory(root, "left"), DEFAULT_REFERENCE)
+        directory = reference_directory(root, "right")
+        self.assertEqual(directory, root/"pour_right")
+        ref = Reference.load(directory, cal)
+        self.assertEqual(ref.view.side, "right")
+        self.assertIs(ref.for_arm("right"), ref)
+        self.assertFalse(ref.mirrored)
+        self.assertEqual(list(pour_targets("right")), ["right", "left"])
+        self.assertEqual(ref.view.right_joints_deg, RIGHT_POUR_POSE_DEG["right"])
+        self.assertEqual(ref.view.joints_deg, RIGHT_POUR_POSE_DEG["left"])
+        self.assertEqual(ref.view.images.frames["head_depth"].encoding, "depth_f32le_m")
+        for side, target in RIGHT_POUR_POSE_DEG.items():
+            arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
+            actual = arm.fk(np.deg2rad(target))
+            expected = getattr(ref.view, side)
+            np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
+            np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
+        self.assertGreater(ref.bottle.angle(ref.view.pose), 15.)
+        with patch.object(View, "load", wraps=View.load) as load:
+            main(["--arm", "right", "--approach-only"])
+            self.assertEqual(load.call_args.args[0], directory)
+
+    def test_explicit_left_reference_can_still_mirror_j6_lip(self):
         left = Reference.load(DEFAULT_REFERENCE, calibration(DEFAULT_CAL))
         right = left.for_arm("right")
         right_arm = replace(ARM, side="right", origin=ARM.origin * [1, -1, 1])
-        lq, rq = POUR_POSE_DEG["left"], RIGHT_POUR_POSE_DEG["right"]
+        lq = POUR_POSE_DEG["left"]
+        rq = mirror_joints(lq)
         np.testing.assert_allclose(rq, [3.9, 125.7, -73.7, -58.8, -.2, -22.9])
         expected = ARM.fk(np.deg2rad(lq)).mirrored()
         actual = right_arm.fk(np.deg2rad(rq))

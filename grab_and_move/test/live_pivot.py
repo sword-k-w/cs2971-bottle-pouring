@@ -13,7 +13,7 @@ from grab_and_move.console_feedback import fresh_stamp, holding_opening
 from grab_and_move.pick_confirmation import ConfirmationFree, ConfirmationPolicy, HumanConfirmation
 from grab_and_move.pivot import J6_POUR_TILT_DEG, ArmModel, check, validate_motion, vector
 from grab_and_move.pivot_control import TiltController, align, check_pose
-from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
+from grab_and_move.pivot_gpt import PivotPlanner, Reference, View, reference_directory
 from grab_and_move.prepare_pour import pour_targets, joint_degrees
 from grab_and_move.test.live_pick import DEFAULT_CALIBRATION_DIR, load_calibration
 from grab_and_move.test.live_round_trip import joint_arrival
@@ -273,7 +273,7 @@ def calibration(path):
 
 
 DEFAULT_CAL = DEFAULT_CALIBRATION_DIR/"common.json"
-DEFAULT_REFERENCE = DEFAULT_CALIBRATION_DIR/"pour"
+DEFAULT_REFERENCE = reference_directory(DEFAULT_CALIBRATION_DIR, "left")
 
 
 def align_prepared(driver, planner, cal, *, side, approach_only):
@@ -287,7 +287,7 @@ def align_prepared(driver, planner, cal, *, side, approach_only):
 
 
 @contextmanager
-def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration_path=DEFAULT_CAL,
+def open_pour(server, directory=None, *, client, model, calibration_path=DEFAULT_CAL,
               sdk_port=50051, side="left", approach_only=False, confirmation: ConfirmationPolicy = HumanConfirmation()):
     """After preparation, yield a TiltController or just the final ApproachResult. No automatic return."""
     import grpc
@@ -295,6 +295,8 @@ def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration
 
     check(approach_only or not isinstance(confirmation, ConfirmationFree), "免确认仅适用于 J6 粗调")
     cal = calibration(calibration_path)
+    if directory is None:
+        directory = reference_directory(DEFAULT_CALIBRATION_DIR, side)
     ref = Reference.load(directory, cal).for_arm(side)
     planner = PivotPlanner(client, model, ref, cal)
     http = PickHTTP(server)
@@ -313,7 +315,7 @@ def open_pour(server, directory=DEFAULT_REFERENCE, *, client, model, calibration
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--arm", choices=("left", "right"), default="left")
-    parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE, help="默认使用 calibration/pour")
+    parser.add_argument("--reference", type=Path, help="默认按持瓶臂选用 calibration/pour 或 calibration/pour_right")
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CAL)
     parser.add_argument("--server", help="控制台 HOST:8088")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
@@ -329,6 +331,8 @@ def main(argv=None):
     mode.add_argument("--capture", action="store_true", help="只读记录参考位姿和四图")
     mode.add_argument("--execute", action="store_true", help="确认持瓶爪持瓶、全程净空、急停值守，立即执行")
     args = parser.parse_args(argv)
+    if args.reference is None:
+        args.reference = reference_directory(DEFAULT_CALIBRATION_DIR, args.arm)
     if args.confirmation_mode == "free" and not (args.execute and args.approach_only):
         parser.error("--confirmation-mode free 仅适用于 --approach-only --execute")
     if (args.check or args.capture or args.execute) and not args.server:

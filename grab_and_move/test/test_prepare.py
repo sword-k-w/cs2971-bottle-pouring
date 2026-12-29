@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from grab_and_move import HeldBottle, prepare_pour_pose
 from grab_and_move.pour_console import PourConsole
-from grab_and_move.prepare_pour import POUR_POSE_DEG
+from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG
 from robot.errors import RobotError, RobotTimeout
 
 
@@ -124,6 +124,20 @@ class PrepareTests(ConsoleCase):
         self.assertGreaterEqual(self.posts.count("/api/control/heartbeat"), 2)
         self.assertNotIn("/api/stop", self.posts)
         self.assertEqual(self.posts[-1], "/api/control/release")
+
+    def test_right_bottle_sends_measured_targets_holding_arm_first(self):
+        self.contact = True
+
+        def right_grip(status):
+            status["readings"]["left_grip"]["position"] = -.004
+            status["readings"]["right_grip"]["position"] = .520
+        self.hook = right_grip
+        held = HeldBottle("test", "green", "right", (0, 0, 0), .520)
+        prepare_pour_pose("offline:8088", held)
+        self.assertEqual(self.jobs, [
+            dict(side=side, targets=[list(map(radians, RIGHT_POUR_POSE_DEG[side]))], speed=radians(5))
+            for side in ("right", "left")
+        ])
 
     def test_no_motion_without_confirmation(self):
         with self.assertRaises(RobotError):
