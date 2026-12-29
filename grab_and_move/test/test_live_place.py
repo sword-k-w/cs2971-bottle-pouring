@@ -80,9 +80,7 @@ class PlaceTest(TestCase):
         p = data["arms"][data["arm"]]["endpoint"]
         action = data["subtask"]["action"]
         final = True
-        if "in_place_target" in data:
-            p = data["in_place_target"]
-        elif "vertical_delta_m" in data:
+        if "vertical_delta_m" in data:
             # 从实测起点计算总行程，下降拆成两步。
             dz = data["vertical_delta_m"]
             if action == "table_down" and data["position"].endswith("_near"):
@@ -273,14 +271,18 @@ class PlaceTest(TestCase):
                 self.assertAlmostEqual(above["position_m"][2], low["position_m"][2]+.1)
                 self.assertEqual(above["rpy_deg"], [0.]*3)
                 self.assertEqual(refs["table_grasp"], dict(origin=pose("table_in_place"), goal=high))
-                self.assertEqual(refs["lift"], dict(origin=pose("table_lower"), goal=pose(arm+"_table_above")))
+                self.assertEqual(refs["lift"], dict(origin=high, goal=pose(arm+"_table_above")))
                 self.assertEqual(refs["above_tray"]["goal"], pose("tray_lift"))
                 self.assertEqual(refs["tray_down"], dict(origin=pose("tray_lift"), goal=pose("tray_grasp")))
                 self.assertEqual(refs["tray_retreat"], dict(origin=pose("tray_pregrasp"), goal=pose("tray_above")))
-                for action in ("lift", "tray_down"):
-                    ref = refs[action]
-                    self.assertAlmostEqual(moves[action]["vertical_delta_m"],
-                                           ref["goal"]["position_m"][2]-ref["origin"]["position_m"][2])
+                for action, following in (("table_grasp", "lift"), ("lift", "above_tray"), ("above_tray", "tray_down")):
+                    self.assertNotIn("vertical_delta_m", moves[action])
+                    expected = refs[action]["goal"]
+                    actual = moves[following]["subtask_start"]
+                    for field in ("position_m", "rpy_deg"):
+                        self.assertLess(dist(expected[field], actual[field]), 1e-10)
+                self.assertAlmostEqual(moves["tray_down"]["vertical_delta_m"],
+                                       pose("tray_grasp")["position_m"][2]-pose("tray_lift")["position_m"][2])
                 self.assertFalse(any("tray_height_limits" in m for m in self.moves))
                 self.assertNotIn("斜", "".join(self.moves[0]["full_task"]))
                 self.assertEqual(len(self.moves[0]["full_task"]), 12)
@@ -296,7 +298,7 @@ class PlaceTest(TestCase):
                     if data.get("subtask", {}).get("action") != "table_grasp":
                         return self.model(**request)
                     attempts.append((data, self.http.pose_count))
-                    p = deepcopy(data["in_place_target"])
+                    p = deepcopy(data["reference"]["goal"])
                     if len(attempts) == 1:
                         p["position_m"][0] += .01
                     elif len(attempts) == 2:
@@ -317,12 +319,44 @@ class PlaceTest(TestCase):
                 self.assertEqual(len(last["rejected_plans"]), 4)
                 self.assertTrue(all(not failure["motion_sent"] for failure in last["rejected_plans"]))
                 start = last["subtask_start"]["position_m"]
-                target = last["in_place_target"]
-                self.assertEqual(target["position_m"][:2], start[:2])
-                self.assertEqual(target["rpy_deg"], [0.]*3)
+                target = last["reference"]["goal"]
+                self.assertNotIn("in_place_target", last)
+                self.assertNotEqual(target["rpy_deg"], [0.]*3)
                 self.assertGreater(target["position_m"][2], start[2])
-                self.assertEqual(target["position_m"][2], last["reference"]["goal"]["position_m"][2])
                 self.assertEqual(self.grips(), [(arm, 1.526), (arm, 0.)]*2)
+
+    def test_far_rejects_wrong_final_pose_and_restores_rounded_goal(self):
+        for arm in ("left", "right"):
+            with self.subTest(arm=arm):
+                self.reset(arm)
+                failed = {}
+                goals = {}
+                def plan(**request):
+                    data = unpack(request)
+                    reply = self.model(**request)
+                    action = data["subtask"]["action"]
+                    message = reply.choices[0].message
+                    result = json.loads(message.content)
+                    if action in ("table_grasp", "lift", "above_tray") and result["is_final_step"]:
+                        goal = data["reference"]["goal"]
+                        goals[action] = goal
+                        if action not in failed:
+                            failed[action] = self.http.pose_count
+                            result["rpy_deg"] = [0., 0., 0.]
+                        else:
+                            self.assertEqual(failed[action], self.http.pose_count)
+                            self.assertIn("reference.goal", data["rejected_plans"][-1]["error"])
+                            result["position_m"] = [round(x, 3) for x in goal["position_m"]]
+                            result["rpy_deg"] = [round(x, 1) for x in goal["rpy_deg"]]
+                        message.content = json.dumps(result)
+                    return reply
+                self.api.chat.completions.create.side_effect = plan
+                self.place(arm+"_far", confirmation=ConfirmationFree())
+                self.assertEqual(list(goals), ["table_grasp", "lift", "above_tray"])
+                commands = [body for path, body in self.http.calls if path == "pose"]
+                for goal in goals.values():
+                    self.assertTrue(any(list(cmd["xyz"]) == goal["position_m"] and
+                                        list(cmd["rpy"]) == list(map(radians, goal["rpy_deg"])) for cmd in commands))
 
     def test_far_missing_or_reversed_references_fail_before_control(self):
         for arm in ("left", "right"):

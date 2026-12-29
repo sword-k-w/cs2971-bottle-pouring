@@ -148,8 +148,8 @@ class ReportPlacePlanner(ReportPlanner):
     tasks = staticmethod(place_tasks)
 
     @staticmethod
-    def lift_distance(task, target, sample):
-        return vertical_distance_m(task, references(sample.calibration, target))
+    def lift_distance(task, target, sample, start):
+        return vertical_distance_m(task, references(sample.calibration, target), start, sample.offset(task.arm))
 
 
 def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check,

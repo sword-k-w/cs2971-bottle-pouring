@@ -224,7 +224,7 @@ class ReportPlanner:
     tasks = staticmethod(pick_tasks)
 
     @staticmethod
-    def lift_distance(task, target, sample):
+    def lift_distance(task, target, sample, start):
         return LIFT_M[task.arm]
 
     def __init__(self, planner, *, select_position=None, confirmation: ConfirmationPolicy = HumanConfirmation()):
@@ -263,7 +263,7 @@ class ReportPlanner:
             arm = task.arm
             offset = sample.offset(arm)
             dz = sample.pose(arm).pinch(offset).tcp_m[2] - start.pinch(offset).tcp_m[2]
-            goal = self.lift_distance(task, detection, sample)
+            goal = self.lift_distance(task, detection, sample, start)
             print(f"累计抬升 {dz*100:.1f} / {goal*100:.4g} cm")
         print(f"请求 GPT 规划  帧 {sample.observation.capture_seq}  子任务 {index+1}", flush=True)
         plan = self.planner(detection, index, sample, start, previous, rejections=rejections, **context)

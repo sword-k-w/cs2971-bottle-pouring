@@ -10,7 +10,7 @@ from .pick import HeldBottle, PickConsole, capture_snapshot, run_motion_step
 from .pick_check import CompletionChecker, planner_check
 from .pick_gpt import Snapshot
 from .pick_plan import PlanError
-from .place_gpt import PlaceTarget, place_tasks, references, vertical_distance_m
+from .place_gpt import PlaceTarget, place_tasks, reference_goal, references, vertical_distance_m
 
 
 class PlaceConsole(PickConsole, Protocol):
@@ -128,7 +128,8 @@ def place_bottle(devices: RobotView, held: HeldBottle | PlaceTarget, *, console:
                 current = run_motion_step(
                     devices, console, planner=planner, checker=checker, detection=target, task=task,
                     index=index, current=current, capture=capture, verify=verify, max_rounds=max_rounds,
-                    vertical_m=vertical_distance_m(task, refs))
+                    vertical_m=vertical_distance_m(task, refs, current.pose(arm), current.offset(arm)),
+                    reference_goal=reference_goal(target, task, refs))
             finally:
                 if action == "lift":
                     console.set_lift_arm(None)
