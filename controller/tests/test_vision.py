@@ -569,7 +569,7 @@ class VisionTests(unittest.TestCase):
                 self.assertIs(result, ready.preparation.approach)
             self.assertEqual(result.bottle.axis_local.tolist(), list(ready.bottle.axis_local))
             self.assertAlmostEqual(wrist.ready_deg, q[5])
-            self.assertEqual(result.preview.pour_tilt_deg, 65.)
+            self.assertEqual(result.preview.pour_tilt_deg, 70.)
             self.assertAlmostEqual(result.sweep.end_j6_deg, q[5] - 47.5)
             self.assertIn("关节超出参考限位", result.sweep.obstruction)
             json.dumps(asdict(result), allow_nan=False)
@@ -668,7 +668,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(visual_stages, ["grip", "approach"] * (2 if top_up else 1))
         self.assertEqual(messages.count("approach"), 1)
         if not manual:
-            self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
+            self.assertTrue(any(m.startswith("volume_policy start_deg=20 ") for m in messages))
             self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=47.50" in m
                                 for m in messages))
             self.assertIn("bind_j6", [event.progress for event in result.events])
@@ -700,7 +700,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(routes[0][1].initial_detection.position, "right_near")
         self.assertTrue(place.moves)
         self.assertEqual(bool(place.checks), scenario == "experiment")
-        expected_angles = [] if manual else [36., 38.] + ([38.] if top_up else [])
+        expected_angles = [] if manual else [20., 22.] + ([22.] if top_up else [])
         self.assertEqual([call.args for call in pulse.tilt_to.call_args_list], [(a, a / 3) for a in expected_angles])
         self.assertEqual(self.fake.calls.count("acquire"), 1)
         self.assertEqual(self.fake.calls.count("release"), 1)

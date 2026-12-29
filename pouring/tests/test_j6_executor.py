@@ -86,11 +86,11 @@ class J6ExecutorTests(TestCase):
         limit = plan.planner.max_angle_deg
         self.result = aligned.with_j6_sweep(model, limit)
         self.assertIs(self.result.preview, aligned.preview)
-        self.assertEqual(self.result.preview.pour_tilt_deg, 65.)
-        expected_travel = -16.27 if side == "right" else 16.27
+        self.assertEqual(self.result.preview.pour_tilt_deg, 70.)
+        expected_travel = -21.27 if side == "right" else 21.27
         self.assertAlmostEqual(self.result.preview.end_j6_deg - q[5], expected_travel, places=2)
         at_onset = joints[:5] + [radians(self.result.preview.end_j6_deg)]
-        self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 65.)
+        self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 70.)
         available = abs(self.result.sweep.end_j6_deg - q[5])
         self.assertAlmostEqual(available, 47.5)
         self.assertLess(available, limit)
@@ -123,7 +123,7 @@ class J6ExecutorTests(TestCase):
         restricted = approach(.04).with_j6_sweep(model, limit)
         self.assertIn("净空不足", restricted.sweep.obstruction)
         executor = bind_pulses(self.devices, self.ready, restricted, self.wrist)
-        blocked_delta = 26.
+        blocked_delta = 37.
         self.assertTrue(executor.tilt_to(blocked_delta - 1., 18.).success)
         self.assertTrue(executor.return_upright().success)
         failed = executor.tilt_to(blocked_delta, 18.)
@@ -150,12 +150,12 @@ class J6ExecutorTests(TestCase):
         # Detect onset on the first probe, then increase each formal pulse
         # until the reading finally changes at 55 degrees.
         reader.read.side_effect = [VolumeReading("below_range")] + [
-            VolumeReading("ok", ml) for ml in [5.] * 19 + [40.]
+            VolumeReading("ok", ml) for ml in [5.] * 35 + [40.]
         ]
         result = policy.run(task, self.ready, executor, reader)
         self.assertTrue(result.success, result.error)
         angles = [call.args[0] - self.wrist.ready_deg for call in self.wrist.rotate_j6_to.call_args_list]
-        self.assertEqual(angles, [36, *range(38, 56)])
+        self.assertEqual(angles, [20, *range(22, 56)])
         self.assertEqual(self.wrist.return_to_ready.call_count, len(angles))
         self.devices.stop.assert_not_called()
 
@@ -272,8 +272,9 @@ class J6ExecutorTests(TestCase):
 
         task = Task("red", 40.)
         plan = build_pulses(task)
-        self.result.preview.end_j6_deg = 55.
-        self.result.preview.pour_tilt_deg = 65.
+        preview = self.result.preview
+        preview.pour_tilt_deg = 70.
+        preview.end_j6_deg = self.wrist.ready_deg + (preview.pour_tilt_deg - self.result.angle_deg)
         monitor = J6Hold(self.devices, self.ready)
         reader = Mock()
         reader.read.side_effect = [VolumeReading("ok", v) for v in (0., 2., 2., 40.)]
@@ -289,5 +290,5 @@ class J6ExecutorTests(TestCase):
             self.assertTrue(result.success, result.error)
             self.assertEqual(monitor.get_state().angle_deg, 20.)
         self.assertEqual(self.wrist.return_to_ready.call_count, 2)
-        for call, expected in zip(self.wrist.rotate_j6_to.call_args_list, (46., 48.), strict=True):
+        for call, expected in zip(self.wrist.rotate_j6_to.call_args_list, (30., 32.), strict=True):
             self.assertAlmostEqual(call.args[0], expected)
