@@ -295,6 +295,38 @@ class TripRecoveryTests(TestCase):
         self.assertEqual(self.events.count("prepare_move"), 2)
         self.assertEqual(self.events.count("finish_move"), 2)
 
+    def test_watchdog_heartbeat_timeout_rechecks_original_lease_before_resuming(self):
+        r = self.rig
+        original = r._request_once
+        stops, calls = [], []
+
+        def request(path, body):
+            if path == "stop":
+                stops.append((r._token, len(r.commands)))
+                return {"ok": True}
+            if not stops and r.commands and r.commands[-1][0] > 0 and path == "status?page=arms":
+                r.sleep(.26)
+            if stops and len(r.commands) == stops[0][1]+1:
+                calls.append((path, r._token))
+                if path == "control/heartbeat" and len(calls) == 2:
+                    r.sleep(.2)
+                    raise TimeoutError("heartbeat")
+            return original(path, body)
+
+        with patch.object(r, "_request_once", request), self.runtime:
+            self.outbound()
+            self.returning()
+            self.runtime.finish()
+        (token, index), = stops
+        self.assertEqual(r.commands[index], (0., 0.))
+        self.assertEqual(calls[:4], [("status", token), ("control/heartbeat", token)]*2)
+        outbound, returning = map(json.loads, self.route_stream.getvalue().splitlines())
+        self.assertTrue(outbound["ok"] and returning["ok"])
+        event, = outbound["recoveries"]
+        self.assertEqual(event["heartbeat_timeouts"], 1)
+        self.assertTrue(event["attempts"][-1]["heartbeat_ack"] and event["verified"])
+        self.assertFalse(r.restarts)
+
     def test_stale_grip_is_distinguished_from_arms_request_timeout(self):
         r = self.rig
         original = r._request_once

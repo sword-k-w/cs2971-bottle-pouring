@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
 from grab_and_move.route_execution import Checkpoint, ZeroAckLost, point, stationary, verify_end, verify_start
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
+from grab_and_move.test.chassis_console import HeartbeatTimeout
 from grab_and_move.tracking import pose_error, track_drive
 from robot.base_velocity import VelocityUpdateTimeout
 from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
@@ -62,6 +63,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
         console.report(f"阶段 {checkpoint.stage} {cause}，独立停车与新零速均已应答。保留控制权，复核通过后自动续跑。")
     else:
         console.report(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。")
+    original_lease_only = watchdog
     for delay in RETRY_DELAYS:
         number = recovery.retry(error)
         sleep(delay)
@@ -70,21 +72,38 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
         attempt = {"attempt": number, "elapsed_s": monotonic()-start}
         event["attempts"].append(attempt)
         try:
+            # 直接 GET status，校验当前令牌的 mine、急停等，再只读核对 SDK 速度模式。
+            # 不能用 console.status() 代替，它可能先发送心跳。
             base.verify_velocity_mode()
+            if console.heartbeat_pending:
+                if monotonic() >= deadline:
+                    break
+                guard.heartbeat()
+                attempt["heartbeat_ack"] = True
             stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()),
                                  reference=checkpoint.pose)
-            if watchdog:
+            if original_lease_only and auto_localize:
                 # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
                 console.stationary(retry=False)
             else:
                 console.stationary()
             base.verify_velocity_mode()
+        except HeartbeatTimeout as exc:
+            # 当前轮的地图和里程计样本全部作废。沿用剩余次数和截止时间。
+            original_lease_only = True
+            event["heartbeat_timeouts"] = event.get("heartbeat_timeouts", 0) + 1
+            attempt["error"] = str(exc)
+            error = exc
+            console.report(f"阶段 {checkpoint.stage} 停车复核心跳超时，保持停车。"
+                           "仅在确认原控制权和速度模式后重试心跳。")
+            continue
         except (TransientReadError, MapStreamUnavailable) as exc:
-            # 看门狗复核期间地图断流也只在原租约内重读，不能转入释放、重启定位、重新接管流程。
-            if not watchdog and isinstance(exc, MapStreamUnavailable) and auto_localize:
-                raise
-            if not watchdog and not isinstance(exc, TransientReadError):
-                raise
+            # 看门狗停车或心跳超时后只用原租约，不能通过重启定位重新接管。
+            if not original_lease_only:
+                if isinstance(exc, MapStreamUnavailable) and auto_localize:
+                    raise
+                if not isinstance(exc, TransientReadError):
+                    raise
             error = exc
             attempt["error"] = str(exc)
             continue
@@ -95,6 +114,8 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
         event.update(verified=True, stopped_pose=point(stopped), pause_s=monotonic()-start)
         console.report(f"定位、停稳、控制权及模式复核通过，继续阶段 {checkpoint.stage}。")
         return stopped
+    if console.heartbeat_pending:
+        raise RobotError("停车复核未能确认原控制权和心跳，保持停车并退出") from error
     if watchdog:
         raise RobotError("看门狗停车复核超限，保持停车并退出") from error
     raise RobotError("只读重连超限，保持停车并退出") from error
