@@ -125,7 +125,7 @@ class PrepareTests(ConsoleCase):
         self.assertNotIn("/api/stop", self.posts)
         self.assertEqual(self.posts[-1], "/api/control/release")
 
-    def test_right_bottle_sends_measured_targets_holding_arm_first(self):
+    def test_right_bottle_sends_preparation_targets_holding_arm_first(self):
         self.contact = True
 
         def right_grip(status):

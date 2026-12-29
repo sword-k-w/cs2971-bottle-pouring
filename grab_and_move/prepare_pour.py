@@ -12,8 +12,11 @@ from .pick import HeldBottle
 from .pour_console import JointJobConflict, PourConsole
 
 
+# Holding-arm IK preserves the original gripper_base XYZ with RPY (±50°, 0°, 0°).
+# Insertion order matters: move the holding arm before the observing arm.
 POUR_POSE_DEG: dict[Arm, JointPositions] = {
-    "left": (-3.9, 125.7, -73.7, -58.8, 0.2, 22.9),
+    "left": (-4.216626216542, 124.042388535853, -74.897339138349,
+             -49.145049397504, 4.216626216542, 50.),
     # Measured with the right wrist observing the two rims (calibration/pour).
     "right": (25.323117593119033, 119.60644783932808, -116.68416506331647,
               21.649295442352575, 16.57850836102175, -6.436879556846737),
@@ -26,11 +29,10 @@ def mirror_joints(q: JointPositions) -> JointPositions:
     return -j1, j2, j3, j4, -j5, -j6
 
 
-# Both arms measured before visual alignment (calibration/pour_right).
-# Insertion order matters: move the holding arm before the observing arm.
 RIGHT_POUR_POSE_DEG: dict[Arm, JointPositions] = {
-    "right": (28.575052619232146, 142.50162442780436, -105.25846069517907,
-              -42.54453800033574, -24.665561621343567, -24.14100309308659),
+    "right": (28.828297228078, 141.991628201197, -107.015887787330,
+              -34.975740413866, -28.828297228078, -50.),
+    # Measured with the left wrist observing the two rims (calibration/pour_right).
     "left": (0.5602940779944859, 108.88392510662183, -103.91821365548248,
              26.523373075587035, -24.22842951446275, 17.12492349462277),
 }

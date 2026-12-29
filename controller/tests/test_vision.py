@@ -315,7 +315,7 @@ class VisionTests(unittest.TestCase):
 
         site = LiveConfig.load(EXAMPLE)
         calibration, angle = self.vision.check("blue")
-        self.assertAlmostEqual(angle, 22.56, places=2)
+        self.assertAlmostEqual(angle, 48.73, places=2)
         site = replace(site, runtime=replace(site.runtime, calibration_id=calibration))
         plan = Pulses(Mock(), FixedStartAnglePlanner(), PourProfile(20., .2, 1.), VolumeAngleSearchConfig())
         with patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"), \
@@ -543,7 +543,8 @@ class VisionTests(unittest.TestCase):
                 prompt = request["messages"][0]["content"]
                 self.assertIn("右臂持瓶", prompt)
                 self.assertNotIn("镜像", prompt)
-                self.assertEqual(data["reference"]["right_joints_deg"], list(q))
+                self.assertEqual(data["reference"]["right_joints_deg"], list(reference.view.right_joints_deg))
+                pivot.np.testing.assert_allclose(data["current"]["right_joints_deg"], q, atol=1e-9)
                 self.assertIn("X 前 Y 左 Z 上", prompt)
                 self.assertIn("从右到左", prompt)
                 mouth, axis = bottle.geometry(scene.http.positions["right"], arm.tcp)
@@ -569,8 +570,8 @@ class VisionTests(unittest.TestCase):
             self.assertEqual(result.bottle.axis_local.tolist(), list(ready.bottle.axis_local))
             self.assertAlmostEqual(wrist.ready_deg, q[5])
             self.assertEqual(result.preview.pour_tilt_deg, 65.)
-            self.assertAlmostEqual(result.sweep.end_j6_deg, q[5] - 55.)
-            self.assertIsNone(result.sweep.obstruction)
+            self.assertAlmostEqual(result.sweep.end_j6_deg, q[5] - 47.5)
+            self.assertIn("关节超出参考限位", result.sweep.obstruction)
             json.dumps(asdict(result), allow_nan=False)
             # Exercise the actual site geometry and reference binding. Only pulses are simulated.
             self.assertTrue(bind_pulses(devices, ready, result, wrist).get_state().upright)
@@ -662,13 +663,13 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(sum("持物标志未知（UNKNOWN）" in msg for msg in messages), 1)
         self.assertFalse(result.ready.robot.upright)
         self.assertAlmostEqual(result.before_pour.angle_deg, result.ready.preparation.tilt_deg)
-        self.assertAlmostEqual(result.before_pour.angle_deg, bottle.angle(reference.view.pose))
+        self.assertAlmostEqual(result.before_pour.angle_deg, bottle.angle(arm.fk(pivot.np.deg2rad(q))))
         self.assertFalse(result.before_pour.upright)
         self.assertEqual(visual_stages, ["grip", "approach"] * (2 if top_up else 1))
         self.assertEqual(messages.count("approach"), 1)
         if not manual:
             self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
-            self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=55.00" in m
+            self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=47.50" in m
                                 for m in messages))
             self.assertIn("bind_j6", [event.progress for event in result.events])
         self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
