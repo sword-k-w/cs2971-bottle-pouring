@@ -423,8 +423,27 @@ class VisionTests(unittest.TestCase):
         result = self.visual_route(True, scenario="test", interrupt=True, error="phone_offline")
         self.assertEqual(result.events[-1].state.value, "ABORTED")
 
+    def test_manual_pour_releases_and_reclaims_then_places_without_reading(self):
+        result = self.visual_route(None, manual="DONE", scenario="test")
+        self.assertTrue(result.success)
+        self.assertFalse(result.goal_reached)
+        self.assertIsNone(result.pour)
+        self.assertIn("manual_pour_reclaimed", [e.progress for e in result.events])
+
+    def test_manual_abort_never_reclaims_or_returns(self):
+        result = self.visual_route(None, manual="ABORT", error="已取消手动试倒，不会返程或松爪，请现场接管处理")
+        self.assertEqual(result.events[-1].state.value, "ABORTED")
+        self.assertFalse(any(c.startswith("stop:") for c in self.fake.calls))
+
+    def test_manual_console_still_owned_blocks_return(self):
+        self.visual_route(None, manual="busy", error="网页控制权未释放，已取消返程")
+        self.assertFalse(any(c.startswith("stop:") for c in self.fake.calls))
+
+    def test_manual_wrist_not_back_at_reference_blocks_return(self):
+        self.visual_route(None, manual="drift", error="持瓶臂偏离粗调参考位")
+
     def visual_route(self, flow_ok, warnings=(), scenario="experiment", *, operator=None,
-                     interrupt=False, early=False, error=None, top_up=False):
+                     interrupt=False, early=False, error=None, top_up=False, manual=None):
         from contextlib import nullcontext
         from functools import partial
 
@@ -561,7 +580,29 @@ class VisionTests(unittest.TestCase):
         if flow_ok is not None:
             site = replace(site, flow_url="http://127.0.0.1:8446/read")
             flow.return_value.read.return_value = FlowReading("ok", flow_detected=not flow_ok, confidence=1.)
-        hooks = build_visual_bindings(site, task, messages.append, lambda task: plan, scenario=scenario)
+        factory = Mock(return_value=plan)
+        hooks = build_visual_bindings(site, task, messages.append, factory, scenario=scenario,
+                                      manual_pour=manual is not None)
+        if manual:
+            factory.assert_not_called()
+            self.assertIsNone(hooks.pour_factory)
+            self.fake.release_route = Mock()
+            self.fake.acquire_route = Mock()
+            self.fake.route_request = Mock(side_effect=[
+                {"owned": False}, {"owned": manual == "busy"}, {"mine": True},
+            ])
+
+            def prompt(_):
+                self.fake.release_route.assert_called_once()
+                self.fake.acquire_route.assert_not_called()
+                self.assertFalse(runtime.status.lease_active)
+                if manual == "drift":
+                    angles = pivot.np.deg2rad(q).tolist()
+                    angles[-1] -= .03
+                    self.fake.set_joints("right", tuple(angles))
+                return "ABORT" if manual == "ABORT" else "DONE"
+
+            self.enterContext(patch("builtins.input", side_effect=prompt))
         if flow_ok is None:
             self.assertIsNone(hooks.confirm_no_flow)
             flow.assert_not_called()
@@ -571,7 +612,8 @@ class VisionTests(unittest.TestCase):
         if top_up:
             records.insert(-1, {"status": "ok", "volume_ml": 5.})
         runtime, controller = build(
-            self.fake, reader=DemoReader(records), operator=operator, scenario=scenario,
+            self.fake, reader=None if manual else DemoReader(records), operator=operator, scenario=scenario,
+            manual_pour=manual is not None,
             pinch_pose=hooks.pinch_pose, ik=hooks.ik,
             adapter_limits=replace(LIVE_LIMITS, gripper_max_rad=1.526),
             grasp_factory=hooks.grasp_factory, reset_factory=hooks.reset_factory,
@@ -584,6 +626,13 @@ class VisionTests(unittest.TestCase):
         exit_check = nullcontext() if flow_ok is not False and not error else self.assertRaises(StopUnconfirmed)
         with exit_check, runtime:
             result = controller.run(task, initial_volume_ml=0.)
+        if manual:
+            pulse.tilt_to.assert_not_called()
+            self.fake.release_route.assert_called_once()
+            if manual in ("ABORT", "busy"):
+                self.fake.acquire_route.assert_not_called()
+            else:
+                self.fake.acquire_route.assert_called_once()
         if error:
             self.assertEqual(result.error, error)
             flow.return_value.reset.assert_not_called()
@@ -599,10 +648,11 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(result.before_pour.upright)
         self.assertEqual(visual_stages, ["grip", "approach"] * (2 if top_up else 1))
         self.assertEqual(messages.count("approach"), 1)
-        self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
-        self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=55.00" in m
-                            for m in messages))
-        self.assertIn("bind_j6", [event.progress for event in result.events])
+        if not manual:
+            self.assertTrue(any(m.startswith("volume_policy start_deg=36 ") for m in messages))
+            self.assertTrue(any(m.startswith("j6_sweep arm=right ") and "available_delta_deg=55.00" in m
+                                for m in messages))
+            self.assertIn("bind_j6", [event.progress for event in result.events])
         self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
                          [35., 40.] + ([40.] if top_up else []) + ([35.] if flow_ok is not False else []))
         steps = [e.progress for e in result.events if e.progress]
@@ -631,7 +681,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(routes[0][1].initial_detection.position, "right_near")
         self.assertTrue(place.moves)
         self.assertEqual(bool(place.checks), scenario == "experiment")
-        expected_angles = [36., 38.] + ([38.] if top_up else [])
+        expected_angles = [] if manual else [36., 38.] + ([38.] if top_up else [])
         self.assertEqual([call.args for call in pulse.tilt_to.call_args_list], [(a, a / 3) for a in expected_angles])
         self.assertEqual(self.fake.calls.count("acquire"), 1)
         self.assertEqual(self.fake.calls.count("release"), 1)

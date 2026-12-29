@@ -2,6 +2,37 @@
 
 `python -m controller.run` 默认使用模拟设备。真机联调可选 `--mode serial` 按组员的五条命令接力，或 `--mode live` 使用公共 `X1Runtime` 统一管理控制权。每次调用只执行一项任务。
 
+## 手动试倒
+
+共享总控和五步串行模式都支持 `--manual-pour`。该选项只替换自动倾倒，抓瓶、视觉粗调、持瓶返程和原位放瓶仍由原有模块执行。无需手机液量服务，仍需导出 `OPENAI_API_KEY` 和 `OPENAI_MODEL`。视觉步骤会发送相机图像并产生模型费用。`--target-ml` 仍为必填任务参数，手动试倒不会按这个值控制动作或判定达标。
+
+### 先离线检查
+
+下例使用红瓶、左近位，运行前按实际情况修改。共享模式读取本机 `controller/live.local.json` 中的 `server` 和 `console_port`，使用 `pouring.site_pour` 视觉装配。串行模式读取 `ROBOT_IP`，只需根目录 `.venv` 即可运行手动试倒。
+
+```bash
+COLOR=red
+POSITION=left_near
+.venv/bin/python -B -m controller.run --mode live --manual-pour --scenario test \
+  --config controller/live.local.json --color "$COLOR" --position "$POSITION" --target-ml 40 --check-bindings
+
+.venv/bin/python -B -m controller.run --mode serial --manual-pour \
+  --color "$COLOR" --position "$POSITION" --target-ml 40
+```
+
+这两条命令均不连接设备、不调用模型。现场先核实实际瓶位、托盘 1 起点、地图、空爪、关节位置模式、路径净空和急停值守，释放网页控制权。首轮建议用封盖空瓶。两种模式选一种执行，避免同时启动。
+
+- **共享模式**去掉第一条命令末尾的 `--check-bindings` 即执行真机任务。示例的 `--scenario test` 与串行模式一样跳过抓放确认。实验时可换成 `--scenario experiment` 使用模型复核。
+- **串行模式**在第二条命令末尾加 `--execute` 才执行真机任务。也可以给 `scripts/live-round-trip` 同时传 `--manual-pour --execute`。不要再单独启动自动倾倒程序。
+
+### 交接与返程
+
+1. 等待粗调成功退出或共享总控打印 `manual_pour_released`。在网页核实控制权已释放后再接管，记下持瓶侧和粗调起点，保持夹持，手动试倒。共享模式显示本次粗调的 J6 起始角。
+2. 确认已停流，把持瓶臂恢复到本次粗调的关节起点，保持其余设备位置。等动作结束、整机停稳，在网页释放控制权，再回启动终端输入大写 `DONE` 并回车。随后会自动开始持瓶返程和放瓶。
+3. 要结束任务可输入 `ABORT`。任何非 `DONE` 输入、输入流关闭或中断都不会启动返程。终止任务不能代替现场停车。总控没有网页控制权时无法代操作者停车，不会抢回控制权或自动松爪。中断后先在现场处理持瓶状态，重新启动会从头抓瓶。
+
+共享模式在等待期间保留任务和原瓶位记录，停止控制台心跳，继续读取设备反馈。网页释放后重新接管并核实持瓶、停稳和最近粗调的六关节参考位（各关节容差 0.5°）。显式配置 `flow_url` 时仍会复核停流。日志中 `manual_pour=true`、`pour=null`、`goal_reached=false`，成功只表示本次手动流程已完成归位。串行模式依靠独立程序各自重新接管，手动期间没有跨进程监测，返程入口不会比对粗调时的六关节参考位。手动试倒不会更新旧的 `pour-result.json`。
+
 ## 五步串行模式
 
 在仓库根目录预览。将瓶位换成抓取前的实际原瓶位。预览无需 SDK、模型凭据或现场配置。
@@ -76,6 +107,8 @@ python -m unittest controller.tests.test_round_trip
 | `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
 | `supervision` | 心跳、租约、后台采样和通信时限，见 [SupervisionLimits](../robot/supervision.py) |
 | `adapter` | 关节和夹爪范围、测量容差与已知良性告警，见 [AdapterLimits](../robot/x1_offline.py) |
+
+共享视觉往返（`build_pulses`，含手动试倒）按每条 SDK 读数的主机接收时间检查时效，沿用抓瓶模块的 2 秒上限。若 `adapter.max_age_s` 更短则沿用更短值。SDK 顺序读取多个设备，整组接收时间跨度超过 `adapter.sync_tolerance_s` 时只记录告警。反馈过期、急停、设备故障和持瓶丢失仍会中止任务。自定义 `build_bindings` 和独立设备工具默认保留原有同步检查。
 
 ## 3. 现场模块接口
 

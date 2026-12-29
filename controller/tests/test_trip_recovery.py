@@ -16,6 +16,7 @@ from grab_and_move.test.test_live_trip import TripRig
 from robot.errors import RobotError, StopUnconfirmed
 from robot.tests.test_x1_runtime import FakeX1, build, make_round
 from robot.tests.test_x1_sdk import build as sdk_build
+from robot.x1_route import manual_pour_control
 
 
 class TripRecoveryTests(TestCase):
@@ -87,6 +88,42 @@ class TripRecoveryTests(TestCase):
         obs = self.runtime.grasp().get_observation(required=(), timeout_s=1.)
         self.runtime.handoff(arm="left", handoff_id="bottle", observation_id=obs.observation_id)
         self.travel(self.runtime.reset(), self.held, "return_home", self.events.append)
+
+    def pour_view(self):
+        obs = self.runtime.grasp().get_observation(required=(), timeout_s=1.)
+        return self.runtime.handoff(arm="left", handoff_id="bottle", observation_id=obs.observation_id)
+
+    def test_manual_pour_uses_a_new_console_token_under_same_handoff(self):
+        with self.runtime:
+            arm = self.pour_view()
+            old = self.rig._token
+            with manual_pour_control(arm):
+                self.assertIsNone(self.rig._token)
+                self.assertFalse(self.runtime.status.lease_active)
+                self.assertEqual(self.runtime.status.device, "left_arm")
+                self.runtime._session._pulse()
+                self.assertIsNone(self.rig._token)
+                with self.assertRaisesRegex(RobotError, "invalid_control_transfer"):
+                    self.runtime.reset()
+            self.assertTrue(self.runtime.status.lease_active)
+            self.assertNotEqual(old, self.rig._token)
+            self.assertEqual(self.runtime.reset().handoff_id, "bottle")
+            self.runtime.finish()
+        self.assertEqual(self.leases, ["acquire", "release", "acquire", "release"])
+        self.assertFalse(self.rig.jobs)
+
+    def test_manual_lost_release_does_not_prompt_or_retry(self):
+        self.fail_release = True
+        with self.assertRaisesRegex(TimeoutError, "lost release"), self.runtime:
+            with manual_pour_control(self.pour_view()):
+                self.fail("release was not confirmed")
+        self.assertEqual(self.leases, ["acquire", "release"])
+
+    def test_manual_stop_during_console_ownership_never_reacquires(self):
+        with self.assertRaisesRegex(RobotError, "action_interrupted"), self.runtime:
+            with manual_pour_control(self.pour_view()):
+                self.runtime.stop(reason="operator_stop")
+        self.assertEqual(self.leases, ["acquire", "release"])
 
     def test_map_out_before_pick_and_again_after_lift(self):
         r = self.rig

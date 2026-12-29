@@ -13,6 +13,7 @@ from .pick import HeldBottle
 
 
 RETRY_DELAYS = (.1, .2, .4)
+MAX_READING_AGE_S = 2.0
 HOLD_MIN_RAD = .10
 SITE_WARNINGS = frozenset(("body", "left_gripper", "right_gripper"))
 
@@ -124,7 +125,7 @@ def fresh_stamp(status, key):
         reason = "无读数"
     elif not finite_number(stamp) or not finite_number(now):
         reason = "时间戳缺失或无效"
-    elif not 0 <= now - stamp <= 2.:
+    elif not 0 <= now - stamp <= MAX_READING_AGE_S:
         reason = f"帧龄 {now-stamp:.3f} 秒"
     else:
         return stamp

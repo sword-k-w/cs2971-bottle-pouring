@@ -82,7 +82,7 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
             or args.interactive or args.scenario or args.log or args.read_timeout_s is not None
             or args.warn_s is not None or args.check_s is not None):
         parser.error("--mode serial accepts only --color, --target-ml, --position, "
-                     "--robot-ip, --volume-url and --execute")
+                     "--robot-ip, --volume-url, --manual-pour and --execute")
     try:
         validate_initial_conditions(task, 0.0)
     except ValueError as exc:
@@ -97,6 +97,8 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
     if args.volume_url is not None:
         env["VOLUME_URL"] = args.volume_url
     command = [str(_SERIAL_SCRIPT)]
+    if args.manual_pour:
+        command.append("--manual-pour")
     if args.execute:
         command.append("--execute")
     try:
@@ -113,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="mock simulation, live shared session, or serial five-step launcher (preview by default)")
     parser.add_argument("--position", choices=_POSITIONS,
                         help="Original tray slot (required for serial, optional for live visual pick)")
+    parser.add_argument("--manual-pour", action="store_true",
+                        help="Hand the console to the operator after alignment. DONE resumes the return trip.")
     serial = parser.add_argument_group("serial mode")
     serial.add_argument("--robot-ip", help="Override the launcher's ROBOT_IP (host without port)")
     serial.add_argument("--execute", action="store_true", help="Execute the five real robot steps")
@@ -144,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
     parser.add_argument("--log", type=Path, help="JSONL output (logs/controller.jsonl or logs/live.jsonl)")
     args = parser.parse_args(argv)
+    if args.manual_pour and args.mode == "mock":
+        parser.error("--manual-pour requires --mode live or serial")
     if args.round_trip and (args.mode != "mock" or args.gpt):
         parser.error("--round-trip requires mock mode without --gpt")
     if args.mode != "serial" and (args.execute or args.robot_ip is not None):
@@ -178,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             validate_initial_conditions(task, 0.0)
             config = LiveConfig.load(args.config)
-            reader = HttpVolumeReader(
+            reader = None if args.manual_pour else HttpVolumeReader(
                 config.volume_url if args.volume_url is None else args.volume_url,
                 timeout_s=config.read_timeout_s if args.read_timeout_s is None else args.read_timeout_s,
             )
@@ -191,12 +197,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Missing site_module for FK, IK, grasp, hold and reset")
         if args.check_bindings:
             try:
-                check_bindings(config, task, scenario=args.scenario, expected_position=args.position)
+                check_bindings(config, task, scenario=args.scenario, expected_position=args.position,
+                               manual_pour=args.manual_pour)
             except Exception as exc:  # noqa: BLE001 - report local factory failures without starting a session
                 parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
             print("现场模块装配通过，未启动机器人会话。")
             return 0
         return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
+                        manual_pour=args.manual_pour,
                         operator=_prompt if args.interactive else None,
                         path=args.log or Path("logs/live.jsonl"),
                         warn_s=args.warn_s, check_s=args.check_s)

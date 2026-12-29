@@ -1,6 +1,7 @@
 """Offline adapter tests on synthetic samples. No live data, SDK, sockets or calibration."""
 
 import unittest
+from dataclasses import replace
 
 from robot.x1_offline import (
     REFERENCE_GRIPPER_RANGE,
@@ -280,6 +281,16 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("sampling_out_of_sync", result.rejections)
         self.assertIsNone(result.feedback)
         self.assertTrue(any("span" in warning for warning in result.warnings))
+
+    def test_skew_is_advisory_only_with_per_reading_age_check(self):
+        data = make_round(head=device({"pitch": 0.0, "yaw": 0.0}, 101.5))
+        limits = replace(LIMITS, sync_warning_only=True)
+        self.assertIn("sampling_out_of_sync", adapt(data, limits=limits, now_s=101.6).rejections)
+        limits = replace(limits, max_age_s=2.0)
+        self.assertIn("sampling_out_of_sync", adapt(data, limits=limits).rejections)
+        self.assertTrue(adapt(data, limits=limits, now_s=101.6).usable)
+        self.assertIn("future_sample", adapt(data, limits=limits, now_s=101.4).rejections)
+        self.assertIn("stale_sample", adapt(data, limits=limits, now_s=102.0).rejections)
 
     def test_untimed_sample_rejected(self):
         round_data = make_round()

@@ -1,18 +1,17 @@
-"""Keep one exclusive base reservation across stationary console handoffs."""
+"""Reserve the stage across route and manual pour console handoffs."""
 
 from contextlib import contextmanager
-from threading import get_ident
+from threading import TIMEOUT_MAX, get_ident
 
 from .errors import RobotError
-from .x1_runtime import _Robot
+from .x1_runtime import _ArmRobot, _Robot
 
 
-class X1Route:
+class _ConsoleReservation:
     """Only the owner may change leases. The independent stop may run on another thread."""
 
-    def __init__(self, devices):
-        if not isinstance(devices, _Robot) or devices.phase not in ("grasp", "reset"):
-            raise RobotError("requires_x1_route_stage")
+    def __init__(self, devices, device):
+        self.device = device
         self.devices = devices
         self.runtime = devices._runtime
         self.connection = self.runtime._connection
@@ -28,7 +27,7 @@ class X1Route:
             self.session.check()
             ctx = self.devices.create_action_context(observation_id=obs.observation_id,
                                                      capture_seq=obs.capture_seq, timeout_s=timeout_s)
-            error = control.check(self.devices._grant, ctx, "base", submit=True)
+            error = control.check(self.devices._grant, ctx, self.device, submit=True)
             if error:
                 raise RobotError(error.code)
             control.dispatch(ctx)
@@ -38,7 +37,7 @@ class X1Route:
             yield self
             self.authorize()
         except BaseException:
-            self.runtime.stop(reason="route_failed")
+            self.runtime.stop(reason="route_failed" if self.device == "base" else "manual_pour_interrupted")
             raise
         finally:
             self.ctx = None
@@ -54,6 +53,20 @@ class X1Route:
         if not self.owned:
             raise RobotError("route_without_control")
 
+    def change(self, *, acquire, timeout_s):
+        self._check()
+        operation = self.connection.acquire_route if acquire else self.connection.release_route
+        self.session.console_handoff(self.ctx, acquire=acquire, change=lambda: operation(timeout_s))
+        self.owned = acquire
+        self._check()
+
+
+class X1Route(_ConsoleReservation):
+    def __init__(self, devices):
+        if not isinstance(devices, _Robot) or devices.phase not in ("grasp", "reset"):
+            raise RobotError("requires_x1_route_stage")
+        super().__init__(devices, "base")
+
     def authorize_drive(self):
         self.authorize()
         report = self.runtime.latest_sample
@@ -62,13 +75,6 @@ class X1Route:
                 or not state.base.velocity_ready or state.base.odometry is None
                 or state.base.route_motion[0] is None or state.base.route_motion[1] is not False):
             raise RobotError("unverified_velocity_feedback")
-
-    def change(self, *, acquire, timeout_s):
-        self._check()
-        operation = self.connection.acquire_route if acquire else self.connection.release_route
-        self.session.route_handoff(self.ctx, acquire=acquire, change=lambda: operation(timeout_s))
-        self.owned = acquire
-        self._check()
 
     def request(self, path, body, timeout_s):
         if path == "stop":
@@ -81,3 +87,32 @@ class X1Route:
         reply = self.connection.route_request(path, body, timeout_s)
         self._check()
         return reply
+
+
+@contextmanager
+def manual_pour_control(devices):
+    """Lend the console to a person, never the SDK, the stage grant or a drive command."""
+    if not isinstance(devices, _ArmRobot) or devices.phase != "pour" or devices._grant.arm is None:
+        raise RobotError("requires_x1_pour_stage")
+    lease = _ConsoleReservation(devices, f"{devices._grant.arm}_arm")
+
+    def status():
+        lease._check()
+        reply = lease.connection.route_request("status?page=arms", None, 5.)
+        lease._check()
+        if (reply.get("job") or {}).get("state") in ("pending", "running"):
+            raise RobotError("控制台仍有未完成任务")
+        return reply
+
+    # No automatic timeout or reacquisition while the operator is controlling the arm.
+    # Feedback, grip supervision and the watchdog remain active throughout.
+    with lease.reserve(timeout_s=TIMEOUT_MAX):
+        lease.change(acquire=False, timeout_s=5.)
+        if status().get("owned") is not False:
+            raise RobotError("控制权释放未确认")
+        yield
+        if status().get("owned") is not False:
+            raise RobotError("网页控制权未释放，已取消返程")
+        lease.change(acquire=True, timeout_s=5.)
+        if status().get("mine") is not True:
+            raise RobotError("重新接管控制权未确认")

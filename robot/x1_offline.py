@@ -21,7 +21,8 @@ samples that were already collected.
   are strict.
 - A round is rejected when a trustworthy pose cannot be established (missing,
   out-of-range or contradictory readings, invalid kinematics output) or when
-  the samples are not synchronized, stale or in the future. Idle arm states
+  the samples are stale or in the future. Host receive skew is rejected by
+  default and can be advisory when each sample's age is checked. Idle arm states
   are never treated as measured standstill, and missing health is never
   filled with simulated values.
 """
@@ -81,8 +82,11 @@ class AdapterLimits:
     max_age_s: float | None = None
     benign_component_faults: tuple[str, ...] = ()
     accepted_missing_health: tuple[str, ...] = ()
+    sync_warning_only: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.sync_warning_only) is not bool:
+            raise ValueError("Expected boolean sync_warning_only")
         for name, value in (("sync_tolerance_s", self.sync_tolerance_s),
                             ("joint_tolerance_rad", self.joint_tolerance_rad),
                             ("lift_tolerance_m", self.lift_tolerance_m)):
@@ -397,7 +401,9 @@ class X1OfflineAdapter:
         if times:
             span = max(times.values()) - min(times.values())
             if span > self._limits.sync_tolerance_s:
-                rejections.add("sampling_out_of_sync")
+                if not (self._limits.sync_warning_only and now_s is not None
+                        and self._limits.max_age_s is not None):
+                    rejections.add("sampling_out_of_sync")
                 warnings.add(f"sample span {span:.3f}s exceeds "
                              f"{self._limits.sync_tolerance_s}s tolerance")
             if now_s is not None:
