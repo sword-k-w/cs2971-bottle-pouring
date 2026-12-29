@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
+from openai import APITimeoutError
 from scipy.spatial.transform import Rotation, Slerp
 
 from robot.errors import RobotError
@@ -498,6 +499,25 @@ class SessionTests(TestCase):
             align(driver, self.planner, ARM)
         self.assertEqual(self.http.pose_count, 0)
         self.assertFalse(self.http.commands)
+
+    def test_approach_timeout_retries_same_frame_without_repeating_movement(self):
+        self.offset()
+        self.api.timeout = 40.
+        attempts = []
+
+        def respond(**request):
+            data = unpack(request)
+            if data["stage"] == "approach":
+                attempts.append((data["capture_seq"], request.get("timeout", self.api.timeout)))
+                if len(attempts) <= 5:
+                    raise APITimeoutError(request=Mock(headers={}))
+            return self.respond(**request)
+
+        self.api.chat.completions.create.side_effect = respond
+        with patch("grab_and_move.pick_gpt.sleep"), self.session as driver:
+            align(driver, self.planner, ARM)
+        self.assertEqual(attempts, [(2, 40.)] + [(2, 15.)]*5)
+        self.assertEqual(self.http.pose_count, 1)
 
     def test_capture_alignment_and_timed_commands(self):
         self.offset()

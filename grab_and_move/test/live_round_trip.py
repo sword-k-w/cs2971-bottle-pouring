@@ -12,6 +12,7 @@ from time import monotonic, sleep
 from grab_and_move import BaseGoal, finish_move, load_standard_route, prepare_move, prepare_pour_pose
 from grab_and_move.console_feedback import finite_number, pose_observer
 from grab_and_move.pick_confirmation import HumanConfirmation
+from grab_and_move.pour_console import ReleaseDenied
 from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, pour_targets, joint_degrees
 from grab_and_move.route_execution import verify_start
 from grab_and_move.test import live_compare
@@ -62,7 +63,7 @@ def joint_arrival(status, angles, targets, *, allow_pose=None):
 
 
 def check_pose(console, *, height=None, targets=None, held=None, for_drive=False,
-               verified_warnings=None):
+               verified_warnings=None, release_job_id=None):
     """每次交接都在释放控制权后读取反馈，等待动作结束后的关节采样。"""
     observe = pose_observer(held, logging.getLogger(__name__))
     required = ("health", "lift", "mode", "left_joints", "right_joints")
@@ -83,6 +84,21 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
         if not finite_number(actual) or (height is not None and abs(actual - height) > .005):
             raise RobotError(f"升降高度不符，实测 {actual} m，目标 {height} m")
         angles = {side: joint_degrees(status, side) for side in HOME_DEG}
+        if release_job_id is not None:
+            # 移动结束只有升降任务，仍须核实双臂保持回零。移动准备可能在右臂回零后失去租约。
+            kind = "lift" if targets is None else "joints"
+            finished = job.get("finished")
+            if (job.get("id") != release_job_id or job.get("kind") != kind
+                    or job.get("state") != "succeeded" or job.get("error")
+                    or not finite_number(finished) or status.get("mine") is not False):
+                raise RobotError("释放异常后无法确认原任务成功结束或控制权已释放")
+            if any(status["reading_times"][key] < finished for key in required):
+                if monotonic() >= deadline:
+                    raise RobotTimeout("释放异常后未收到任务结束后的新姿态反馈")
+                sleep(.2)
+                continue
+            if targets is None and max(abs(q) for arm in angles.values() for q in arm) > JOINT_TOL_DEG:
+                raise RobotError("移动结束后双臂未保持回零姿态")
         if targets is None:
             break
         arrived, error = joint_arrival(status, angles, targets)
@@ -104,6 +120,13 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
             raise RobotTimeout(f"未确认双臂到位，最大关节偏差 {error:.2f}°")
         sleep(.2)
     console.stationary(for_drive=for_drive)
+    if release_job_id is not None:
+        last = console.status()
+        final_job = last.get("job") or {}
+        if (last.get("owned") is not False or last.get("mine") is not False
+                or final_job.get("id") != release_job_id or final_job.get("state") != "succeeded"
+                or final_job.get("error")):
+            raise RobotError("停稳复核期间已被接管或任务已变化")
     print(f"已停稳，机身 {actual*100:.2f} cm，控制权已释放", flush=True)
     result = dict(height_m=actual, joints_deg=angles)
     if targets is not None:
@@ -125,6 +148,30 @@ def check_start(console, server, expected, *, auto_localize=False):
     for row in log["samples"]:
         verify_start(BaseGoal(*row["pose"]), expected, stage_index=1)
     print("连续 3 帧地图位姿符合本次路线起点要求。", flush=True)
+
+
+def _pose_job(console, action, held, carry, step):
+    """仅在释放控制权被拒绝时返回待复核的任务编号，不重复执行动作。"""
+    try:
+        if action == "prepare":
+            prepare_move(console, held, carry=carry)
+        elif action == "finish":
+            finish_move(console, held, carry=carry)
+        elif action == "pour_pose":
+            prepare_pour_pose(console, held, empty_grippers_confirmed=held is None,
+                              wait_for_success=True, carry=carry)
+        else:
+            raise ValueError("未知的姿态动作")
+    except ReleaseDenied as exc:
+        recovery = step["release_recovery"] = dict(error=str(exc), job_id=exc.job_id, verified=False)
+        if exc.prior is not None:
+            recovery["prior"] = f"{type(exc.prior).__name__} {exc.prior}"
+            print("释放前异常", recovery["prior"], flush=True)
+        if not exc.job_id:
+            raise
+        print(f"{exc}，只读复核原任务、控制权、负载和目标姿态。", flush=True)
+        return exc.job_id
+    return None
 
 
 def _drive(console, server, step, auto_localize, drive_resume):
@@ -158,26 +205,21 @@ def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, dr
                 progress(action)
             step = {"trial": action, "start": monotonic(), "ok": False}
             log["steps"].append(step)
-            targets = None
-            if action == "prepare":
-                prepare_move(console, held, carry=carry)
-                height, targets = .50, HOME_DEG
-            elif action == "finish":
-                finish_move(console, held, carry=carry)
-                height = .40
-            elif action == "pour_pose":
-                prepare_pour_pose(console, held, empty_grippers_confirmed=held is None,
-                                  wait_for_success=True, carry=carry)
-                height, targets = .40, pour_targets(held)
-            else:
-                height = .50
+            job_id = _pose_job(console, action, held, carry, step) if pose_job else None
+            height = .40 if action in ("finish", "pour_pose") else .50
+            targets = HOME_DEG if action == "prepare" else None
+            if action == "pour_pose":
+                targets = pour_targets(held)
 
             if route is None:
                 route = console if route_session is None else reservations.enter_context(route_session(action))
             if not pose_job:
                 _drive(route, server, step, auto_localize, drive_resume)
             step["pose"] = check_pose(route, height=height, targets=targets, held=held,
-                                      verified_warnings=verified_warnings)
+                                      verified_warnings=verified_warnings, release_job_id=job_id)
+            if job_id is not None:
+                step["release_recovery"]["verified"] = True
+                print("释放异常后复核通过，继续下一阶段，不重发姿态指令。", flush=True)
             step.update(ok=True, duration_s=monotonic() - step["start"])
 
 

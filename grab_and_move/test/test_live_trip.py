@@ -209,6 +209,151 @@ class TripTests(TestCase):
         self.assertEqual(self.rig.height, .4)
         self.assertIsNone(self.rig._token)
 
+    def test_release_403_only_rechecks_completed_pose_steps(self):
+        r = self.rig
+        send = r._request_once
+        denied = []
+
+        def request(path, *a, **kw):
+            reply = send(path, *a, **kw)
+            if path == "control/release" and len(r.jobs) in (3, 4, 6) and len(r.jobs) not in denied:
+                denied.append(len(r.jobs))
+                raise ConsoleHTTPError(path, 403)
+            return reply
+
+        with patch.object(r, "_request_once", request):
+            self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        self.assertEqual(denied, [3, 4, 6])
+        self.assertEqual(len(r.jobs), 6)
+        steps = self.log()["steps"]
+        self.assertTrue(all(steps[i]["release_recovery"]["verified"] for i in (1, 3, 4)))
+        self.assertNotIn("release_recovery", steps[2])
+
+    def test_right_home_then_lost_control_and_release_403_skips_already_home_left(self):
+        r = self.rig
+        send = r._request_once
+        lost = False
+
+        def request(path, *a, **kw):
+            nonlocal lost
+            reply = send(path, *a, **kw)
+            if len(r.jobs) == 2 and not lost and (reply.get("job") or {}).get("state") == "succeeded":
+                reply["mine"] = False
+                lost = True
+            if path == "control/release" and len(r.jobs) == 2 and not r.commands:
+                raise ConsoleHTTPError(path, 403)
+            return reply
+
+        with patch.object(r, "_request_once", request):
+            self.assertEqual(self.outbound("red"), 0, self.output.getvalue())
+        recovery = self.log()["steps"][1]["release_recovery"]
+        self.assertIn("控制权已丢失", recovery["prior"])
+        self.assertTrue(recovery["verified"])
+        self.assertEqual([j.get("target") or j.get("side") or j["sides"][0] for j in r.jobs],
+                         [.5, "right", .4, "right", "left"])
+
+    def test_release_403_cannot_override_fault_or_failed_pose_checks(self):
+        for fault in ("owned", "wrong_job", "angles", "height", "lost_grip", "failed"):
+            with self.subTest(fault=fault):
+                r = self.rig = TripRig(self.pick)
+                self.connect.return_value = r
+                send = r._request_once
+                rejected = False
+
+                def request(path, *a, **kw):
+                    nonlocal rejected
+                    reply = send(path, *a, **kw)
+                    if len(r.jobs) == 3 and path == "control/release":
+                        rejected = True
+                        raise ConsoleHTTPError(path, 403)
+                    if len(r.jobs) == 3 and "readings" in reply:
+                        if fault == "failed" and reply["job"]["state"] == "succeeded" and not rejected:
+                            reply["job"].update(state="failed", error="original failure")
+                        elif rejected:
+                            if fault == "owned":
+                                reply["owned"] = True
+                            elif fault == "wrong_job":
+                                reply["job"]["id"] = "other"
+                            elif fault == "angles":
+                                reply["readings"]["left_joints"]["position"] = [.2]*6
+                            elif fault == "height":
+                                reply["readings"]["lift"]["position"] = .44
+                            elif fault == "lost_grip":
+                                reply["readings"]["right_grip"]["position"] = .01
+                    return reply
+
+                self.pick.grips = dict.fromkeys(SIDES, 1.526)
+                with patch.object(r, "_request_once", request):
+                    self.assertEqual(self.outbound("red"), 1, self.output.getvalue())
+                self.assertTrue(rejected)
+                self.assertFalse(r.commands)
+                if fault == "failed":
+                    self.assertIn("original failure", self.output.getvalue())
+
+    def prepared_log(self):
+        self.rig.height = .50
+        self.rig.job = dict(id="home", kind="joints", state="succeeded", progress=1., started=88., finished=99.)
+        self.pick.grips["right"] = .532
+        path = self.directory/"prepared.json"
+        data = dict(time="1970-01-01T00:00:00+00:00", direction="outbound", server="offline:50051",
+                    backend="sdk", map_name="tray_map_01", color="blue", arm="right", right_opening_rad=.54,
+                    steps=[dict(trial="pick", ok=True, arm="right", color="blue", position="right_near",
+                                start=1., opening_rad=.54), dict(trial="prepare", start=80., ok=False)],
+                    ok=False, error="ConsoleHTTPError 控制台 control/release HTTP 403")
+        path.write_text(json.dumps(data))
+        return ("--color", "blue", "--resume-prepared", str(path))
+
+    def test_prepared_check_then_confirmed_resume_preserves_bottle_and_skips_pick_and_home(self):
+        args = self.prepared_log()
+        self.assertEqual(self.cli("outbound", *args, "--check"), 0, self.output.getvalue())
+        self.assertFalse(self.rig.jobs or self.rig.commands or self.rig.restarts)
+        self.assertNotIn("control/acquire", self.rig.calls)
+        with patch("builtins.input", return_value="RESUME"):
+            self.assertEqual(self.cli("outbound", *args, "--execute"), 0, self.output.getvalue())
+        self.openai.assert_not_called()
+        self.pick_connect.assert_not_called()
+        self.assertEqual([j.get("target") or j.get("side") for j in self.rig.jobs], [.4, "right", "left"])
+        steps = self.log()["steps"]
+        self.assertEqual(steps[0]["position"], "right_near")
+        self.assertEqual(len(steps[2]["stages"]), 5)
+        self.assertEqual(steps[-1]["trial"], "pour_pose")
+        self.assertTrue(steps[-1]["ok"])
+
+    def test_prepared_resume_refuses_wrong_job_held_side_or_changed_pose(self):
+        args = self.prepared_log()
+        self.rig.job["started"] = 10.
+        self.assertEqual(self.cli("outbound", *args, "--check"), 1)
+        self.rig.job["started"] = 88.
+        self.pick.grips["right"] = .12
+        self.assertEqual(self.cli("outbound", *args, "--check"), 1)
+        self.pick.grips["right"] = .54
+        self.assertEqual(self.cli("outbound", *args, "--position", "left_near", "--check"), 1)
+        self.rig.angles["left"][2] = .1
+        self.assertEqual(self.cli("outbound", *args, "--check"), 1)
+        self.assertFalse(self.rig.jobs or self.rig.commands or self.rig.restarts)
+        self.assertNotIn("control/acquire", self.rig.calls)
+
+    def test_prepared_cancel_never_starts_localization_or_acquires(self):
+        args = self.prepared_log()
+        self.rig.drop_map = lambda: True
+        with patch("builtins.input", return_value="cancel"):
+            self.assertEqual(self.cli("outbound", *args, "--execute"), 1)
+        self.assertIn("取消续跑", self.output.getvalue())
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.jobs or self.rig.commands or self.rig.restarts)
+
+    def test_prepared_rejects_replacement_while_waiting_for_operator(self):
+        args = self.prepared_log()
+
+        def confirm(prompt):
+            self.rig.job["id"] = "different"
+            return "RESUME"
+
+        with patch("builtins.input", side_effect=confirm):
+            self.assertEqual(self.cli("outbound", *args, "--execute"), 1)
+        self.assertIn("关节任务发生变化", self.output.getvalue())
+        self.assertFalse(self.rig.jobs or self.rig.commands)
+
     def test_outbound_resume_mode_conflict_skips_grasp_and_initial_lift(self):
         self.pick.grips["left"] = .505
         self.pick.job = dict(kind="pose-left", id="prior", state="failed", phase="checking_scene",

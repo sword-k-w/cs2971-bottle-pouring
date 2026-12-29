@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 import struct
-from time import monotonic, sleep
+from time import sleep
 from typing import get_args
 import zlib
 
@@ -19,6 +19,7 @@ from .pick_plan import PlanError
 
 
 API_RETRY_DELAYS_S = (.2, .4, .8, 1., 1.)
+API_RETRY_TIMEOUT_S = 15.
 
 
 def _is_api_connection_error(exc: Exception) -> bool:
@@ -544,27 +545,20 @@ class GPTPickPlanner:
 
     def _completion(self, request):
         """仅重试同一帧的模型请求。每次调用独立计数，不重启规划或机器人动作。"""
-        timeout = getattr(self.client, "timeout", None)
-        deadline = monotonic() + timeout if isinstance(timeout, (int, float)) else None
         for attempt, delay in enumerate((*API_RETRY_DELAYS_S, None)):
             try:
-                result = self.client.chat.completions.create(**request)
+                # 首次沿用客户端设置。每次重试独立计时，退避不占用下次请求时间。
+                options = dict(request, timeout=API_RETRY_TIMEOUT_S) if attempt else request
+                result = self.client.chat.completions.create(**options)
             except Exception as exc:
                 if not _is_api_connection_error(exc):
                     raise
                 if delay is None:
                     print(f"GPT API 连接仍未恢复，已重试 {attempt} 次", flush=True)
                     raise
-                if deadline is not None and monotonic() + delay >= deadline:
-                    print("GPT API 连接失败，原请求剩余时间不足，停止重试", flush=True)
-                    raise
-                print(f"GPT API 连接失败，{delay:g} 秒后重试 {attempt+1}/{len(API_RETRY_DELAYS_S)}", flush=True)
+                print(f"GPT API 连接失败，{delay:g} 秒后重试 {attempt+1}/{len(API_RETRY_DELAYS_S)}，"
+                      f"本次超时 {API_RETRY_TIMEOUT_S:g} 秒", flush=True)
                 sleep(delay)
-                if deadline is not None:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        raise
-                    request = dict(request, timeout=remaining)
                 continue
             if attempt:
                 print("GPT API 连接已恢复，连续重试次数清零", flush=True)

@@ -15,7 +15,8 @@ from typing import get_args
 
 from controller.types import Color
 from grab_and_move import ConfirmationFree, load_standard_route
-from grab_and_move.console_feedback import RETRY_DELAYS, TelemetryUnavailable, check_contact, fresh_stamp, holding_opening
+from grab_and_move.console_feedback import (RETRY_DELAYS, TelemetryUnavailable, check_contact, finite_number,
+                                            fresh_stamp, holding_opening)
 from grab_and_move.pick_gpt import gpt_pose_planner
 from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test import live_compare, live_pick, live_round_trip as trip
@@ -220,6 +221,39 @@ def check_carry_pose(console, *, for_drive=False):
     return pose
 
 
+def check_prepared(console, args, server, route):
+    """旧版在移动准备释放时中止的日志没有任务编号，用原始时间窗核对最后的关节任务。"""
+    path = args.resume_prepared
+    log = json.loads(path.read_text(encoding="utf-8"))
+    steps = log["steps"]
+    if (log["server"] != server or log["backend"] != "sdk" or log["map_name"] != route.map_name
+            or log["direction"] != "outbound" or log["ok"] is not False
+            or log.get("error") != "ConsoleHTTPError 控制台 control/release HTTP 403"
+            or [s["trial"] for s in steps] != ["pick", "prepare"]
+            or steps[0]["ok"] is not True or steps[1]["ok"] is not False):
+        raise RobotError("需要同机同地图、抓瓶成功且移动准备释放控制权时返回 403 的原始去程日志")
+    pick_step, prepare = steps
+    arm = POSITION_SIDES.get(pick_step["position"])
+    if (not arm or log["arm"] != arm or pick_step["arm"] != arm
+            or log["color"] != args.color or pick_step["color"] != args.color
+            or args.position and args.position != pick_step["position"]
+            or not holding_opening(log[arm+"_opening_rad"], arm)
+            or pick_step["opening_rad"] != log[arm+"_opening_rad"]):
+        raise RobotError("移动准备断点的瓶色、原瓶位、持瓶侧或开度不符")
+    console.arm = arm
+    console.resume_opening = pick_step["opening_rad"]
+    console.start_carry()
+    job = console.ready().get("job") or {}
+    start = datetime.fromisoformat(log["time"]).timestamp() + prepare["start"] - pick_step["start"]
+    if (not job.get("id") or not finite_number(job.get("started")) or not finite_number(job.get("finished"))
+            or not start <= job["started"] <= job["finished"] <= path.stat().st_mtime):
+        raise RobotError("最后任务与移动准备日志时间不符，禁止续跑")
+    pose = trip.check_pose(console, height=.50, targets=trip.HOME_DEG, held=arm, for_drive=True,
+                           release_job_id=job["id"])
+    print(f"已核实 {arm} 爪开度及移动准备姿态，最大关节偏差 {pose['max_error_deg']:.2f}°。", flush=True)
+    return [pick_step, dict(trial="prepare", ok=True, pose=pose, verified_job_id=job["id"])]
+
+
 def run(args):
     outbound = args.direction == "outbound"
     carry = args.direction == "carry"
@@ -227,6 +261,9 @@ def run(args):
     route = load_standard_route("return_home" if args.direction == "return" else "to_tray_2")
     label = "续跑原侧夹爪持瓶平移" if args.resume_carry else "抓取"
     labels = ([f"{label} {args.color}（ConfirmationFree）"] if outbound else []) + [label for _, label in steps]
+    if args.resume_prepared:
+        steps = trip.OUTBOUND[1:]
+        labels = [f"复核 {args.color} 移动准备断点"] + [name for _, name in steps]
     print(route.map_name, "sdk", " → ".join(labels))
     print("回程空爪" if args.empty else "原侧夹爪持瓶移动", flush=True)
     drive_resume = None
@@ -248,7 +285,10 @@ def run(args):
     console.arm = args.arm
     held = None if args.empty else console.arm
     resume = None
-    if outbound:
+    if args.resume_prepared:
+        verified_steps = check_prepared(console, args, server, route)
+        held = console.arm
+    elif outbound:
         http = PickHTTP(args.server)
         if args.resume_carry:
             resume = json.loads(args.resume_carry.read_text(encoding="utf-8"))
@@ -277,13 +317,25 @@ def run(args):
         delta = current.pose.relative_to(drive_resume.pose)
         print(f"连续 3 帧符合断点要求。相对最后记录前移 {100*delta.x_m:.2f} cm，"
               f"左移 {100*delta.y_m:.2f} cm，当前阶段进度 {current.progress_m:.3f} m。")
-    else:
+    elif not args.resume_prepared or args.check:
         trip.check_start(console, server, route.start, auto_localize=args.execute)
     if args.check:
         print("只读检查通过，未申请控制权，未调用 GPT。")
         return
     if not drive_resume:
         print("行驶中看门狗超时会请求停车，原控制权下复核通过后将自动续跑。全程保持净空并值守急停，Ctrl+C 中止。", flush=True)
+    if args.resume_prepared:
+        print("将跳过抓瓶和移动准备，继续至托盘 2 倾倒准备位。请核实原瓶直立夹稳、路径净空且有人值守急停。")
+        if input("输入 RESUME 确认续跑，其他输入取消 > ").strip() != "RESUME":
+            raise RobotError("取消续跑，未申请控制权")
+        # 确认前不启动定位，也不接管。确认后再按当前路线检查地图和持瓶姿态。
+        trip.check_start(console, server, route.start, auto_localize=True)
+        rechecked = check_prepared(console, args, server, route)
+        if (verified_steps[0] != rechecked[0]
+                or verified_steps[1]["verified_job_id"] != rechecked[1]["verified_job_id"]):
+            raise RobotError("确认期间抓瓶记录或关节任务发生变化，禁止续跑")
+        verified_steps = rechecked
+        console.resume_opening = None
     if drive_resume:
         print("请确认原故障已排除、独立停车通道可用、定位稳定、停稳后未被移车、原侧夹爪仍夹稳原瓶、"
               "当前定位地图为 tray_map_01、内置规划已关闭、余程和转身范围净空，现场有人值守实体急停。")
@@ -302,7 +354,9 @@ def run(args):
                    original_opening_rad=console.resume_opening, operator_confirmed=True)
     with path.open("x", encoding="utf-8") as dest:
         try:
-            if outbound:
+            if args.resume_prepared:
+                log.update(resume_prepared=str(args.resume_prepared), steps=verified_steps, operator_confirmed=True)
+            elif outbound:
                 step = dict(trial="pick", confirmation="free", start=monotonic(), ok=False)
                 log["steps"].append(step)
                 pick(console, http, args, cal, step, resume=resume)
@@ -342,6 +396,7 @@ def main(argv=None):
     parser.add_argument("--position", choices=POSITION_SIDES, help="去程抓取前核对指定原瓶位")
     parser.add_argument("--color", choices=get_args(Color), help="去程抓取颜色")
     parser.add_argument("--resume-carry", type=Path, help="去程从原侧夹爪已抬升、水平移瓶尚未完成的记录续跑")
+    parser.add_argument("--resume-prepared", type=Path, help="从移动准备释放 403 的原始去程日志续跑到倾倒准备位")
     parser.add_argument("--resume-drive", type=Path, help="carry 从已复核停稳的去程故障日志人工恢复底盘")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
     parser.add_argument("--calibration-dir", type=Path, default=live_pick.DEFAULT_CALIBRATION_DIR)
@@ -353,6 +408,9 @@ def main(argv=None):
     mode.add_argument("--check", action="store_true", help="只读检查，不接管、不调用 GPT")
     mode.add_argument("--execute", action="store_true", help="已确认负载、起点、路径净空和急停值守，连续执行并自动恢复地图定位")
     args = parser.parse_args(argv)
+    if args.resume_prepared and (args.direction != "outbound" or args.resume_carry or args.resume_drive
+                                 or not (args.check or args.execute)):
+        parser.error("--resume-prepared 仅适用于 outbound --check 或 --execute，不可与其他恢复入口混用")
     if args.resume_drive and (args.direction != "carry" or not args.server or args.start_localization
                               or args.resume_carry):
         parser.error("--resume-drive 仅搭配 carry 和 --server，不能与定位启动或抓瓶恢复混用")
@@ -378,7 +436,7 @@ def main(argv=None):
     if args.direction == "outbound":
         if args.empty or not args.color:
             parser.error("去程必须指定 --color，不能使用 --empty")
-        if args.execute and (not args.model or not os.getenv("OPENAI_API_KEY", "").strip()):
+        if args.execute and not args.resume_prepared and (not args.model or not os.getenv("OPENAI_API_KEY", "").strip()):
             parser.error("去程执行需要 OPENAI_API_KEY 及 --model 或 OPENAI_MODEL")
     elif args.direction == "carry":
         if args.empty or args.color:
