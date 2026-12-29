@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from typing import get_args
 
 from controller.types import Color
-from robot.types import Arm
+from robot.types import Arm, Vector3
 
 from .pick_gpt import (MOTION_INSTRUCTION, EndPose, GPTPickPlanner, Snapshot, Subtask,
                        arm_readings, pose_request, reobserve_instruction, tray_side)
@@ -61,10 +61,10 @@ FAR_TASKS = {
     arm: (
         Subtask(arm, "above_table", f"水平持瓶至{label}侧远排暂放点上方，瓶身距盘外缘至少 7 cm，Roll、Pitch、Yaw 调至 0°，预留 10 cm 下降行程"),
         *TASKS[arm][1:3],  # 落桌、松爪
-        Subtask(arm, "table_grasp", "保持张爪，固定末端 X、Y，原地上移到高位水平重抓高度，Roll、Pitch、Yaw 均为 0°"),
+        Subtask(arm, "table_grasp", "保持张爪，沿瓶身直接上移到去程初抓落桌松爪后的完整参考位姿，准备闭爪"),
         Subtask(arm, "close", f"闭合{label}爪，确认水平夹稳且瓶身直立"),
-        Subtask(arm, "lift", "保持本次闭爪姿态，竖直抬升至暂放点上方，按示范高度差累计行程"),
-        Subtask(arm, "above_tray", "保持瓶身直立，高位避开前排和盘沿，分步调整偏航和高度，对准原瓶位上方"),
+        Subtask(arm, "lift", "夹稳后直接上移到去程初抓落桌前、暂放点上方的完整参考位姿"),
+        Subtask(arm, "above_tray", "保持瓶身直立，高位避开前排和盘沿，分步移至原瓶位首次抬升后的完整参考位姿"),
         Subtask(arm, "tray_down", "保持水平夹持姿态，竖直下降至瓶底落盘，提前受支撑即停止"),
         Subtask(arm, "open", "确认目标瓶在指定原位直立且瓶底受托盘支撑后松爪"),
         Subtask(arm, "tray_retreat", "保持张爪和水平姿态，先竖直上移至瓶子上方，避开邻瓶和盘沿，确保空爪闭合及收臂净空"),
@@ -82,10 +82,20 @@ def _height_change(ref: dict) -> float:
     return ref["goal"]["position_m"][2] - ref["origin"]["position_m"][2]
 
 
-def vertical_distance_m(task: Subtask, refs: dict) -> float:
-    """远排从同一夹持状态的两次示范取高度差，其余竖直动作沿用 10 cm。"""
+def reference_goal(target: PlaceTarget, task: Subtask, refs: dict) -> EndPose | None:
+    """远排换抓及跨盘的三个目标，规划、执行共用同一组绝对位姿。"""
+    if target.far and task.action in ("table_grasp", "lift", "above_tray"):
+        return EndPose(**refs[task.action]["goal"])
+    return None
+
+
+def vertical_distance_m(task: Subtask, refs: dict, start: EndPose, offset: Vector3) -> float:
+    """远排换抓后按本次实测指垫到上方目标的剩余高度监测抬升。"""
     ref = refs[task.action]
-    if task.action in ("lift", "tray_down") and "origin" in ref:
+    if task.action == "lift" and "origin" in ref:
+        goal = EndPose(**ref["goal"])
+        return goal.pinch(offset).tcp_m[2] - start.pinch(offset).tcp_m[2]
+    if task.action == "tray_down" and "origin" in ref:
         return abs(_height_change(ref))
     return LIFT_M[task.arm]
 
@@ -119,7 +129,7 @@ def references(cal: dict, target: PlaceTarget) -> dict:
             above_table=dict(goal=dict(above(low), rpy_deg=(0., 0., 0.))),
             table_down=dict(goal=low),
             table_grasp=dict(origin=pose(side+"_table_in_place_reference"), goal=high),
-            lift=dict(origin=pose(side+"_table_lower_reference"), goal=pose(side+"_table_above_reference")),
+            lift=dict(origin=high, goal=pose(side+"_table_above_reference")),
             above_tray=dict(goal=tray),
             tray_down=dict(origin=tray, goal=pose(side+"_tray_grasp_reference")),
             tray_retreat=dict(origin=pose(side+"_tray_pregrasp_reference"), goal=pose(side+"_tray_above_reference")),
@@ -149,7 +159,7 @@ INSTRUCTION = """你是双臂放瓶机器人的空间规划器。放回托盘 1�
 """ + MOTION_INSTRUCTION + """
 position 是唯一目的地，left/right 是机器人视角，near 靠近机器人，far 远离机器人。每轮根据四图重新定位目标瓶、原空位和障碍物。
 reference.goal 是当前动作的示范终点，origin 只用于理解出发状态，禁止先移动到 origin。
-按实际夹持关系和停靠误差修正示范。保持升降柱不动，不移动非操作臂。远排须先确保瓶底和爪腕越过前排。
+结合实际夹持关系和停靠误差检查路径与终点。保持升降柱不动，不移动非操作臂。远排须先确保瓶底和爪腕越过前排。
 若原位被其他瓶占用、错瓶、无法定位或路径无净空，返回 blocked=true、当前实测位姿和 is_final_step=false，
 不得换位或试探。能规划时返回 blocked=false。目标瓶已落盘后撤离时，目标瓶自身占用原位属正常。
 右远曾发生前排干涉，须先抬高再越过前排，下降和撤离时都要留意前排瓶顶。
@@ -182,22 +192,27 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
     instruction = INSTRUCTION + reobserve_instruction(sample, data)
     if target.far:
         instruction += """
-本次按远排水平抓取示范逆序放回。保持夹爪近似水平、瓶身直立，按本次实测夹持关系修正示范。
+本次按远排水平抓取示范逆序放回。保持夹爪近似水平、瓶身直立，仅在没有指定绝对终点时按本次实测夹持关系修正示范。
 落桌和落盘只规划剩余竖直下降量。暂放后张爪沿瓶身原地上移，不向侧面撤离。
 持瓶回盘时分步调整高度和偏航，先保证整段跨越前排的净空。越过前排后再对准远排原位上方示范，
 预留竖直下降行程。落盘松爪后沿瓶身向上撤离，未越过瓶顶不得横移，确认闭爪和回零路径净空才预测完成。"""
-        if action == "table_grasp":
-            z = refs[action]["goal"]["position_m"][2]
-            data["in_place_target"] = asdict(EndPose(frame, (*start.position_m[:2], z), (0., 0., 0.)))
+        if reference_goal(target, task, refs) is not None:
             instruction += """
-本步以 in_place_target 为准。每轮固定该目标的 XY 和三个零角，只增加 Z，末步到达目标高度。
-参考示范中的微小横移和角度偏差无需复现。预计两指包围瓶身且闭爪路径有净空才返回 is_final_step=true。"""
+本步的绝对终点是 reference.goal 的完整 XYZ 和 Roll、Pitch、Yaw。末步原样输出这六个值，
+不能只取高度、将角度归零或按示范差值平移。用当前观测判断路径和终点是否可行，若无法安全到达则返回 blocked=true。
+需分步时只规划本轮中间点并返回 is_final_step=false，不提前转入下一步。"""
+            if action in ("table_grasp", "lift"):
+                instruction += """
+沿瓶身直接上移，按目标微调水平位置和姿态，不撤离、不下降、不提前向托盘转动。
+相对本步起点，指垫中心水平偏移不超过 1 cm，整体转角不超过 3°。中间点的末端和指垫都须低于终点。
+张爪换抓时，预计两指包围目标瓶身且闭合路径有净空才可预测完成。"""
     else:
-        instruction += "\n桌面斜抓和托盘示范取自对应原瓶位，仍须结合当前四图核实净空。"
+        instruction += "\n桌面斜抓和托盘示范取自对应原瓶位，按实际夹持关系和停靠误差修正示范，结合当前四图核实净空。"
         if action in ("above_tray", "tray_down", "tray_retreat"):
             data["tray_height_limits"] = sample.tray_height_limits(arm)
-    if action in ("table_down", "tray_down", "lift"):
-        data["vertical_delta_m"] = vertical_distance_m(task, refs) * (1 if action == "lift" else -1)
+    if action in ("table_down", "tray_down") or (action == "lift" and not target.far):
+        distance = vertical_distance_m(task, refs, start, sample.offset(arm))
+        data["vertical_delta_m"] = distance if action == "lift" else -distance
     if rejections:
         data["rejected_plans"] = [dict(asdict(r), motion_sent=False) for r in rejections]
     return pose_request(model, obs, instruction, data, frame, allow_blocked=True)

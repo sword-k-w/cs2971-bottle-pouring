@@ -16,7 +16,7 @@
 
 左右均在托盘同侧桌面暂放、重抓。远排抓瓶按本侧暂放点上方的完整位姿分步抬高和调整偏航角，落桌使用 `table_lower_reference`。松爪后固定起点 XY，三个目标角均为 0°，下降到 `table_in_place_reference` 高度重抓。右近水平接近和右侧两排抓瓶重抓后的抬升仍使用 `common.json` 中的对应参考。
 
-[远排放瓶](../PLACE.md#远排水平放回)按相反顺序使用本侧水平抓取示范。从 `table_in_place_closed_reference` 推算低位持瓶落桌前的上方参考，松爪后原地上移至本侧 `table_release_reference` 的高度再闭爪。旧交接和远排斜抓放瓶示范不传给模型。远排水平抓放不套用斜抓限高，近排保持原限高。详见[抓瓶操作说明](../PICK.md#实测标定)。
+[远排放瓶](../PLACE.md#远排水平放回)按相反顺序使用本侧水平抓取示范。从 `table_in_place_closed_reference` 推算低位持瓶落桌前的上方参考，松爪后沿瓶身上移至本侧 `table_release_reference` 再闭爪，随后依次到达本侧 `table_above_reference` 和 `tray_lift_reference`。三步均使用完整位置和姿态。旧交接和远排斜抓放瓶示范不传给模型。远排水平抓放不套用斜抓限高，近排保持原限高。详见[抓瓶操作说明](../PICK.md#实测标定)。
 
 ## 适用条件
 

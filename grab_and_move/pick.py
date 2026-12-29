@@ -108,29 +108,50 @@ def _check_target(current: EndPose, target: EndPose, offset: Vector3, *, rejecti
         raise PlanError("末端目标没有变化")
 
 
-def _in_place_regrasp(arm: Arm, start: Snapshot, current: Snapshot, plan: PlannedMove, *,
-                      upward: bool) -> PlannedMove:
+def _in_place_regrasp(arm: Arm, start: Snapshot, current: Snapshot, plan: PlannedMove) -> PlannedMove:
     """锁定松爪后的末端 XY，允许模型将米制坐标四舍五入到毫米。"""
     target = plan.target
     xy = start.pose(arm).position_m[:2]
     z = target.position_m[2]
     if any(abs(a-b) > .0005 for a, b in zip(target.position_m[:2], xy)) or any(target.rpy_deg):
         raise PosePlanRejected("远排原地重抓必须保持起点 XY，Roll、Pitch、Yaw 均为 0°，未下发运动")
-    key = "_table_release_reference" if upward else "_table_in_place_reference"
-    ref = start.calibration.get(arm+key)
+    ref = start.calibration.get(arm+"_table_in_place_reference")
     if ref:
         goal_z = ref["position_m"][2]
         if plan.is_final_step:
             if abs(z-goal_z) > .0005:
                 raise PosePlanRejected("远排重抓末步必须到达参考高度，未下发运动")
             z = goal_z
-        elif (z >= goal_z if upward else z <= goal_z):
+        elif z <= goal_z:
             raise PosePlanRejected("远排重抓中间点须在到达参考高度之前，未下发运动")
-    dz = z-current.pose(arm).position_m[2]
-    if (dz < 0 if upward else dz > 0):
-        direction = "上移" if upward else "下降"
-        raise PosePlanRejected(f"远排原地重抓只能{direction}，未下发运动")
+    if z > current.pose(arm).position_m[2]:
+        raise PosePlanRejected("远排原地重抓只能下降，未下发运动")
     return PlannedMove(EndPose(target.frame, (*xy, z), (0., 0., 0.)), plan.is_final_step)
+
+
+def _reference_move(arm: Arm, start: Snapshot, current: Snapshot, plan: PlannedMove,
+                    goal: EndPose, *, upward: bool) -> PlannedMove:
+    """允许模型按毫米、0.1° 取整，末步向控制台发送精确标定值。"""
+    target = plan.target
+    if target.frame != goal.frame:
+        raise PlanError("参考目标坐标系错误")
+    if plan.is_final_step:
+        if (any(abs(a-b) > .0005 for a, b in zip(target.position_m, goal.position_m))
+                or any(abs(a-b) > .05 for a, b in zip(target.rpy_deg, goal.rpy_deg))):
+            raise PosePlanRejected("远排放瓶末步须到达 reference.goal 的完整位置和姿态，未下发运动")
+        target = goal
+    if upward:
+        offset = current.offset(arm)
+        a, b = start.pose(arm).pinch(offset), target.pinch(offset)
+        now = current.pose(arm)
+        goal_pinch = goal.pinch(offset)
+        if not plan.is_final_step and (target.position_m[2] >= goal.position_m[2] or b.tcp_m[2] >= goal_pinch.tcp_m[2]):
+            raise PosePlanRejected("上移中间点应低于终点，抵达完整参考位姿时才预测完成，未下发运动")
+        if not (now.position_m[2] < target.position_m[2] <= goal.position_m[2]
+                and now.pinch(offset).tcp_m[2] < b.tcp_m[2] <= goal_pinch.tcp_m[2]
+                and dist(a.tcp_m[:2], b.tcp_m[:2]) <= .01 and pose_error(a, b)[1] <= 3.):
+            raise PosePlanRejected("远排须沿瓶身上移，指垫横移限 1 cm，转角限 3°，不可下降或超高，未下发运动")
+    return PlannedMove(target, plan.is_final_step)
 
 
 class Planner(Protocol):
@@ -163,7 +184,8 @@ def capture_snapshot(devices: RobotView, console: PickConsole, session: str,
 
 def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checker, detection, task,
                     index: int, current: Snapshot, capture, verify, max_rounds: int,
-                    failure=None, rejected=None, vertical_m: float | None = None) -> Snapshot:
+                    failure=None, rejected=None, vertical_m: float | None = None,
+                    reference_goal: EndPose | None = None) -> Snapshot:
     """抓放共用单个移动子任务。废弃失效观测上的计划，已执行动作不重发。"""
     arm = task.arm
     if vertical_m is None:
@@ -176,7 +198,8 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
     for turn in range(max_rounds+1):
         verify(current)
         if task.action == "lift":
-            if lift_complete(arm, start, current, vertical_m):
+            if lift_complete(arm, start, current, vertical_m) and (
+                    reference_goal is None or (previous is not None and previous.is_final_step)):
                 break
         elif descending:
             if descent_complete(arm, start, current, previous, on_tray=task.action == "tray_down", goal=vertical_m):
@@ -188,7 +211,7 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                                           previous.target, previous.is_final_step))
             if not devices.confirms_observation(current.observation.observation_id):
                 raise PlanError("判断期间观测已过期或被替换")
-            if completed(result):
+            if completed(result) and (reference_goal is None or previous.is_final_step):
                 break
         if turn == max_rounds:
             raise PlanError("子任务未在限定轮数内完成")
@@ -201,11 +224,15 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
         if not devices.confirms_observation(current.observation.observation_id):
             raise PlanError("规划期间观测已被替换")
         try:
-            if task.action in ("regrasp", "table_grasp") and detection.position == arm+"_far":
-                plan = _in_place_regrasp(arm, start, current, plan, upward=task.action == "table_grasp")
+            if reference_goal is not None:
+                plan = _reference_move(arm, start, current, plan, reference_goal,
+                                       upward=task.action in ("table_grasp", "lift"))
+                target = plan.target
+            elif task.action == "regrasp" and detection.position == arm+"_far":
+                plan = _in_place_regrasp(arm, start, current, plan)
                 target = plan.target
             _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
-            if task.action == "lift":
+            if task.action == "lift" and reference_goal is None:
                 check_lift_target(arm, start, current, target, vertical_m)
             if descending:
                 check_descent_target(arm, start, current, target, vertical_m)
