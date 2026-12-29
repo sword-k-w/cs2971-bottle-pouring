@@ -9,7 +9,7 @@ authorization** and never imports grpc or x2robot until a connection is built.
 Mapping summary (see each method):
 - connect    -> grpc channel + read-only stubs + x2robot.connect + model check
 - read_state -> RobotStatusStub.get_robot_status, StateStub.get_all_joint_states,
-                head/lift/chassis getters, converted to the archive round format
+                lift/head/chassis getters, converted to the archive round format
 - read_frame -> HeadCameraStub / arm camera stubs + JPEG/depth decode
 - acquire    -> onboard console lease (HTTP) + work mode + joint-position mode
 - heartbeat  -> console control/heartbeat with the lease token
@@ -150,27 +150,42 @@ class X1SdkConnection:
 
     # -- feedback ----------------------------------------------------------
 
+    def _reading(self, getter: Any, timeout_s: float) -> dict[str, Any]:
+        started = self._clock()
+        msg = getter(timeout=timeout_s)
+        received = self._clock()
+        return {"start": started, "received": received,
+                "ms": round((received - started) * 1000, 2), "msg": _as_json(msg)}
+
+    def read_lift_pair(self, timeout_s: float) -> dict[str, dict[str, Any]]:
+        """Read the two lift sources back to back under one remaining I/O budget."""
+        if not self._stubs:
+            raise RobotError("not_connected")
+        end = self._clock() + timeout_s
+        joints = self._reading(self._stubs["state"].get_all_joint_states, timeout_s)
+        remaining = end - self._clock()
+        if remaining <= 0:
+            raise RobotTimeout("lift_pair_timeout")
+        lift = self._reading(self._stubs["lift"].get_lift_position, remaining)
+        if self._clock() >= end:
+            raise RobotTimeout("lift_pair_timeout")
+        return {"joints": joints, "lift": lift}
+
     def read_state(self, timeout_s: float) -> Mapping[str, Mapping]:
         sdk, _ = self._load_modules()
         stubs = self._stubs
         if not stubs:
             raise RobotError("not_connected")
 
-        def call(name: str, getter: Any, args: tuple = ()) -> dict[str, Any]:
-            started = self._clock()
-            msg = getter(*args, timeout=timeout_s)
-            return {"start": started, "received": self._clock(),
-                    "ms": round((self._clock() - started) * 1000, 2), "msg": _as_json(msg)}
-
         status = json.loads(stubs["status"].get_robot_status(
             sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s).json)
         return {
             "start": {"start": self._clock(), "received": self._clock(), "ms": 0.0,
                       "msg": status},
-            "joints": call("joints", stubs["state"].get_all_joint_states),
-            "head": call("head", stubs["head"].get_pose),
-            "lift": call("lift", stubs["lift"].get_lift_position),
-            "odom": call("odom", stubs["chassis"].get_odometry),
+            "joints": self._reading(stubs["state"].get_all_joint_states, timeout_s),
+            "lift": self._reading(stubs["lift"].get_lift_position, timeout_s),
+            "head": self._reading(stubs["head"].get_pose, timeout_s),
+            "odom": self._reading(stubs["chassis"].get_odometry, timeout_s),
         }
 
     def read_frame(self, source: str, timeout_s: float) -> SensorFrame:
@@ -313,7 +328,7 @@ class X1SdkConnection:
         elif key in ("RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"):
             if body != {"key": key, "data": {}}:
                 raise RobotError("invalid_route_query")
-        elif key == "Navigation/StartLocalization":
+        elif key == "Navigation/StartLocalization" and body is not None:
             self._console_token()
             data = body.get("data", {})
             if not data.get("map_name") or data.get("use_init_pose") is not False or len(data) != 2:

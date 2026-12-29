@@ -1,10 +1,16 @@
 """Run the standalone X1 route checks and recovery loop under a staged base grant."""
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 
 from grab_and_move import ConfirmationFree, load_standard_route
-from grab_and_move.console_feedback import CarryMonitor, holding_opening
+from grab_and_move.console_feedback import (
+    CarryMonitor,
+    TelemetryUnavailable,
+    holding_opening,
+)
 from grab_and_move.test import live_pivot, live_trip
 from grab_and_move.test import live_round_trip as trip
 from grab_and_move.test.pick_console import PickHTTP
@@ -61,10 +67,11 @@ class _PoseConsole(_CarryConsole):
 class _RouteConsole(_CarryConsole):
     """TripConsole uses a local ownership flag. Only X1SdkConnection sees the token."""
 
-    def __init__(self, route, server, held, carry, progress):
+    def __init__(self, route, server, held, carry, progress, errors):
         super().__init__(server, held, carry)
         self.route = route
         self.progress = progress
+        self.errors = errors
         self._token = True
         self._next_pulse = float("inf")
 
@@ -73,6 +80,29 @@ class _RouteConsole(_CarryConsole):
 
     def authorize_drive(self):
         self.route.authorize_drive()
+
+    def _record_error(self, endpoint, started, error):
+        self.errors.append({"endpoint": endpoint, "started_s": started,
+                            "elapsed_ms": 1000*(monotonic()-started), "error": str(error)})
+
+    def _call(self, path, body=None, *, timeout_s=1.):
+        started = monotonic()
+        try:
+            return super()._call(path, body, timeout_s=timeout_s)
+        except Exception as exc:
+            # Only record the endpoint. Never retain headers, tokens or request bodies.
+            endpoint = body.get("key", path) if path == "rpc" and body else path
+            self._record_error(endpoint, started, exc)
+            raise
+
+    def check_load(self, execution):
+        started = monotonic()
+        try:
+            super().check_load(execution)
+        except TelemetryUnavailable as exc:
+            # A successful arms response can still contain a stale grip sample.
+            self._record_error("status?page=arms", started, exc)
+            raise
 
     def _request_once(self, path, body, *, timeout_s):
         return self.route.request(path, body, timeout_s)
@@ -104,6 +134,15 @@ class _RouteConsole(_CarryConsole):
             self.release(timeout)
 
 
+def _route_record(step, errors):
+    keys = ("start", "ok", "feedback_errors", "recoveries", "map_interruptions",
+            "read_interruptions", "precheck", "request_errors", "trial_error",
+            "stopped", "released", "stop_error", "release_error", "recheck_error")
+    record = {key: step[key] for key in keys if key in step}
+    record.update(route=step["trial"], console_errors=errors, sample_count=len(step.get("samples", [])))
+    return record
+
+
 @dataclass(frozen=True)
 class VisualTravel:
     server: str
@@ -111,14 +150,16 @@ class VisualTravel:
     vision: Vision
     carry: CarryMonitor
     progress: Progress
+    route_log: Callable[[dict], None] | None = None
 
     @contextmanager
-    def checks(self, devices, held=None):
+    def checks(self, devices, held=None, *, errors=None):
         if held is not None and held.session_id != devices.session_id:
             raise RobotError("wrong_bottle_session")
         # One reservation spans all retries. No arm jobs or phase changes during a handoff.
         with X1Route(devices).reserve(timeout_s=900.) as route:
-            console = _RouteConsole(route, self.server, held, self.carry, self.progress)
+            console = _RouteConsole(route, self.server, held, self.carry, self.progress,
+                                    errors if errors is not None else [])
             console.stationary(for_drive=False)
             console.release()
             yield console
@@ -146,9 +187,11 @@ class VisualTravel:
                 trip.check_start(console, self.server, load_standard_route(route).start,
                                  auto_localize=True)
 
+        errors = []
+
         @contextmanager
         def route_session(action):
-            with self.checks(devices, held) as console:
+            with self.checks(devices, held, errors=errors) as console:
                 yield console
                 if action == "pour_pose":
                     warnings = live_pivot.precheck(
@@ -159,7 +202,15 @@ class VisualTravel:
                         raise RobotError("未经核实的组件告警")
 
         labels = {"prepare": "prepare_move", "finish": "finish_move", "pour_pose": "prepare_pour_pose"}
-        trip.run(_PoseConsole(devices, self.server, held, self.carry), self.server, {"steps": []},
-                 steps=trip.OUTBOUND if outbound else trip.RETURN, held=held.arm, auto_localize=True,
-                 route_session=route_session, carry=self.carry, verified_warnings=self.vision.verified_warnings,
-                 progress=lambda action: progress(labels.get(action, action)))
+        log = {"steps": []}
+        try:
+            trip.run(_PoseConsole(devices, self.server, held, self.carry), self.server, log,
+                     steps=trip.OUTBOUND if outbound else trip.RETURN, held=held.arm, auto_localize=True,
+                     route_session=route_session, carry=self.carry, verified_warnings=self.vision.verified_warnings,
+                     progress=lambda action: progress(labels.get(action, action)))
+        finally:
+            # Serialize only after the route has left velocity mode, even on failure.
+            if self.route_log:
+                for step in log["steps"]:
+                    if step["trial"] == route:
+                        self.route_log(_route_record(step, errors))

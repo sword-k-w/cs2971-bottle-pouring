@@ -1,5 +1,6 @@
 """Run the staged visual routes against live_trip's in-memory chassis and console."""
 
+import json
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace as NS
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from controller.adapters.live_trip import VisualTravel
 from controller.adapters.vision import Vision
+from controller.live_status import LiveOutput
 from grab_and_move import HeldBottle, load_standard_route
 from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.test import live_pivot
@@ -24,6 +26,8 @@ class TripRecoveryTests(TestCase):
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.pick = Console()
         self.rig = r = TripRig(self.pick)
+        self.route_stream = StringIO()
+        self.enterContext(patch("controller.adapters.live_trip.monotonic", lambda: r.now))
         self.fail_release = False
         self.events = []
         self.leases = []
@@ -57,7 +61,8 @@ class TripRecoveryTests(TestCase):
 
         self.pick.readings = synchronized
         self.travel = VisualTravel("offline:50051", 8088, Vision(None, "offline"),
-                                   CarryMonitor("left", self.events.append), self.events.append)
+                                   CarryMonitor("left", self.events.append), self.events.append,
+                                   LiveOutput(self.route_stream).route_feedback)
         self.runtime = build(self.connection)
         self.held = HeldBottle(self.runtime.session_id, "red", "left", None, .533)
 
@@ -164,6 +169,12 @@ class TripRecoveryTests(TestCase):
             self.assertTrue(self.runtime.status.lease_active)
             self.assertEqual(sum("断点复核通过" in msg for msg in self.events), 2)
             self.runtime.finish()
+        records = list(map(json.loads, self.route_stream.getvalue().splitlines()))
+        self.assertEqual([row["route"] for row in records], ["to_tray_2", "return_home"])
+        for row in records:
+            self.assertTrue(row["ok"])
+            self.assertEqual(row["map_interruptions"][0]["attempt"], 1)
+            self.assertEqual(row["feedback_errors"][0]["source"], "get_map_pose")
 
     def test_unconfirmed_release_never_acquires_or_moves_again(self):
         self.fail_release = True
@@ -243,6 +254,62 @@ class TripRecoveryTests(TestCase):
             self.assertFalse(r.restarts)
             self.assertTrue(any("模式复核通过" in msg for msg in self.events))
             self.assertIn("finish_move", self.events)
+        row = json.loads(self.route_stream.getvalue())
+        self.assertEqual(row["kind"], "route_feedback")
+        self.assertEqual(row["console_errors"][0]["endpoint"], "status?page=arms")
+        self.assertTrue(row["recoveries"][0]["verified"])
+        self.assertIn("TimeoutError arms", row["recoveries"][0]["error"])
+
+    def test_stale_grip_is_distinguished_from_arms_request_timeout(self):
+        r = self.rig
+        original = r._request_once
+        stale = False
+
+        def delayed(path, body):
+            nonlocal stale
+            reply = original(path, body)
+            if (not stale and path == "status?page=arms" and r.mode == 2
+                    and r.commands and any(r.commands[-1])):
+                stale = True
+                reply["reading_times"]["left_grip"] -= 3
+            return reply
+
+        with patch.object(r, "_request_once", delayed), self.assertRaises(StopUnconfirmed), self.runtime:
+            self.outbound()
+        row = json.loads(self.route_stream.getvalue())
+        error, = row["console_errors"]
+        self.assertEqual(error["endpoint"], "status?page=arms")
+        self.assertIn("left_grip", error["error"])
+        self.assertIn("帧龄", error["error"])
+        self.assertEqual(row["recoveries"][0]["error"], error["error"])
+
+    def test_four_interruptions_log_all_attempts_and_keep_frequency_stop(self):
+        r = self.rig
+        original = r._request_once
+        indexes = []
+
+        def lost(path, body):
+            if (r.mode == 2 and r.commands and any(r.commands[-1]) and len(indexes) < 4
+                    and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"):
+                indexes.append(len(r.commands))
+                r.sleep(.025)
+                raise TimeoutError("simulated")
+            return original(path, body)
+
+        with (patch.object(r, "_request_once", lost), self.assertRaises(StopUnconfirmed),
+              self.runtime, self.assertRaisesRegex(RobotError, "中断过于频繁")):
+            self.outbound()
+        row = json.loads(self.route_stream.getvalue())
+        self.assertEqual([e["verified"] for e in row["recoveries"]], [True, True, True, False])
+        self.assertEqual(len(row["feedback_errors"]), 4)
+        self.assertEqual(len(row["console_errors"]), 4)
+        for error in row["console_errors"]:
+            self.assertEqual(error["endpoint"], "RobotStatus/GetRobotStatus")
+            self.assertAlmostEqual(error["elapsed_ms"], 25.)
+        self.assertIn("中断过于频繁", row["trial_error"])
+        self.assertTrue(row["stopped"] and row["released"])
+        self.assertTrue(all(r.commands[index] == (0., 0.) for index in indexes))
+        self.assertFalse(any(v or w for v, w in r.commands[indexes[-1]:]))
 
     def test_pivot_opening_drift_is_relative_to_pivot_entry(self):
         self.pick.grips["left"] = .533

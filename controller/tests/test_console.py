@@ -2,7 +2,9 @@
 
 import json
 import unittest
-from io import BytesIO
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import BytesIO, StringIO
 from math import radians
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,6 +12,7 @@ from unittest.mock import Mock, patch
 from controller.adapters.console import RuntimeConsoleAdapter, RuntimeJ6Adapter
 from controller.adapters.grasp import GraspAdapter
 from controller.examples.module_fixtures import TASK
+from controller.live_status import LiveOutput
 from controller.tests.test_live import LiveGrasp, upright_round
 from controller.tests.test_live import build as build_controller
 from grab_and_move import HeldBottle, finish_move, prepare_move, prepare_pour_pose
@@ -18,8 +21,8 @@ from grab_and_move.prepare_pour import POUR_POSE_DEG
 from pouring_api import J6Controller
 from pouring_api.tests.test_j6 import holding_status
 from robot.errors import RobotError, RobotTimeout
-from robot.tests.test_x1_offline import make_round
-from robot.tests.test_x1_runtime import FakeX1, build
+from robot.tests.test_x1_offline import device, make_round
+from robot.tests.test_x1_runtime import LIMITS, FakeX1, build
 from robot.tests.test_x1_sdk import build as sdk_build
 
 
@@ -162,6 +165,37 @@ class ConsoleTests(ConsoleCase):
         self.runtime.reset()
         self.runtime.finish()
 
+    def test_lift_skew_resamples_once_without_replaying_motion(self):
+        self.runtime = build(self.connection, limits=replace(LIMITS, sample_s=2.))
+        self.connection.read_lift_pair = Mock(return_value=make_round(100.25))
+
+        def during_lift(status):
+            if self.job.get("kind") == "lift" and self.polls == 1:
+                bad = make_round(lift=device({"position": .786}, 100.12))
+                with patch.object(self.connection, "read_state", return_value=bad):
+                    state = self.runtime._session.sample(.5)
+                self.assertEqual(state.lift.height_m, .78)
+                self.assertEqual(state.head.sampled_at_s, bad["head"]["received"])
+
+        self.hook = during_lift
+        stream = StringIO()
+        with self.runtime, redirect_stdout(StringIO()):
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+            self.assertIsNone(self.runtime._lift_request())
+            self.runtime._session.sample(.5)
+            output = LiveOutput(stream)
+            output.sample(self.runtime, "grasp")
+            output.sample(self.runtime, "grasp")
+            self.finish()
+        self.assertEqual(self.requests.count("/api/lift"), 1)
+        self.connection.read_lift_pair.assert_called_once()
+        event, = [e for e in map(json.loads, stream.getvalue().splitlines()) if e["kind"] == "lift_check"]
+        self.assertEqual(event["outcome"], "resampled")
+        self.assertAlmostEqual(event["original"]["skew_ms"], 120.)
+        self.assertAlmostEqual(event["retry"]["skew_ms"], 20.)
+        self.assertEqual(event["original"]["lift_m"], .786)
+        self.assertEqual(event["retry"]["joint_m"], .78)
+
     def test_move_and_pour_poses_share_one_lease_through_reset(self):
         self.ack_only = True
         with self.runtime:
@@ -204,6 +238,9 @@ class ConsoleTests(ConsoleCase):
                 active.append(self.runtime.status.device)
                 if self.job["kind"] == "lift" and self.polls == 3:
                     data["reading_times"]["lift"] -= 1.0
+                if self.job["kind"] == "lift" and self.polls == 4:
+                    # The reservation remains active while waiting for measured arrival.
+                    self.assertIsNone(self.runtime._lift_request())
                 if self.job["state"] == "succeeded":
                     del data["job"]["progress"]  # Success does not require a progress value.
                 result = devices.gripper.open("left", 0.5, context=ctx)

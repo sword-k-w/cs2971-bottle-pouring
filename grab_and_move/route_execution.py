@@ -121,16 +121,26 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
         t = monotonic()
         if t-start > 45:
             raise RobotError("阶段超时")
+        before = t
+        source = "guard.health"
         try:
             moving = guard.health()
+            source = "get_map_pose"
             before = monotonic()
             sample = base.get_map_pose()
         except (TransientReadError, MapStreamUnavailable) as exc:
-            if last is None or stage is None:
-                raise
-            # No retry around a velocity write. Keep the original goal and along-track progress.
-            base.stop_base()
-            guard.disarm()
+            elapsed_ms = 1000*(monotonic()-before)
+            try:
+                if last is None or stage is None:
+                    raise
+                # No retry around a velocity write. Keep the original goal and along-track progress.
+                base.stop_base()
+                guard.disarm()
+            finally:
+                if log is not None:
+                    log.setdefault("feedback_errors", []).append({
+                        "stage": index, "t": before-log["start"], "source": source,
+                        "elapsed_ms": elapsed_ms, "error": str(exc)})
             if recover is None or not isinstance(exc, TransientReadError):
                 raise
             resume_pose = as_goal(last)

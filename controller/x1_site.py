@@ -83,7 +83,8 @@ def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
 def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                           build_pulses: Callable[[Task], Pulses], *,
                           scenario: Scenario = "experiment", expected_position: str | None = None,
-                          manual_pour: bool = False) -> LiveBindings:
+                          manual_pour: bool = False,
+                          route_log: Callable[[dict], None] | None = None) -> LiveBindings:
     model = os.environ.get("OPENAI_MODEL", "").strip()
     if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
         raise ValueError("Missing OPENAI_MODEL or OPENAI_API_KEY")
@@ -126,7 +127,7 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
 
     from .adapters.live_trip import VisualTravel
 
-    travel = VisualTravel(config.server, config.console_port, vision, carry, progress)
+    travel = VisualTravel(config.server, config.console_port, vision, carry, progress, route_log)
     align = with_client(Vision.align_and_observe, timeout=40.)
 
     def align_for_handoff(devices, held):

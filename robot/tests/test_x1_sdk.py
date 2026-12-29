@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from robot.errors import RobotError
+from robot.errors import RobotError, RobotTimeout
 from robot.x1_sdk import _STATUS_POLL_TRIES, X1SdkConnection
 
 
@@ -195,6 +195,26 @@ class SdkConnectionTests(unittest.TestCase):
         self.sdk.SystemStub = lambda channel: system
         with self.assertRaisesRegex(RobotError, "unexpected_model"):
             self.connection.connect(5.0)
+
+    def test_lift_pair_shares_one_timeout_between_both_getters(self) -> None:
+        state, lift = Mock(), Mock()
+        self.connection._stubs = {"state": state, "lift": lift}
+        clock = Mock(return_value=100.)
+        self.connection._clock = clock
+
+        def read_joints(timeout):
+            clock.return_value += .25
+            return FakeJointStates()
+
+        state.get_all_joint_states.side_effect = read_joints
+        lift.get_lift_position.return_value = FakeLiftPosition()
+        pair = self.connection.read_lift_pair(.5)
+        self.assertEqual(set(pair), {"joints", "lift"})
+        self.assertEqual(pair["joints"]["ms"], 250.)
+        lift.get_lift_position.assert_called_once_with(timeout=.25)
+        with self.assertRaisesRegex(RobotTimeout, "lift_pair_timeout"):
+            self.connection.read_lift_pair(.2)
+        lift.get_lift_position.assert_called_once()
 
     def test_read_state_maps_the_archive_round(self) -> None:
         sdk = self.sdk

@@ -112,6 +112,20 @@ class AdapterLimits:
 
 
 @dataclass(frozen=True)
+class LiftPair:
+    """Host receive times and heights from the two independent SDK reads."""
+
+    joint_m: float
+    lift_m: float
+    joint_received_s: float
+    lift_received_s: float
+
+    @property
+    def skew_ms(self) -> float:
+        return abs(self.lift_received_s - self.joint_received_s) * 1000
+
+
+@dataclass(frozen=True)
 class OfflineFeedback:
     """Adapted round. Rejections mean no usable feedback was produced."""
 
@@ -119,6 +133,7 @@ class OfflineFeedback:
     rejections: tuple[str, ...]
     warnings: tuple[str, ...]
     time_sources: Mapping[str, str]
+    lift_pair: LiftPair | None = None
 
     def __post_init__(self) -> None:
         for name, values in (("rejections", self.rejections), ("warnings", self.warnings)):
@@ -261,11 +276,14 @@ class X1OfflineAdapter:
                 rejections.add("non_finite_lift_reading")
             else:
                 lift_position = float(measured)
+        lift_pair = None
         if lift_joint is None and lift_position is None:
             rejections.add("missing_lift_reading")
-        elif lift_joint is not None and lift_position is not None \
-                and abs(lift_joint - lift_position) > self._limits.lift_tolerance_m:
-            rejections.add("contradictory_lift_readings")
+        elif lift_joint is not None and lift_position is not None:
+            if "joints" in times and "lift" in times:
+                lift_pair = LiftPair(lift_joint, lift_position, times["joints"], times["lift"])
+            if abs(lift_joint - lift_position) > self._limits.lift_tolerance_m:
+                rejections.add("contradictory_lift_readings")
         lift_m = lift_joint if lift_joint is not None else lift_position
 
         # Grippers: raw opening as reported, contact only from the holding flag.
@@ -424,7 +442,7 @@ class X1OfflineAdapter:
         }
         result = OfflineFeedback(
             None, tuple(sorted(rejections)), tuple(sorted(warnings)),
-            MappingProxyType(device_sources),
+            MappingProxyType(device_sources), lift_pair,
         )
         if rejections:
             return result
@@ -475,7 +493,7 @@ class X1OfflineAdapter:
             health=overall,
         )
         return OfflineFeedback(feedback, (), tuple(sorted(warnings)),
-                               MappingProxyType(device_sources))
+                               MappingProxyType(device_sources), lift_pair)
 
 
 def _has_device_stamp(msg: Mapping) -> bool:
