@@ -82,25 +82,31 @@ def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
 
 def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                           build_pulses: Callable[[Task], Pulses], *,
-                          scenario: Scenario = "experiment", expected_position: str | None = None) -> LiveBindings:
+                          scenario: Scenario = "experiment", expected_position: str | None = None,
+                          manual_pour: bool = False) -> LiveBindings:
     model = os.environ.get("OPENAI_MODEL", "").strip()
     if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
         raise ValueError("Missing OPENAI_MODEL or OPENAI_API_KEY")
-    plan = build_pulses(task)
-    if (not isinstance(plan, Pulses) or not callable(plan.bind)
-            or not isinstance(plan.planner, FixedStartAnglePlanner)
-            or not isinstance(plan.probe, PourProfile) or not isinstance(plan.search, VolumeAngleSearchConfig)):
-        raise TypeError("Expected build_pulses(task) to return Pulses with a callable bind")
-    if not plan.verified_warnings <= set(config.adapter.benign_component_faults):
-        raise ValueError("unverified_component_warnings")
-    # Adapter exceptions alone never authorize a visual motion.
-    verified = plan.verified_warnings.union(config.verified_warnings)
+    plan = None
+    verified = frozenset(config.verified_warnings)
+    if manual_pour:
+        progress("手动倾倒，粗调后释放控制权，不请求手机液量读数")
+    else:
+        plan = build_pulses(task)
+        if (not isinstance(plan, Pulses) or not callable(plan.bind)
+                or not isinstance(plan.planner, FixedStartAnglePlanner)
+                or not isinstance(plan.probe, PourProfile) or not isinstance(plan.search, VolumeAngleSearchConfig)):
+            raise TypeError("Expected build_pulses(task) to return Pulses with a callable bind")
+        if not plan.verified_warnings <= set(config.adapter.benign_component_faults):
+            raise ValueError("unverified_component_warnings")
+        # Adapter exceptions alone never authorize a visual motion.
+        verified = plan.verified_warnings.union(config.verified_warnings)
     carry = CarryMonitor(None, progress)
     vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test",
                     carry=carry, expected_position=expected_position, progress=progress,
-                    max_j6_delta_deg=plan.planner.max_angle_deg if plan.relative_j6 else None)
+                    max_j6_delta_deg=plan.planner.max_angle_deg if plan and plan.relative_j6 else None)
     progress(f"scenario={scenario} 抓放确认模式={'free' if vision.confirmation_free else 'automatic'}")
-    if plan.policy is not None:
+    if plan and plan.policy is not None:
         budget = min(plan.policy.max_attempts, config.max_attempts)
         progress(f"volume_policy start_deg={plan.probe.angle_deg:g} max_deg={plan.planner.max_angle_deg:g} "
                  f"probe_attempts={min(plan.search.max_attempts, budget)} "
@@ -129,18 +135,23 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
 
     trip = RoundTrip(with_client(Vision.pick), align_for_handoff,
                      with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
+    confirm = None
+    if config.flow_url is not None:
+        flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
+        confirm = partial(_confirm_no_flow, flow)
+    progress("停流复核=" + ("相机" if confirm else "未启用"))
+
+    if plan is None:
+        transfer = trip.transfer()
+        return LiveBindings(pinch_pose, _no_cartesian_trajectory, transfer.grasp_factory, PausedHold,
+                            transfer.reset_factory, confirm_no_flow=confirm, check_load=carry.supervise)
+
     setup = J6Setup(with_client(Vision.approach, timeout=40.), plan.bind, verified, carry=carry)
 
     reference = J6Reference()
 
     def make_pour(settings: AdaptivePourConfig, report: Progress) -> ApproachPour:
         return replace(plan.make_pour(settings, report, setup=setup), reference=reference)
-
-    confirm = None
-    if config.flow_url is not None:
-        flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
-        confirm = partial(_confirm_no_flow, flow)
-    progress("停流复核=" + ("相机" if confirm else "未启用"))
 
     return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
                                    trip=trip, hold_factory=partial(PausedHold, reference=reference),

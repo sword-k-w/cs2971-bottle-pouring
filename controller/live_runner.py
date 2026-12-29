@@ -139,7 +139,8 @@ class LiveConfig:
 
 
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
-              scenario: Scenario, expected_position: str | None = None) -> LiveBindings:
+              scenario: Scenario, expected_position: str | None = None,
+              manual_pour: bool = False) -> LiveBindings:
     module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
@@ -149,7 +150,9 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
             raise ValueError("Choose either build_pulses or build_bindings")
         from .x1_site import build_visual_bindings
         return build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
-                                     expected_position=expected_position)
+                                     expected_position=expected_position, manual_pour=manual_pour)
+    if manual_pour:
+        raise ValueError("--manual-pour requires a visual site with build_pulses")
     if expected_position is not None:
         raise ValueError("--position requires a visual site with build_pulses")
     bindings = site.build_bindings(task, progress)
@@ -159,11 +162,12 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
 
 
 def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment",
-                   expected_position: str | None = None) -> None:
+                   expected_position: str | None = None, manual_pour: bool = False) -> None:
     """Load trusted factories without constructing any devices or clients."""
     from pouring.integration import AdaptivePourConfig
 
-    hooks = _bindings(config, task, print, scenario=scenario, expected_position=expected_position)
+    hooks = _bindings(config, task, print, scenario=scenario, expected_position=expected_position,
+                      manual_pour=manual_pour)
     if hooks.pour_factory:
         settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
                                       retry_read_errors=False)
@@ -171,9 +175,9 @@ def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "expe
             raise TypeError("Invalid pour controller")
 
 
-def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: Scenario,
+def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, scenario: Scenario,
              operator: Operator | None, path: Path, warn_s: float, check_s: float,
-             expected_position: str | None = None) -> int:
+             expected_position: str | None = None, manual_pour: bool = False) -> int:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as stream:
@@ -181,22 +185,22 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader, *, scenario: 
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
                         site_module=config.site_module, verified_warnings=config.verified_warnings,
-                        expected_position=expected_position,
+                        expected_position=expected_position, manual_pour=manual_pour,
                         measured_only=True, settle_s=config.settle_s,
                         max_attempts=config.max_attempts, status_interval_s=config.status_interval_s,
                         supervision=asdict(config.supervision),
                         runtime=asdict(config.runtime), adapter=asdict(config.adapter))
             if output.write_error:
                 return 1
-            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s, expected_position)
+            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s, expected_position, manual_pour)
     except OSError as exc:
         print(f"无法写入实验日志 {exc}", file=sys.stderr)
         return 1
 
 
-def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveOutput,
+def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output: LiveOutput,
              scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float,
-             expected_position: str | None) -> int:
+             expected_position: str | None, manual_pour: bool) -> int:
     log = TaskLog(on_event=output.event)
     runtime: X1Runtime | None = None
     result: TaskResult | None = None
@@ -210,13 +214,15 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
             log.progress(message)
 
     try:
-        hooks = _bindings(config, task, site_progress, scenario=scenario, expected_position=expected_position)
+        hooks = _bindings(config, task, site_progress, scenario=scenario,
+                          expected_position=expected_position, manual_pour=manual_pour)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,
             supervision_limits=config.supervision,
             policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
-            config=config.runtime, reader=ReportingReader(reader, output, task.target_ml),
+            config=config.runtime, manual_pour=manual_pour,
+            reader=ReportingReader(reader, output, task.target_ml) if reader is not None else None,
             settle_s=config.settle_s, max_attempts=config.max_attempts,
             grasp_factory=hooks.grasp_factory, hold_factory=hooks.hold_factory,
             reset_factory=hooks.reset_factory, pour_factory=hooks.pour_factory,
@@ -237,14 +243,17 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader, output: LiveO
     if result is None:
         record = {
             "task": asdict(task), "scenario": scenario, "session_id": runtime.session_id if runtime else None,
+            "manual_pour": manual_pour,
             "success": False, "completed": False, "goal_reached": False, "stop": stop_record(stop),
         }
     else:
-        record = result_record(result, "http", stop, mode="live")
+        record = result_record(result, "manual" if manual_pour else "http", stop, mode="live")
         record.pop("mode")
     if error:
         record["success"] = False
     message = f"completed={record['completed']} goal_reached={record['goal_reached']}"
+    if manual_pour:
+        message = f"手动试倒 completed={record['completed']}  未测量液量"
     if result and result.pour:
         message += f"  倾倒 {result.pour.attempts} 次  读数 {result.pour.measured_ml} mL"
     if result and result.error:

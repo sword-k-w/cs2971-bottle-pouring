@@ -100,7 +100,7 @@ class LiveOutput:
         self._last_warnings = warnings
         if (changed and warnings) or rejected:
             message += "  " + " | ".join((*warnings, *rejected))
-        elif phase == TaskState.PAUSED and status and status.lease_active:
+        elif phase == TaskState.PAUSED and status and not stop_reason:
             message = ""  # Keep logging without overwriting the operator prompt.
         if stop_reason:
             message += f"  停止原因 {stop_reason}"

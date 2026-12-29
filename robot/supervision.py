@@ -133,8 +133,8 @@ class SupervisedSession:
         self._closed = False
         self._attempted = False
         self._leased = False
-        # Only a reserved base action can temporarily return the console lease.
-        self._route_gap: ActionContext | None = None
+        # A route or manual pour can lend the console while retaining the stage reservation.
+        self._lease_gap: ActionContext | None = None
         self._heartbeat_lock = Lock()
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
@@ -162,7 +162,7 @@ class SupervisedSession:
                 self._control.grant.phase, self.motion_state, self._control.active_device,
                 active.request_id if active else None,
                 self._connected and not self._closed,
-                self._leased and self._route_gap is None and not self._quit.is_set() and now < self._lease_until,
+                self._leased and self._lease_gap is None and not self._quit.is_set() and now < self._lease_until,
                 None if self._last_pulse is None else max(0.0, now - self._last_pulse),
             )
 
@@ -228,18 +228,21 @@ class SupervisedSession:
             raise
         return self._control
 
-    def route_handoff(self, ctx: ActionContext, *, acquire: bool, change: Callable[[], None]) -> None:
+    def console_handoff(self, ctx: ActionContext, *, acquire: bool, change: Callable[[], None]) -> None:
         """Serialize lease changes with heartbeat, never with feedback, expiry or stop."""
         with self._heartbeat_lock:
             with self._control.lock:
                 self.check()
-                if (self._control.active is not ctx or self._control.active_device != "base"
-                        or self.motion_state != "EXECUTING" or ctx.phase not in ("grasp", "reset")
-                        or self._route_gap is not (ctx if acquire else None)):
-                    raise RobotError("invalid_route_handoff")
+                device = self._control.active_device
+                route = ctx.phase in ("grasp", "reset") and device == "base"
+                pour = ctx.phase == "pour" and device == f"{self._control.grant.arm}_arm"
+                if (self._control.active is not ctx or not (route or pour)
+                        or self.motion_state != "EXECUTING" or self._step is not None
+                        or self._lease_gap is not (ctx if acquire else None)):
+                    raise RobotError("invalid_console_handoff")
                 if not acquire:
                     # Even a lost release reply invalidates local write authority.
-                    self._route_gap = ctx
+                    self._lease_gap = ctx
                     self._last_pulse = None
             change()
             self.check()
@@ -249,7 +252,7 @@ class SupervisedSession:
 
     def _pulse(self) -> None:
         with self._heartbeat_lock:
-            if self._route_gap is None and not self._quit.is_set():
+            if self._lease_gap is None and not self._quit.is_set():
                 self._send_pulse()
 
     def _send_pulse(self, *, resuming: ActionContext | None = None) -> None:
@@ -264,7 +267,7 @@ class SupervisedSession:
                 self.check()
                 if self._control.active is not resuming:
                     raise RobotError("action_interrupted")
-                self._route_gap = None
+                self._lease_gap = None
             self._lease_until = until
             self._last_pulse = now
 
@@ -301,7 +304,7 @@ class SupervisedSession:
             if max(stamps) > now or now >= until or (self._ready and now >= self._feedback_until):
                 raise ConnectionLost("feedback_expired")
             if self._ready:
-                if self._route_gap is not None and any(state.base.route_motion):
+                if self._lease_gap is not None and any(state.base.route_motion):
                     raise RobotError("motion_during_route_handoff")
                 moving = self._control.active_device if self.motion_state == "EXECUTING" else None
                 if self._policy.measured_only:
@@ -340,7 +343,7 @@ class SupervisedSession:
 
     def _fault(self) -> str | None:
         now = self._clock()
-        if self._route_gap is None and now >= self._lease_until:
+        if self._lease_gap is None and now >= self._lease_until:
             return "lease_expired"
         if now >= self._feedback_until:
             return "feedback_expired"
@@ -416,7 +419,7 @@ class SupervisedSession:
         self._quit.set()
         if self._step is not None:
             self._step.set()
-        if self._route_gap is not None:
+        if self._lease_gap is not None:
             # Never issue a stop under a different operator's lease.
             self._stop_unavailable(reason, active)
             return
@@ -427,7 +430,7 @@ class SupervisedSession:
             self._stop_unavailable(reason, active)
 
     def _stop_unavailable(self, reason: str, active: ActionContext | None) -> None:
-        message = ("No confirmed console lease during route handoff" if self._route_gap is not None
+        message = ("No confirmed console lease during handoff" if self._lease_gap is not None
                    else "Stop worker could not collect evidence")
         failure = Failure("stop_unavailable", message)
         evidence = dict.fromkeys(get_args(Device), DeviceStop(False, None, failure))

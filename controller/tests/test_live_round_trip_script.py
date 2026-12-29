@@ -29,7 +29,7 @@ class LiveRoundTripScriptTests(TestCase):
             env={"PATH": os.defpath, **env}, text=True, capture_output=True, timeout=10, check=False,
         )
 
-    def run_controller(self, *args, **env):
+    def run_controller(self, *args, stdin=None, **env):
         # execve replaces the CLI process. Point it at the isolated script before
         # parsing arguments, including in tests that intentionally pass --execute.
         return subprocess.run(
@@ -37,7 +37,7 @@ class LiveRoundTripScriptTests(TestCase):
              ("import sys; from pathlib import Path; import controller.run as cli; "
               "cli._SERIAL_SCRIPT = Path(sys.argv.pop(1)); sys.exit(cli.main())"),
              str(self.script), "--mode", "serial", "--color", "green", *args],
-            cwd=Path(__file__).resolve().parents[2], env={"PATH": os.defpath, **env},
+            cwd=Path(__file__).resolve().parents[2], env={"PATH": os.defpath, **env}, input=stdin,
             text=True, capture_output=True, timeout=10, check=False,
         )
 
@@ -98,6 +98,30 @@ class LiveRoundTripScriptTests(TestCase):
         for target in ("", "4.99", "50.01", "nan", "40 --execute"):
             with self.subTest(target=target):
                 self.assertEqual(self.run_script(POSITION="left_far", TARGET_ML=target).returncode, 2)
+
+    def test_manual_preview_and_console_handoff_never_need_pour_environment(self):
+        (self.root / "pouring/round_trip.args").unlink()
+        args = ("--manual-pour", "--position", "right_far", "--target-ml", "40")
+        preview = self.run_controller(*args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("DONE", preview.stdout)
+        self.assertNotIn("volume-url", preview.stdout)
+        self.assertNotIn("pouring.live_cli", preview.stdout)
+        self.assertIn("return --server 192.168.31.125:50051 --arm right", preview.stdout)
+        stub = self.root / ".venv/bin/python"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\nif [ "$2" != "-c" ]; then echo "$3" >> calls; fi\n')
+        stub.chmod(0o755)
+        calls = self.root / "calls"
+        trip = "grab_and_move.test.live_trip"
+        steps = [trip, "grab_and_move.test.live_pivot", trip, "grab_and_move.test.live_place"]
+        for answer in ("DONE", "ABORT", "not-done", ""):
+            with self.subTest(answer=answer):
+                calls.write_text("")
+                result = self.run_controller(*args, "--execute", stdin=answer+"\n" if answer else "",
+                                             OPENAI_MODEL="offline", OPENAI_API_KEY="offline")
+                self.assertEqual(result.returncode, 0 if answer == "DONE" else 1, result.stderr)
+                self.assertEqual(calls.read_text().splitlines(), steps if answer == "DONE" else steps[:2])
 
     def test_execution_stops_on_first_failure(self):
         # Neither interpreter can import project modules or contact a device.

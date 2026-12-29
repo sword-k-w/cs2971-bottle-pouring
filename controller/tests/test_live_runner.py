@@ -191,6 +191,20 @@ class LiveRunnerTests(unittest.TestCase):
                          ["right_far", "right_far"])
         self.assertEqual(self.rows()[0]["expected_position"], "right_far")
 
+    def test_manual_visual_preflight_does_not_construct_phone_client(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings) as assemble, \
+                patch("controller.run.HttpVolumeReader", side_effect=AssertionError("phone client")):
+            self.assertEqual(self.invoke("--manual-pour", "--check-bindings"), 0)
+        self.assertTrue(assemble.call_args.kwargs["manual_pour"])
+        self.sdk.assert_not_called()
+
+    def test_custom_site_cannot_silently_run_automatic_pour(self):
+        self.assertEqual(self.invoke("--manual-pour"), 1)
+        self.assertIn("--manual-pour", self.rows()[-1]["runtime_error"])
+        self.sdk.assert_not_called()
+        self.read.assert_not_called()
+
     def test_custom_site_cannot_silently_ignore_a_requested_slot(self):
         with self.assertRaises(SystemExit):
             self.invoke("--position", "right_far", "--check-bindings")
