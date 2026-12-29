@@ -187,7 +187,7 @@ class X1SdkConnection:
             raise RobotError("not_connected")
         if devices is None:
             devices = tuple(_STATE_DEVICES)
-        unknown = set(devices) - set(_STATE_DEVICES)
+        unknown = set(devices) - set(_STATE_DEVICES) - {"start"}
         if unknown:
             raise RobotError(f"unknown_state_devices:{','.join(sorted(unknown))}")
         status = json.loads(stubs["status"].get_robot_status(
@@ -199,6 +199,8 @@ class X1SdkConnection:
                       "msg": status},
         }
         for name in devices:
+            if name == "start":
+                continue  # always read above; listing it only marks it fresh
             stub_key, method = _STATE_DEVICES[name]
             round_data[name] = self._reading(getattr(stubs[stub_key], method), timeout_s)
         return round_data

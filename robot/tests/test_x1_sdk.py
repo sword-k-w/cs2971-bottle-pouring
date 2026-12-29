@@ -216,6 +216,40 @@ class SdkConnectionTests(unittest.TestCase):
             self.connection.read_lift_pair(.2)
         lift.get_lift_position.assert_called_once()
 
+    def _archive_stubs(self):
+        stubs = {}
+        for tag in ("RobotStatusStub", "StateStub", "LiftControllerStub",
+                    "HeadControllerStub", "ChassisControllerStub"):
+            stubs[tag] = getattr(self.sdk, tag)(None)
+        status = stubs["RobotStatusStub"]
+        status.reply("get_robot_status", status_reply())
+        stubs["StateStub"].reply("get_all_joint_states", FakeJointStates())
+        stubs["HeadControllerStub"].reply("get_pose", FakeHeadPoseMsg())
+        stubs["LiftControllerStub"].reply("get_lift_position", FakeLiftPosition())
+        stubs["ChassisControllerStub"].reply("get_odometry", FakeOdom())
+        self.connection._stubs = {
+            "status": status, "state": stubs["StateStub"],
+            "lift": stubs["LiftControllerStub"], "head": stubs["HeadControllerStub"],
+            "chassis": stubs["ChassisControllerStub"],
+        }
+        return stubs
+
+    def test_read_state_accepts_start_and_reads_only_requested_devices(self):
+        stubs = self._archive_stubs()
+        round_data = self.connection.read_state(3.0, devices=("start", "odom"))
+        self.assertEqual(set(round_data), {"start", "odom"})
+        self.assertFalse(round_data["start"]["msg"]["safety"]["emergency_stop_active"])
+        for tag in ("StateStub", "LiftControllerStub", "HeadControllerStub"):
+            self.assertEqual([c[1] for c in self.sdk.stub_calls[tag]], [])
+        self.assertEqual([c[1] for c in self.sdk.stub_calls["ChassisControllerStub"]],
+                         ["get_odometry"])
+        self.assertIn("get_robot_status", [c[1] for c in self.sdk.stub_calls["RobotStatusStub"]])
+
+    def test_read_state_rejects_unknown_devices(self):
+        self._archive_stubs()
+        with self.assertRaisesRegex(RobotError, "unknown_state_devices:lift_extra"):
+            self.connection.read_state(3.0, devices=("start", "odom", "lift_extra"))
+
     def test_read_state_maps_the_archive_round(self) -> None:
         sdk = self.sdk
         stubs = {}
