@@ -62,16 +62,12 @@ class J6ExecutorTests(TestCase):
     def check_site_targets(self, side):
         from grab_and_move.pivot import ArmModel, preview_j6, vector
         from grab_and_move.pivot_control import ApproachResult
-        from grab_and_move.pivot_gpt import Reference
+        from grab_and_move.pivot_gpt import Reference, reference_directory
         from grab_and_move.prepare_pour import pour_targets
-        from grab_and_move.test.live_pivot import (
-            DEFAULT_CAL,
-            DEFAULT_REFERENCE,
-            calibration,
-        )
+        from grab_and_move.test.live_pivot import DEFAULT_CAL, calibration
 
         common = calibration(DEFAULT_CAL)
-        bottle = Reference.load(DEFAULT_REFERENCE, common).for_arm(side).bottle
+        bottle = Reference.load(reference_directory(DEFAULT_CAL.parent, side), common).bottle
         model = ArmModel(vector(common["neutral_origin_m"][side]),
                          vector(common["tcp_offset_m"][side]), common["lift_m"], (0., 0.), side)
         q = pour_targets(side)[side]
@@ -91,7 +87,10 @@ class J6ExecutorTests(TestCase):
         self.result = aligned.with_j6_sweep(model, limit)
         self.assertIs(self.result.preview, aligned.preview)
         self.assertEqual(self.result.preview.pour_tilt_deg, 65.)
-        self.assertAlmostEqual(abs(self.result.preview.end_j6_deg - q[5]), 43.22, places=2)
+        expected_travel = -44.26 if side == "right" else 43.22
+        self.assertAlmostEqual(self.result.preview.end_j6_deg - q[5], expected_travel, places=2)
+        at_onset = joints[:5] + [radians(self.result.preview.end_j6_deg)]
+        self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 65.)
         self.assertAlmostEqual(abs(self.result.sweep.end_j6_deg - q[5]), limit)
         self.assertIsNone(self.result.sweep.obstruction)
         self.ready.bottle.axis_local = bottle.axis_local
@@ -122,9 +121,10 @@ class J6ExecutorTests(TestCase):
         restricted = approach(.04).with_j6_sweep(model, limit)
         self.assertIn("净空不足", restricted.sweep.obstruction)
         executor = bind_pulses(self.devices, self.ready, restricted, self.wrist)
-        self.assertTrue(executor.tilt_to(52., 18.).success)
+        blocked_delta = 54. if side == "right" else 53.
+        self.assertTrue(executor.tilt_to(blocked_delta - 1., 18.).success)
         self.assertTrue(executor.return_upright().success)
-        failed = executor.tilt_to(53., 18.)
+        failed = executor.tilt_to(blocked_delta, 18.)
         self.assertFalse(failed.success)
         self.assertIn("净空不足", failed.error)
         self.assertEqual(self.wrist.rotate_j6_to.call_count, 5)

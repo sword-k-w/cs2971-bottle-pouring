@@ -492,8 +492,8 @@ class VisionTests(unittest.TestCase):
         from grab_and_move.prepare_pour import RIGHT_POUR_POSE_DEG
         q = RIGHT_POUR_POSE_DEG["right"]
         arm = replace(pivot.ARM, side="right", origin=pivot.np.array(common["neutral_origin_m"]["right"]))
-        reference = pivot.Reference.load(pivot.DEFAULT_REFERENCE, common)
-        bottle = reference.for_arm("right").bottle
+        reference = pivot.Reference.load(self.vision.directory / "pour_right", common)
+        bottle = reference.bottle
         preview = pivot.preview_j6(arm, bottle, q)
         self.assertLess(preview.end_j6_deg, preview.start_j6_deg)
         rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
@@ -515,7 +515,12 @@ class VisionTests(unittest.TestCase):
             self.sdk._stubs["right_arm"] = scene.http
             self.enterContext(patch.object(Vision, "_common", return_value=common))
             mock_reference = replace(reference, view=replace(reference.view, images=scene.ref.view.images))
-            self.enterContext(patch.object(pivot.Reference, "load", return_value=mock_reference))
+
+            def load_reference(directory, cal):
+                self.assertEqual(directory, self.vision.directory / "pour_right")
+                return mock_reference
+
+            self.enterContext(patch.object(pivot.Reference, "load", side_effect=load_reference))
             readings = scene.http.readings
 
             def right_readings():
@@ -537,6 +542,8 @@ class VisionTests(unittest.TestCase):
                 self.assertEqual(data["frame"], "right_zero")
                 prompt = request["messages"][0]["content"]
                 self.assertIn("右臂持瓶", prompt)
+                self.assertNotIn("镜像", prompt)
+                self.assertEqual(data["reference"]["right_joints_deg"], list(q))
                 self.assertIn("X 前 Y 左 Z 上", prompt)
                 self.assertIn("从右到左", prompt)
                 mouth, axis = bottle.geometry(scene.http.positions["right"], arm.tcp)
@@ -655,7 +662,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(sum("持物标志未知（UNKNOWN）" in msg for msg in messages), 1)
         self.assertFalse(result.ready.robot.upright)
         self.assertAlmostEqual(result.before_pour.angle_deg, result.ready.preparation.tilt_deg)
-        self.assertAlmostEqual(result.before_pour.angle_deg, 22.56, places=2)
+        self.assertAlmostEqual(result.before_pour.angle_deg, bottle.angle(reference.view.pose))
         self.assertFalse(result.before_pour.upright)
         self.assertEqual(visual_stages, ["grip", "approach"] * (2 if top_up else 1))
         self.assertEqual(messages.count("approach"), 1)
@@ -684,7 +691,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(result.success, not early, result.error)
         # The pour ends at the coarse reference; the reset owner takes the pre-tilted handoff.
         self.assertFalse(result.after_pour.upright)
-        self.assertAlmostEqual(result.after_pour.angle_deg, 22.56, places=2)
+        self.assertAlmostEqual(result.after_pour.angle_deg, result.before_pour.angle_deg)
         outcome = "unchecked" if flow_ok is None else "true"
         self.assertTrue(any(p.startswith(f"reset_handoff no_flow={outcome}") for p in steps))
         self.assertEqual([route for route, _ in routes], ["to_tray_2", "return_home"])

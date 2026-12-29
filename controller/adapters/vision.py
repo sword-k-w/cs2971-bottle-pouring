@@ -139,19 +139,19 @@ class Vision:
 
         from grab_and_move import PlaceTarget
         from grab_and_move.pivot import ArmModel, vector
-        from grab_and_move.pivot_gpt import Reference
+        from grab_and_move.pivot_gpt import Reference, reference_directory
         from grab_and_move.prepare_pour import pour_targets
         common = self._common()
-        ref = Reference.load(self.directory / "pour", common)
         for slot in POSITION_SIDES:
             references(position_calibration(self.directory, common, slot), PlaceTarget(color, slot))
 
         angles = []
         for side in ("left", "right"):
+            ref = Reference.load(reference_directory(self.directory, side), common).for_arm(side)
             arm = ArmModel(vector(common["neutral_origin_m"][side]), vector(common["tcp_offset_m"][side]),
                            common["lift_m"], (0., 0.), side)
             joints = tuple(map(radians, pour_targets(side)[side]))
-            angles.append(ref.for_arm(side).bottle.angle(arm.fk(joints)))
+            angles.append(ref.bottle.angle(arm.fk(joints)))
         return common["id"], max(angles)
 
     @contextmanager
@@ -193,11 +193,12 @@ class Vision:
 
     def _align(self, devices: ArmRobot, side):
         from grab_and_move.pivot_control import ApproachResult
-        from grab_and_move.pivot_gpt import PivotPlanner, Reference
+        from grab_and_move.pivot_gpt import PivotPlanner, Reference, reference_directory
         from grab_and_move.test.live_pivot import align_prepared, monitored
 
         cal = self._common()
-        planner = PivotPlanner(self.client, self.model, Reference.load(self.directory / "pour", cal).for_arm(side), cal)
+        ref = Reference.load(reference_directory(self.directory, side), cal).for_arm(side)
+        planner = PivotPlanner(self.client, self.model, ref, cal)
         http = SharedVision(devices, side)
         warnings = site_warnings(http.ready(required=REQUIRED))
         require(warnings <= self.verified_warnings, "未经核实的组件告警")

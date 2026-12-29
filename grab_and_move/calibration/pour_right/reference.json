@@ -1,0 +1,101 @@
+{
+  "calibration_id": "ex001-400-site-common",
+  "side": "right",
+  "left": {
+    "frame": "left_zero",
+    "position_m": [
+      0.3240150636071082,
+      -0.011883127661454551,
+      0.1651771030182042
+    ],
+    "rpy_deg": [
+      3.014775177722314,
+      28.445784725377898,
+      -27.261558334266848
+    ]
+  },
+  "right": {
+    "frame": "right_zero",
+    "position_m": [
+      0.39849378901145605,
+      0.26281161315899476,
+      0.0138538901906754
+    ],
+    "rpy_deg": [
+      -21.92340149901469,
+      -4.816472040263716,
+      3.8162149963973246
+    ]
+  },
+  "head_rad": [
+    -6.103515625e-05,
+    9.1552734375e-05
+  ],
+  "lift_m": 0.399976806640625,
+  "left_joints_deg": [
+    0.5602940779944859,
+    108.88392510662183,
+    -103.91821365548248,
+    26.523373075587035,
+    -24.22842951446275,
+    17.12492349462277
+  ],
+  "right_joints_deg": [
+    28.575052619232146,
+    142.50162442780436,
+    -105.25846069517907,
+    -42.54453800033574,
+    -24.665561621343567,
+    -24.14100309308659
+  ],
+  "frame_ids": {
+    "head_rgb": "camera_head_front_color_optical_frame",
+    "left_wrist_rgb": "camera_frame",
+    "right_wrist_rgb": "camera_frame",
+    "head_depth": "camera_head_front_depth_optical_frame"
+  },
+  "bottle": {
+    "upright_rpy_deg": [
+      -1.2689457693563384,
+      -0.12612528169443915,
+      0.3307344418671727
+    ],
+    "grip_to_mouth_m": 0.085,
+    "lip_radius_m": 0.0185,
+    "height_m": 0.13,
+    "body_radius_m": 0.03,
+    "upper_sections_m": [
+      [
+        0.02,
+        0.0185
+      ]
+    ],
+    "cylinder_outer_radius_m": 0.014
+  },
+  "capture": {
+    "time_s": 1798539076.9748743,
+    "frame_times_s": {
+      "head_rgb": 1798539076.7136362,
+      "head_depth": 1798539076.830476,
+      "left_wrist_rgb": 1798539076.8764608,
+      "right_wrist_rgb": 1798539076.9143322
+    },
+    "opening_rad": {
+      "left": -0.00400543212890625,
+      "right": 0.5201416015625
+    },
+    "owned": true,
+    "component_health": {
+      "body": "error",
+      "chassis": "ok",
+      "head": "ok",
+      "left_arm": "ok",
+      "left_gripper": "error",
+      "right_arm": "ok",
+      "right_gripper": "error"
+    },
+    "is_holding_object": null,
+    "stage": "before_visual_alignment"
+  },
+  "prior_source": "Bottle dimensions and grip distance retained from pour/reference.json. Upright RPY is the previous right-arm prior reflected from the left upright measurement, not the tilted preparation pose."
+}

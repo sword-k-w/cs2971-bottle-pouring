@@ -14,6 +14,11 @@ from .prepare_pour import mirror_joints
 from .pivot import GAP_MARGIN_M, PLAN_LIMITS, LIP_HEIGHT_M, PLANE_TOL_M, Bottle, check, vector
 
 
+def reference_directory(root, side):
+    check(side in ("left", "right"), "无效持瓶臂")
+    return Path(root) / ("pour_right" if side == "right" else "pour")
+
+
 @dataclass(frozen=True)
 class View:
     images: ImageSet
@@ -266,6 +271,8 @@ class PivotPlanner:
         prompt = (COMMON + prompt).format(side=view.side, other=other, label=label, observer=observer)
         if self.ref.mirrored:
             prompt += "\n参考图为左臂持瓶的原始示教，未翻转。reference 位姿和先验已镜像到右臂，仅依据当前四图核实。"
+        elif view.side == "right":
+            prompt += "\n参考图为右臂持瓶实拍。左腕可辅助观察两个开口。参考位姿不代表已经对准，须按当前四图判断。"
         req = _request(self.gpt.model, view.images, prompt, data, "pour_"+stage, fields)
         content = req["messages"][1]["content"]
         content.insert(1, dict(type="text", text="当前四图"))
