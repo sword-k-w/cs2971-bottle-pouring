@@ -19,7 +19,7 @@ from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle
                                  preview_j6, rotation, validate_motion)
 from grab_and_move.pivot_control import ApproachResult, TiltController, align, check_adjustment, check_move
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View, reference_directory
-from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, mirror_joints, pour_targets
+from grab_and_move.prepare_pour import POUR_POSE_DEG, mirror_joints, pour_targets
 from grab_and_move.test.live_pivot import (DEFAULT_CAL, DEFAULT_REFERENCE, calibration, capture_reference,
                                            main, monitored, open_pour, precheck)
 from grab_and_move.test.test_live_pick import CAL, Console
@@ -43,7 +43,27 @@ def establish(**updates):
 
 
 class PivotTests(TestCase):
-    def test_right_preparation_matches_both_measured_arms_and_four_images(self):
+    def test_preparation_preserves_holding_xyz_and_observer_joints(self):
+        cal = calibration(DEFAULT_CAL)
+        for side, observer, roll in (("left", "right", 50.), ("right", "left", -50.)):
+            with self.subTest(side=side):
+                view = Reference.load(reference_directory(DEFAULT_CAL.parent, side), cal).view
+                targets = pour_targets(side)
+                self.assertEqual(list(targets), [side, observer])
+                measured = view.right_joints_deg if observer == "right" else view.joints_deg
+                self.assertEqual(targets[observer], measured)
+                arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
+                # Only the original right holding target came from the visual reference.
+                original = ((-3.9, 125.7, -73.7, -58.8, .2, 22.9) if side == "left"
+                            else view.right_joints_deg)
+                q = np.deg2rad(targets[side])
+                arm.check_joints(q)
+                actual = arm.fk(q)
+                previous = arm.fk(np.deg2rad(original))
+                np.testing.assert_allclose(actual.position_m, previous.position_m, atol=1e-9, rtol=0)
+                np.testing.assert_allclose(actual.rpy_deg, [roll, 0., 0.], atol=1e-9, rtol=0)
+
+    def test_right_visual_reference_and_four_images(self):
         cal = calibration(DEFAULT_CAL)
         root = DEFAULT_CAL.parent
         self.assertEqual(reference_directory(root, "left"), DEFAULT_REFERENCE)
@@ -53,11 +73,8 @@ class PivotTests(TestCase):
         self.assertEqual(ref.view.side, "right")
         self.assertIs(ref.for_arm("right"), ref)
         self.assertFalse(ref.mirrored)
-        self.assertEqual(list(pour_targets("right")), ["right", "left"])
-        self.assertEqual(ref.view.right_joints_deg, RIGHT_POUR_POSE_DEG["right"])
-        self.assertEqual(ref.view.joints_deg, RIGHT_POUR_POSE_DEG["left"])
         self.assertEqual(ref.view.images.frames["head_depth"].encoding, "depth_f32le_m")
-        for side, target in RIGHT_POUR_POSE_DEG.items():
+        for side, target in (("right", ref.view.right_joints_deg), ("left", ref.view.joints_deg)):
             arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
             actual = arm.fk(np.deg2rad(target))
             expected = getattr(ref.view, side)
@@ -74,7 +91,7 @@ class PivotTests(TestCase):
         right_arm = replace(ARM, side="right", origin=ARM.origin * [1, -1, 1])
         lq = POUR_POSE_DEG["left"]
         rq = mirror_joints(lq)
-        np.testing.assert_allclose(rq, [3.9, 125.7, -73.7, -58.8, -.2, -22.9])
+        np.testing.assert_allclose(rq, np.array(lq) * [-1, 1, 1, 1, -1, -1])
         expected = ARM.fk(np.deg2rad(lq)).mirrored()
         actual = right_arm.fk(np.deg2rad(rq))
         self.assertEqual(actual.frame, "right_zero")
@@ -590,7 +607,7 @@ class SessionTests(TestCase):
         np.testing.assert_allclose(pivot.point, LIP, atol=1e-9)
         self.assertFalse(self.http.commands)
 
-    def test_original_preparation_to_recorded_reference(self):
+    def test_preparation_to_recorded_reference(self):
         # Real start and reference poses. Synthetic bottle, rim and GPT decisions.
         ref = View.load(DEFAULT_REFERENCE, calibration(DEFAULT_CAL))
         self.planner.ref = replace(self.ref, view=replace(ref, images=self.ref.view.images))
@@ -607,7 +624,7 @@ class SessionTests(TestCase):
             stage, seq = data["stage"], data["capture_seq"]
             stages.append(stage)
             if seq == 1:
-                self.assertGreater(data["reference_difference"]["rotation_deg"], 16)
+                self.assertAlmostEqual(data["reference_difference"]["rotation_deg"], 12.47612, places=4)
             reply = self.observation(data, rim=rim)
             if stage in ("grip", "pivot"):
                 return answer(reply)
@@ -1107,7 +1124,7 @@ class SessionTests(TestCase):
         self.prepared()
         self.http.component_errors.clear()
         self.http.job.update(kind="pose-left", side="left", state="succeeded")
-        self.http.q = np.deg2rad([-4.252, 127.824, -74.300, -58.609, .732, 24.797])
+        self.http.q = np.deg2rad(np.array(POUR_POSE_DEG["left"]) + [-.352, 2.124, -.6, .191, .532, 1.897])
         self.http.positions["left"] = ARM.fk(self.http.q)
         precheck(self.http, self.cal, prepared=True)
         for change in [dict(kind="pose-right"), dict(state="cancelled"), dict(error="halt"),

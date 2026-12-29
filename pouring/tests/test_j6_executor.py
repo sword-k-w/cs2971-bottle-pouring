@@ -87,12 +87,14 @@ class J6ExecutorTests(TestCase):
         self.result = aligned.with_j6_sweep(model, limit)
         self.assertIs(self.result.preview, aligned.preview)
         self.assertEqual(self.result.preview.pour_tilt_deg, 65.)
-        expected_travel = -44.26 if side == "right" else 43.22
+        expected_travel = -16.27 if side == "right" else 16.27
         self.assertAlmostEqual(self.result.preview.end_j6_deg - q[5], expected_travel, places=2)
         at_onset = joints[:5] + [radians(self.result.preview.end_j6_deg)]
         self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 65.)
-        self.assertAlmostEqual(abs(self.result.sweep.end_j6_deg - q[5]), limit)
-        self.assertIsNone(self.result.sweep.obstruction)
+        available = abs(self.result.sweep.end_j6_deg - q[5])
+        self.assertAlmostEqual(available, 47.5)
+        self.assertLess(available, limit)
+        self.assertIn("关节超出参考限位", self.result.sweep.obstruction)
         self.ready.bottle.axis_local = bottle.axis_local
         self.ready.arm = side
         self.feedback.arms = {side: NS(positions_rad=joints)}
@@ -101,7 +103,7 @@ class J6ExecutorTests(TestCase):
         self.wrist.return_to_ready.side_effect = lambda speed: self.move(q[5], speed)
         self.hold.side_effect = lambda *_: PourState(bottle.angle(model.fk(joints)), False, True, True)
         executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
-        for delta in (plan.probe.angle_deg, 43., 44., limit):
+        for delta in (plan.probe.angle_deg, 43., 44., available):
             speed = delta / plan.probe.motion_s
             motion = executor.tilt_to(delta, speed)
             self.assertTrue(motion.success, motion.error)
@@ -111,7 +113,7 @@ class J6ExecutorTests(TestCase):
             self.assertTrue(executor.return_upright().success)
             self.wrist.return_to_ready.assert_called_with(speed)
             self.assertAlmostEqual(degrees(joints[5]), q[5])
-        motion = executor.tilt_to(limit + 1., 19.)
+        motion = executor.tilt_to(available + .5, 19.)
         self.assertFalse(motion.success)
         self.assertIn("tilt_outside_j6_sweep", motion.error)
         self.assertEqual(self.wrist.rotate_j6_to.call_count, 4)
@@ -121,7 +123,7 @@ class J6ExecutorTests(TestCase):
         restricted = approach(.04).with_j6_sweep(model, limit)
         self.assertIn("净空不足", restricted.sweep.obstruction)
         executor = bind_pulses(self.devices, self.ready, restricted, self.wrist)
-        blocked_delta = 54. if side == "right" else 53.
+        blocked_delta = 26.
         self.assertTrue(executor.tilt_to(blocked_delta - 1., 18.).success)
         self.assertTrue(executor.return_upright().success)
         failed = executor.tilt_to(blocked_delta, 18.)
@@ -129,7 +131,7 @@ class J6ExecutorTests(TestCase):
         self.assertIn("净空不足", failed.error)
         self.assertEqual(self.wrist.rotate_j6_to.call_count, 5)
 
-        # A smaller policy budget also applies when the prediction is farther out.
+        # A smaller policy budget can stop the sweep before the joint limit.
         short = aligned.with_j6_sweep(model, 40.)
         executor = bind_pulses(self.devices, self.ready, short, self.wrist)
         self.assertFalse(executor.tilt_to(41., 14.).success)
