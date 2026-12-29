@@ -117,8 +117,9 @@ class LiveRoundTripScriptTests(TestCase):
     def test_manual_preview_and_console_handoff_never_need_pour_environment(self):
         (self.root / "pouring/round_trip.args").unlink()
         args = ("--manual-pour", "--position", "right_far", "--target-ml", "40")
-        preview = self.run_controller(*args)
+        preview = self.run_controller(*args, LC_ALL="en_US.UTF-8")
         self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("持瓶侧 right，无液量读数", preview.stdout)
         self.assertIn("DONE", preview.stdout)
         self.assertNotIn("volume-url", preview.stdout)
         self.assertNotIn("pouring.live_cli", preview.stdout)
@@ -153,7 +154,8 @@ if [ "$3" = "$FAIL" ]; then exit 9; fi
                    "pouring.live_cli", "grab_and_move.test.live_trip", "grab_and_move.test.live_place"]
         calls = self.root / "calls"
         for fail, expected in (("pouring.live_cli", modules[:3]), ("", modules)):
-            env = {"OPENAI_MODEL": "offline", "OPENAI_API_KEY": "offline", "FAIL": fail}
+            env = {"OPENAI_MODEL": "offline", "OPENAI_API_KEY": "offline", "FAIL": fail,
+                   "LC_ALL": "en_US.UTF-8"}
             for serial in (False, True):
                 with self.subTest(fail=fail, serial=serial):
                     calls.write_text("")
@@ -165,4 +167,4 @@ if [ "$3" = "$FAIL" ]; then exit 9; fi
                     self.assertEqual(result.returncode, 9 if fail else 0, result.stderr)
                     self.assertEqual(calls.read_text().splitlines(), expected)
                     if fail:
-                        self.assertIn("[3/5 定量倾倒 40 mL]", result.stderr)
+                        self.assertIn("[3/5 定量倾倒 40 mL] 执行失败，退出码 9。", result.stderr)

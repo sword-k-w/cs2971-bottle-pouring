@@ -85,7 +85,7 @@ run_step() {
     if (( execute )); then
         "$@" || {
             local code=$?
-            echo "[$label] 执行失败，退出码 $code。已中止后续步骤，请现场核实设备和持瓶状态。" >&2
+            echo "[$label] 执行失败，退出码 ${code}。已中止后续步骤，请现场核实设备和持瓶状态。" >&2
             exit "$code"
         }
     else
@@ -99,7 +99,7 @@ run_step '1/5 抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outboun
 run_step '2/5 倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
     --server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free
 if (( manual )); then
-    echo "[3/5 控制台手动倾倒，持瓶侧 $arm，无液量读数]"
+    echo "[3/5 控制台手动倾倒，持瓶侧 ${arm}，无液量读数]"
     if (( execute )); then
         echo '粗调已退出。请确认控制权已释放，再从网页接管并手动试倒。'
         echo '确认停流、持瓶臂回到粗调起点并停稳，释放网页控制权。'
