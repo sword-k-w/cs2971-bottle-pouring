@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import TIMEOUT_MAX, Event, Lock, Thread
@@ -21,12 +21,21 @@ from .types import ActionContext, Arm, MotionState, SessionPhase
 
 _T = TypeVar("_T")
 
+# Optional split for the visual assembly: while a chassis action executes,
+# rounds only read the status report and odometry and reuse the last accepted
+# readings for the stationary devices. A full round runs at least every
+# _FULL_ROUND_INTERVAL_S, well below feedback_timeout_s, so the expiry chain
+# over the oldest device sample never trips.
+_BASE_ROUND_DEVICES = ("start", "odom")
+_FULL_ROUND_INTERVAL_S = 2.0
+
 
 class SessionBackend(Protocol):
     """One connection. Calls must honor timeouts and support concurrent stop and monitoring."""
 
     def connect(self, session_id: str, timeout_s: float) -> None: ...
-    def feedback(self, timeout_s: float) -> RobotFeedback: ...
+    def feedback(self, timeout_s: float,
+                 devices: Collection[str] | None = None) -> RobotFeedback: ...
     def acquire(self, timeout_s: float) -> None:
         """Return only on exclusive acquisition. Roll back partial acquisitions on failure."""
         ...
@@ -120,12 +129,15 @@ class SupervisedSession:
         self, backend: SessionBackend, limits: SupervisionLimits, *,
         policy: SupervisionPolicy = SupervisionPolicy(),
         clock: Callable[[], float] = monotonic,
+        split_base_reads: bool = False,
     ) -> None:
         self.session_id = uuid4().hex
         self._backend = backend
         self._limits = limits
         self._policy = policy
         self._clock = clock
+        self._split = split_base_reads
+        self._last_full_round = 0.0
         self._control = ControlManager(self.session_id, clock=clock)
         self._opened = False
         self._connected = False
@@ -271,6 +283,21 @@ class SupervisedSession:
             self._lease_until = until
             self._last_pulse = now
 
+    def _round_devices(self) -> Collection[str] | None:
+        """Split chassis rounds when enabled: status and odometry only during a
+        base action, with a full round at least every _FULL_ROUND_INTERVAL_S."""
+        if not self._split:
+            return None
+        with self._control.lock:
+            base_driving = (self._control.motion_state == "EXECUTING"
+                            and self._control.active_device == "base")
+        if not base_driving:
+            return None
+        if self._clock() - self._last_full_round >= _FULL_ROUND_INTERVAL_S:
+            self._last_full_round = self._clock()
+            return None
+        return _BASE_ROUND_DEVICES
+
     def sample(self, timeout_s: float) -> RobotFeedback:
         """Read one accepted sample synchronously, alongside the monitor threads."""
         budget(timeout_s)
@@ -283,7 +310,8 @@ class SupervisedSession:
             remaining = end - self._clock()
             if remaining <= 0:
                 raise RobotTimeout("feedback_timeout")
-            return self._accept(self._backend.feedback(min(remaining, self._limits.io_timeout_s)))
+            return self._accept(self._backend.feedback(
+                min(remaining, self._limits.io_timeout_s), devices=self._round_devices()))
         finally:
             self._feedback_lock.release()
 
@@ -327,7 +355,9 @@ class SupervisedSession:
 
     def _sample(self) -> None:
         with self._feedback_lock:
-            self._accept(self._backend.feedback(min(self._limits.io_timeout_s, self._limits.feedback_timeout_s)))
+            self._accept(self._backend.feedback(
+                min(self._limits.io_timeout_s, self._limits.feedback_timeout_s),
+                devices=self._round_devices()))
 
     def _monitor(self, name: str, interval: float, check: Callable[[], None]) -> None:
         while not self._quit.wait(interval):

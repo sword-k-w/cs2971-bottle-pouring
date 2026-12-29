@@ -2,6 +2,7 @@
 
 import unittest
 from collections import Counter
+from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
@@ -30,6 +31,7 @@ class FakeSDK:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.devices: list[Device] = []
+        self.device_rounds: list[Collection[str] | None] = []
         self.pulse = Mock()
         self.claim = Mock()
         self.release_lease = Mock()
@@ -43,9 +45,10 @@ class FakeSDK:
         self.calls.append("connect")
         self.state = replace(self.state, session_id=session_id)
 
-    def feedback(self, timeout_s: float) -> RobotFeedback:
+    def feedback(self, timeout_s: float, devices=None) -> RobotFeedback:
         self.sample_hook()
         self.sample += 1
+        self.device_rounds.append(devices)
         return replace(self.state, sample_seq=self.sample)
 
     def acquire(self, timeout_s: float) -> None:
@@ -475,3 +478,65 @@ class LenientPolicyTests(unittest.TestCase):
         self.sdk.state = replace(self.sdk.state, health="FAULT")
         with self.assertRaisesRegex(RobotError, "unverified_feedback"), self.session:
             self.fail("should fail preflight")
+
+
+class SplitReadTests(unittest.TestCase):
+    """Optional chassis-only rounds during base motion (visual assembly)."""
+
+    def setUp(self) -> None:
+        self.now = 0.
+        self.sdk = FakeSDK()
+        self.session = SupervisedSession(self.sdk, LIMITS, clock=lambda: self.now,
+                                         split_base_reads=True)
+
+    def base_action(self, control: ControlManager, timeout_s: float = 10) -> ActionContext:
+        grant = control.grant
+        frame, seq = control.publish(grant)
+        ctx = control.issue(grant, observation_id=frame, capture_seq=seq, timeout_s=timeout_s)
+        if error := control.check(grant, ctx, "base", submit=True):
+            raise AssertionError(error)
+        return ctx
+
+    def test_base_motion_reads_only_status_and_odom(self) -> None:
+        with self.session as session:
+            control = session.acquire()
+            ctx = self.base_action(control)
+            result: Future[int] = Future()
+            result.set_result(42)
+            self.assertEqual(session.run_step(ctx, lambda: result), 42)
+            for self.now in (0.1, 0.2):
+                session.sample(.5)
+            self.assertEqual(self.sdk.device_rounds[-2:], [("start", "odom")] * 2)
+            self.now = 2.3  # past the full-round interval
+            session.sample(.5)
+            self.assertIsNone(self.sdk.device_rounds[-1])
+            self.now = 2.4
+            session.sample(.5)
+            self.assertEqual(self.sdk.device_rounds[-1], ("start", "odom"))
+
+    def test_idle_and_other_devices_never_split(self) -> None:
+        with self.session as session:
+            control = session.acquire()
+            session.sample(.5)  # idle
+            self.assertIsNone(self.sdk.device_rounds[-1])
+            ctx = self.base_action(control, timeout_s=20)
+            result: Future[int] = Future()
+            result.set_result(42)
+            self.assertEqual(session.run_step(ctx, lambda: result), 42)
+            control.complete(ctx)
+            self.now = 1.0
+            session.sample(.5)  # no active device after completion
+            self.assertIsNone(self.sdk.device_rounds[-1])
+
+    def test_split_disabled_reads_everything_during_base_motion(self) -> None:
+        sdk = FakeSDK()
+        plain = SupervisedSession(sdk, LIMITS, clock=lambda: self.now)
+        with plain as session:
+            control = session.acquire()
+            ctx = self.base_action(control)
+            result: Future[int] = Future()
+            result.set_result(42)
+            self.assertEqual(session.run_step(ctx, lambda: result), 42)
+            self.now = 0.1
+            session.sample(.5)
+            self.assertIsNone(sdk.device_rounds[-1])

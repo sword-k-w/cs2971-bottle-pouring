@@ -122,7 +122,8 @@ class X1Runtime:
         self._backend = X1Backend(connection, pinch_pose, adapter_limits, clock=clock,
                                   lift_request=self._lift_request, check_load=policy.check_load)
         self._session = SupervisedSession(self._backend, supervision_limits, policy=policy,
-                                          clock=clock)
+                                          clock=clock,
+                                          split_base_reads=adapter_limits.split_base_reads)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="x1-step")
         self._control: ControlManager | None = None
 

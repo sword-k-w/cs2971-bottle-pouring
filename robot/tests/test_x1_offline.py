@@ -454,6 +454,21 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapt(make_round(), now_s=float("nan"))
 
+    def test_cached_entries_are_exempt_from_sync_and_stale(self):
+        data = make_round(99.5)
+        old = make_round(90.0)
+        for name in ("joints", "lift", "head"):
+            data[name] = {**old[name], "cached": True}
+        result = adapt(data, now_s=100.5, limits=STALE_LIMITS)
+        self.assertTrue(result.usable)
+        self.assertEqual(result.cached, frozenset({"joints", "lift", "head"}))
+        self.assertIn("cached readings: head, joints, lift", result.warnings)
+        self.assertEqual(result.time_sources["base"], "device")
+
+    def test_fresh_entries_keep_stale_rejection(self):
+        result = adapt(make_round(95.0), now_s=100.5, limits=STALE_LIMITS)
+        self.assertIn("stale_sample", result.rejections)
+
 
 class ReferenceKinematicsTests(unittest.TestCase):
     def test_zero_joints_match_the_analytic_chain(self):

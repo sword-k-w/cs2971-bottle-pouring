@@ -128,7 +128,7 @@ class RouteTests(TestCase):
             self.assertAlmostEqual(points[-1][0], .2)
             active = True
 
-        def feedback(timeout):
+        def feedback(timeout, devices=None):
             if active:
                 x = next(poses, .7)
                 raw["odom"]["msg"]["pose"]["pose"]["position"]["x"] = x

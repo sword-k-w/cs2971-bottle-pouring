@@ -200,6 +200,19 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertIn("采样跨度超限仅告警", self.stdout.getvalue())
         self.sdk.assert_not_called()
 
+    def test_visual_assembly_enables_split_base_reads(self):
+        from controller.live_runner import LiveConfig, _bindings
+        from controller.types import Task
+
+        config = replace(LiveConfig.load(EXAMPLE), site_module="local_x1")
+        with patch("controller.live_runner.import_module",
+                   return_value=SimpleNamespace(build_pulses=Mock())), \
+                patch("controller.x1_site.build_visual_bindings", return_value=self.bindings):
+            _, adapter = _bindings(config, Task(color="blue", target_ml=40), lambda msg: None,
+                                   scenario="test", expected_position="right_far")
+        self.assertTrue(adapter.split_base_reads)
+        self.assertTrue(adapter.sync_warning_only)
+
     def test_operator_volume_uses_current_total_and_logs_source_without_phone(self):
         with patch("controller.run.HttpVolumeReader", side_effect=AssertionError("phone client")), \
                 patch("builtins.input", side_effect=["", "oops", "NaN", "-1", "inf", "28.5", "40"]) as prompt:
