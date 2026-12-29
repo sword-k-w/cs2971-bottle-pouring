@@ -12,7 +12,7 @@ import numpy as np
 from grab_and_move.console_feedback import fresh_stamp, holding_opening
 from grab_and_move.pick_confirmation import ConfirmationFree, ConfirmationPolicy, HumanConfirmation
 from grab_and_move.pivot import J6_POUR_TILT_DEG, ArmModel, check, validate_motion, vector
-from grab_and_move.pivot_control import TiltController, align, check_pose
+from grab_and_move.pivot_control import TiltController, align, check_capture_pose, check_pose
 from grab_and_move.pivot_gpt import PivotPlanner, Reference, View, reference_directory
 from grab_and_move.prepare_pour import pour_targets, joint_degrees
 from grab_and_move.test.live_pick import DEFAULT_CALIBRATION_DIR, load_calibration
@@ -167,9 +167,9 @@ class LiveDriver:
         status = self.http.ready(required=REQUIRED)
         self._stationary(status)
         unchanged(self.observed, status, self.cal, warnings=self.warnings, held=(self.side,))
-        check_pose(endpoint(status, self.side), endpoint(self.observed, self.side),
-                   self.cal["tcp_offset_m"][self.side], .001, .3)
         check(monotonic()-self.captured < 60., "视觉规划已过期")
+        check_capture_pose(endpoint(status, self.side), endpoint(self.observed, self.side),
+                           self.cal["tcp_offset_m"][self.side])
         return status
 
     def move(self, target):
@@ -199,7 +199,8 @@ class LiveDriver:
                     self._stationary(status)
                     actual = endpoint(status, self.side)
                     if previous is not None:
-                        check_pose(actual, previous, self.cal["tcp_offset_m"][self.side], .001, .3)
+                        check_pose(actual, previous, self.cal["tcp_offset_m"][self.side], .001, .3,
+                                   reason="任务完成后两次实测位姿未稳定")
                         self.adjusting = False
                         return actual, np.deg2rad(joint_degrees(status, self.side))
                     previous, cutoff = actual, max(stamps)

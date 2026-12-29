@@ -1,6 +1,6 @@
 """Bounded GPT alignment and timed rotation under a caller-owned, monitored lease."""
 from dataclasses import asdict, dataclass, replace
-from math import ceil, dist, hypot, radians
+from math import ceil, dist, radians
 from threading import Lock
 from time import monotonic, sleep
 
@@ -22,11 +22,35 @@ def pinch_error(measured, target, tcp):
     return pose_error(measured.pinch(offset), target.pinch(offset))
 
 
-def check_pose(measured, target, tcp, distance=.003, degrees=1.):
+def check_pose(measured, target, tcp, distance=.003, degrees=1., *, reason="两次位姿不一致"):
     d, a = pinch_error(measured, target, tcp)
     check(d <= distance and a <= degrees,
-          f"实测末端与目标位姿不一致，指垫偏差 {d*1000:.3f} mm（限 {distance*1000:g}），"
+          f"{reason}，指垫偏差 {d*1000:.3f} mm（限 {distance*1000:g}），"
           f"转角偏差 {a:.3f}°（限 {degrees:g}°）")
+
+
+MAX_OBSERVATION_RETRIES = 2
+
+
+class ObservationDrift(RobotError):
+    """The active arm changed after capture, before any command was sent."""
+
+
+def check_capture_pose(current, captured, tcp):
+    d, a = pinch_error(current, captured, tcp)
+    check(d <= .005 and a <= 1., "持瓶臂位姿变化过大，不能沿用当前观测")
+    if d > .001 or a > .3:
+        raise ObservationDrift(f"采图后持瓶臂实测位姿变化，指垫位移 {d*1000:.3f} mm（限 1），"
+                               f"转角变化 {a:.3f}°（限 0.3°）")
+
+
+def _retry_observation(stage, retries, error):
+    if stage not in ("grip", "approach"):
+        raise error
+    check(retries < MAX_OBSERVATION_RETRIES, f"[{stage}] 重新采图次数耗尽，未下发。{error}")
+    print(f"[{stage}] {error}。丢弃未下发的规划，按最新实测位姿重新采图 "
+          f"{retries+1}/{MAX_OBSERVATION_RETRIES}", flush=True)
+    return retries + 1
 
 
 @dataclass(frozen=True)
@@ -91,20 +115,15 @@ def check_move(model, bottle, view, target, rim, limits, *, approach_only=False)
 
 
 def check_adjustment(model, bottle, start, target, actual, joints, rim, stage):
-    """Only the approach loop may re-observe a bounded, partially achieved step."""
+    """Approach uses measured motion for acceptance and logs target error for diagnosis."""
     d, a = pinch_error(actual, target, model.tcp)
     end_error = dist(actual.position_m, target.position_m)
     print(f"[{stage}] 实测 {actual}，末端偏差 {end_error*1000:.3f} mm，"
           f"指垫偏差 {d*1000:.3f} mm，转角偏差 {a:.3f}°", flush=True)
     model.check_joints(joints)
-    check_pose(model.fk(joints), actual, model.tcp)
-    if stage == "approach" and (d > .003 or a > 1.):
-        check_pose(actual, target, model.tcp, distance=.010, degrees=2.)
-        check(end_error <= .005, "接近阶段末端位置偏差超过 5 mm")
-        initial_d, initial_a = pinch_error(start, target, model.tcp)
-        check(hypot(d/.003, a) < hypot(initial_d/.003, initial_a), "接近步骤未缩小目标偏差")
-    else:
-        check_pose(actual, target, model.tcp)
+    check_pose(model.fk(joints), actual, model.tcp, reason="关节正解与实测末端不一致")
+    if stage != "approach":
+        check_pose(actual, target, model.tcp, reason="精调实测末端与目标位姿不一致")
     step = Step.measure(start, actual, model.tcp, bottle)
     problem = step.problem(ALIGNMENT_LIMITS[stage])
     if problem:
@@ -167,24 +186,36 @@ class ApproachResult:
 def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:
     """Fit this hold before motion. Reserve the last fresh observation for validation."""
     fit = GripFit(planner.ref.bottle)
-    seq = 1
-    initial = driver.capture(seq)
-    reply = planner.plan(initial, stage="grip")
-    driver.recheck()
+    seq = refreshes = 0
+    while True:
+        seq += 1
+        initial = driver.capture(seq)
+        reply = planner.plan(initial, stage="grip")
+        try:
+            driver.recheck()
+            break
+        except ObservationDrift as exc:
+            refreshes = _retry_observation("grip", refreshes, exc)
     bottle = fit.observe(initial.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"])
     first_rim = previous_rim = None
     stages = (("approach", "j6_ready"),) if approach_only else (("approach", "near"), ("fine", "aligned"))
     for stage, done in stages:
         limits = PLAN_LIMITS[stage]
         distance = rotation_deg = 0.
-        moves = replans = 0
+        moves = replans = refreshes = 0
         rejected = []
         last_move = None
         while True:
             seq += 1
             view = driver.capture(seq)
             if rejected:
-                check_pose(view.pose, rejected[0].start, model.tcp, .001, .3)
+                try:
+                    check_capture_pose(view.pose, rejected[0].start, model.tcp)
+                except ObservationDrift:
+                    if stage != "approach":
+                        raise
+                    # The new frame is already available. Old rejections describe another start.
+                    rejected.clear()
             preview = None
             if approach_only:
                 check_pose(model.fk(np.deg2rad(view.active_joints)), view.pose, model.tcp)
@@ -192,7 +223,12 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                 preview = preview_j6(model, bottle, view.active_joints, previous_rim)
             reply = planner.plan(view, stage=stage, bottle=bottle, previous_rim=previous_rim, j6_preview=preview,
                                  rejections=tuple(rejected), last_move=last_move)
-            driver.recheck()
+            try:
+                driver.recheck()
+            except ObservationDrift as exc:
+                refreshes = _retry_observation(stage, refreshes, exc)
+                rejected.clear()
+                continue
             observed = vector(reply["rim_m"])
             bottle = fit.observe(view.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
                                  lip_m=reply["pivot_m"] if stage == "fine" else None,
@@ -207,7 +243,7 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             if approach_only:
                 check(bottle.angle(view.pose) < J6_POUR_TILT_DEG, "粗调已达到预计出液角")
             if reply["action"] == done:
-                check_pose(view.pose, target, model.tcp, .001, .2)
+                check_pose(view.pose, target, model.tcp, .001, .2, reason="GPT 完成回复未原样返回当前位姿")
                 if not approach_only:
                     break
             else:
@@ -236,11 +272,18 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                 print(f"[{stage}] 未下发，{exc}。重新采图规划 {replans}/{MAX_REPLANS_PER_STAGE}", flush=True)
                 continue
             print(f"[{stage}] 第 {moves+1} 步目标 {target}", flush=True)
-            actual, joints = driver.move(target)
+            try:
+                actual, joints = driver.move(target)
+            except ObservationDrift as exc:
+                # LiveDriver can raise this only at its final pre-submit check.
+                refreshes = _retry_observation(stage, refreshes, exc)
+                rejected.clear()
+                continue
             measured = check_adjustment(model, bottle, view.pose, target, actual, joints, observed, stage)
             if approach_only:
                 check(measured.end_tilt_deg < J6_POUR_TILT_DEG, "粗调实测已达到预计出液角")
             moves += 1
+            refreshes = 0
             rejected.clear()
             distance += max(planned.pinch_m, measured.pinch_m)
             rotation_deg += max(planned.rotation_deg, measured.rotation_deg)
