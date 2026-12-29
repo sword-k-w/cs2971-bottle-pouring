@@ -40,6 +40,9 @@ class ReleaseDenied(ConsoleHTTPError):
 
 
 class PourConsole:
+    # 部分总控适配器由外层维护租约，不初始化独立 HTTP 会话。
+    heartbeat_pending = False
+
     def __init__(self, server: str, console_port: int | None = None):
         address = urlsplit(server if "://" in server else "//" + server)
         if not address.hostname or address.scheme not in ("", "http", "x2"):
@@ -86,11 +89,17 @@ class PourConsole:
         finally:
             conn.close()
 
+    def heartbeat(self, *, timeout_s):
+        reply = self._call("control/heartbeat", {}, timeout_s=timeout_s)
+        # 显式心跳也推迟下一次自动心跳。总控禁用自动心跳时保留 inf。
+        self._next_pulse = max(self._next_pulse, monotonic()+1.)
+        return reply
+
     def status(self, *, lift=False):
         # Every motion wait polls this endpoint at 0.2 s intervals.
-        if self._token and monotonic() >= self._next_pulse:
-            self._call("control/heartbeat", {})
-            self._next_pulse = monotonic() + 1.
+        # 心跳结果未确认时，故障清理也只能查状态，不能隐式补发。
+        if self._token and not self.heartbeat_pending and monotonic() >= self._next_pulse:
+            self.heartbeat(timeout_s=1.)
         status = self._call("status?page=lift-head" if lift else "status?page=arms")
         if self._token and status.get("mine") is not True:
             raise ControlLost("控制台控制权已丢失")
@@ -151,6 +160,7 @@ class PourConsole:
             raise RobotError("未取得控制台令牌")
         self._token = token
         self._next_pulse = 0.
+        self.heartbeat_pending = False
         self._submitted_job_id = None
         prior = None
         try:

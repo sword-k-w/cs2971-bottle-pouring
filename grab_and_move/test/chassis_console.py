@@ -10,7 +10,23 @@ from grab_and_move.routes import BaseGoal
 from robot.errors import RobotError
 
 
+class HeartbeatTimeout(TimeoutError):
+    """Only a timed-out heartbeat, never a denial or a read-only failure."""
+
+
 class ChassisConsole(PourConsole):
+    def heartbeat(self, *, timeout_s):
+        self.heartbeat_pending = True
+        try:
+            reply = super().heartbeat(timeout_s=timeout_s)
+        except TimeoutError as exc:
+            raise HeartbeatTimeout(f"控制台 control/heartbeat 超时（{timeout_s:g} 秒）") from exc
+        if (not isinstance(reply, dict) or reply.get("error") or reply.get("errors")
+                or any(reply[k] is not True for k in ("ok", "success", "is_success", "mine") if k in reply)):
+            raise RobotError("控制台拒绝心跳，禁止续跑")
+        self.heartbeat_pending = False
+        return reply
+
     def report(self, message):
         print(message, flush=True)
 

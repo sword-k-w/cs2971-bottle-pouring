@@ -351,10 +351,14 @@ class Guard(VelocityGuard):
             raise StopUnconfirmed("看门狗停车复核超限，保持停车并退出")
         self.console.authorize_drive()
 
+    def heartbeat(self):
+        self.check()
+        self.console.heartbeat(timeout_s=.2)
+        self.next_heartbeat = monotonic()+1.
+
     def _motion(self):
         if monotonic() >= self.next_heartbeat:
-            self.console._call("control/heartbeat", {}, timeout_s=.2)
-            self.next_heartbeat = monotonic()+1.
+            self.heartbeat()
         return self.console.motion_flags()
 
 

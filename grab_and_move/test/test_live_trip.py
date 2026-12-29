@@ -736,6 +736,107 @@ class TripTests(TestCase):
         self.assertTrue(event["watchdog"] and event["verified"])
         self.assertEqual(self.rig.calls.count("control/acquire"), 1)
 
+    def heartbeat_trial(self, failure=None):
+        """回程第二阶段看门狗停车，首次心跳超时后跟踪原会话的复核顺序。"""
+        r = self.rig
+        send = r._request_once
+        calls, pulses = [], []
+
+        def request(path, body, *, timeout_s):
+            if not (r._guard and r._guard.rechecking):
+                if pulses and failure in ("lost", "rejected", "persistent", "expired") and path == "control/heartbeat":
+                    pulses.append((len(calls), len(r.commands), timeout_s))
+                return send(path, body, timeout_s=timeout_s)
+            if failure == "odometry" and not calls and path == "status":
+                # 在里程计停稳采样时才让控制台的自动心跳到期。
+                r._guard.next_heartbeat = r.now+1.
+                r._next_pulse = 0.
+            calls.append(body["key"] if path == "rpc" else path)
+            if path == "control/heartbeat":
+                pulses.append((len(calls)-1, len(r.commands), timeout_s))
+                if failure == "rejected":
+                    return {"ok": False}
+                if len(pulses) == 1 or failure == "persistent":
+                    r.sleep(timeout_s)
+                    raise TimeoutError("heartbeat")
+            if path == "status" and r.heartbeat_pending:
+                if failure == "lost":
+                    return dict(send(path, body, timeout_s=timeout_s), mine=False)
+                if failure == "expired":
+                    r.sleep(10.)
+                if failure == "read" and calls[-2] == "control/heartbeat":
+                    raise TimeoutError("status")
+            return send(path, body, timeout_s=timeout_s)
+
+        with patch.object(r, "_request_once", request):
+            rc, drive, expired = self.watchdog_trial(returning=True)
+        event, = drive["recoveries"]
+        self.assertTrue(event["stop_ack"] and event["zero_ack"])
+        self.assertEqual(event["stage"], 2)
+        self.assertTrue(pulses)
+        self.assertTrue(all(count == expired[0]+1 for _, count, _ in pulses))
+        return rc, event, calls, pulses
+
+    def test_heartbeat_timeout_checks_lease_then_restarts_full_recheck(self):
+        rc, event, calls, pulses = self.heartbeat_trial()
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertEqual(calls[:4], ["status", "control/heartbeat", "status", "control/heartbeat"])
+        self.assertEqual([p[2] for p in pulses], [.2, .2])
+        self.assertIn("ChassisController/GetOdometry", calls[4:])
+        self.assertEqual(event["heartbeat_timeouts"], 1)
+        self.assertIn("control/heartbeat", event["attempts"][0]["error"])
+        self.assertTrue(event["attempts"][1]["heartbeat_ack"] and event["verified"])
+        self.assertLess(event["pause_s"], 10.)
+        self.assertEqual(self.rig.calls.count("sdk_mode"), 2)
+
+    def test_heartbeat_timeout_waits_for_fresh_status_before_retry(self):
+        rc, event, calls, pulses = self.heartbeat_trial("read")
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertEqual(calls[pulses[0][0]+1:pulses[1][0]], ["status", "status"])
+        self.assertEqual([a["attempt"] for a in event["attempts"]], [1, 2, 3])
+        self.assertTrue(event["attempts"][-1]["heartbeat_ack"] and event["verified"])
+
+    def test_heartbeat_timeout_during_odometry_recollects_map_samples(self):
+        rc, event, calls, pulses = self.heartbeat_trial("odometry")
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertEqual([p[2] for p in pulses], [1., .2])
+        self.assertEqual(calls[pulses[0][0]+1:pulses[1][0]], ["status"])
+        self.assertGreaterEqual(calls[pulses[1][0]+1:].count("RobotStatus/GetRobotStatus"), 4)
+        self.assertTrue(event["verified"])
+
+    def test_heartbeat_recovery_never_moves_on_failure(self):
+        for failure, count in (("lost", 1), ("rejected", 1), ("persistent", 3), ("expired", 1)):
+            with self.subTest(failure=failure):
+                self.rig = TripRig(self.pick)
+                self.connect.return_value = self.rig
+                with TemporaryDirectory() as logs, patch.object(self, "directory", Path(logs)):
+                    rc, event, calls, pulses = self.heartbeat_trial(failure)
+                self.assertEqual(rc, 1)
+                self.assertFalse(event["verified"])
+                self.assertEqual(len(pulses), count)
+                self.assertFalse(any(v or w for v, w in self.rig.commands[pulses[0][1]:]))
+                self.assertEqual(self.rig.calls.count("sdk_mode"), 2)
+
+    def test_heartbeat_timeout_while_driving_is_not_retried(self):
+        r = self.rig
+        r.height = .50
+        self.pick.grips["left"] = .52
+        send = r._request_once
+        failures = []
+
+        def request(path, body, *, timeout_s):
+            if path == "control/heartbeat" and r.mode == 2 and r.commands and any(r.commands[-1]):
+                failures.append(len(r.commands))
+                raise TimeoutError("heartbeat")
+            return send(path, body, timeout_s=timeout_s)
+
+        with patch.object(r, "_request_once", request):
+            self.assertEqual(self.cli("carry", "--execute"), 1)
+        index, = failures
+        self.assertFalse(any(v or w for v, w in r.commands[index:]))
+        self.assertNotIn("recoveries", self.log()["steps"][0])
+        self.assertIsNone(r._token)
+
     def test_watchdog_recovers_one_missing_confirmation_zero(self):
         result, drive, expired = self.watchdog_trial(failure="first_zero")
         self.assertEqual(result, 0, self.output.getvalue())
