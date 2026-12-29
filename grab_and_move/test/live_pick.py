@@ -28,8 +28,8 @@ from grab_and_move.test.pick_console import (
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
 RIGHT_TABLE_REFS = ("right_table_regrasp_reference", "right_table_regrasp_closed_reference", "right_table_lift_reference")
-RIGHT_NEAR_REFS = ("right_table_above_reference", "right_table_place_reference",
-                   "right_table_release_reference", "right_table_retreat_reference")
+RIGHT_STAGING_REFS = ("right_table_above_reference", "right_table_place_reference",
+                      "right_table_release_reference", "right_table_retreat_reference")
 PLACE_RECEIVE_REFS = ("place_receive_pregrasp_reference", "place_receive_closed_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
@@ -148,9 +148,9 @@ def _position_data(directory, common, position):
     if tray_side(position) == "left":
         allowed.update(TABLE_REFS)
     else:
-        allowed.update(("tray_lift_reference", *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
+        allowed.update(("tray_lift_reference", *RIGHT_STAGING_REFS, *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
-        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference", *RIGHT_NEAR_REFS))
+        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference"))
     if position == "right_far":
         allowed.update(("pick_handoff_reference", "place_handoff_reference"))
         allowed.update(("place_mouth_reference", "place_mouth_above_reference", "place_mouth_retreat_reference"))
@@ -159,31 +159,20 @@ def _position_data(directory, common, position):
 
 
 def position_calibration(directory, common, position):
-    """右近使用实测，右远仅在水平重抓前使用左远镜像。"""
+    """右侧按原瓶位读取斜抓至撤离的示范，水平重抓起使用公共参考。"""
     arm = tray_side(position)
-    raw = _position_data(directory, common, position)
-    source = "left_far" if position == "right_far" else position
-    refs = raw if source == position else _position_data(directory, common, source)
-    source_arm = tray_side(source)
+    refs = _position_data(directory, common, position)
     other_prefix = "right_" if arm == "left" else "left_"
     cal = {k: v for k, v in common.items() if not k.startswith(other_prefix)}
     cal["position"] = position
-    if arm == "left":
-        load_references(cal, refs, TABLE_REFS)
-    elif position == "right_near":
-        load_references(cal, refs, RIGHT_NEAR_REFS)
-    else:
-        for key in ("table_above_reference", "table_place_reference"):
-            if "left_"+key in common:
-                cal["right_"+key] = asdict(EndPose(**common["left_"+key]).mirrored())
-    bounds = raw.get("grip_range_rad", {})
+    load_references(cal, refs, TABLE_REFS if arm == "left" else RIGHT_STAGING_REFS)
+    bounds = refs.get("grip_range_rad", {})
     require(isinstance(bounds, dict) and bounds.keys() <= set(SIDES), "瓶位开度区间格式错误")
     cal["grip_range_rad"] = {**common.get("grip_range_rad", {}),
                              **{key: value for key, value in bounds.items() if value is not None}}
 
     def tray_pose(ref):
-        pose = _reference_pose(ref, source_arm+"_zero", common["lift_m"], source)
-        return asdict(pose.mirrored() if source_arm != arm else pose)
+        return asdict(_reference_pose(ref, arm+"_zero", common["lift_m"], position))
 
     for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference"):
         if refs.get(key) is not None:
@@ -194,8 +183,7 @@ def position_calibration(directory, common, position):
         require(arm+"_tray_pregrasp_reference" in cal, "补充张爪示范需保留原始参考")
         cal[arm+"_tray_pregrasp_alternatives"] = [tray_pose(ref) for ref in alternatives]
     check_calibration(cal)
-    note = "（水平重抓前使用左远镜像，未经真机标定）" if position == "right_far" else ""
-    print(f"已选择 {position}，首抓臂 {arm}，参考 {directory / (source+'.json')}{note}", flush=True)
+    print(f"已选择 {position}，首抓臂 {arm}，参考 {directory / (position+'.json')}", flush=True)
     return cal
 
 

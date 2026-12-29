@@ -135,9 +135,11 @@ held = pick_bottle(devices, "blue", console=console,
 
 瓶位文件的 `position` 要与文件名去掉 `.json` 后一致。核实标定后，将 `calibration_id` 填为 `common.json` 的 `id`。未标定时保留 `null`。所需文件缺失、编号或瓶位不匹配、参考坐标系错误时，程序在开爪前中止。
 
-右近直接读取 `right_near.json` 的七组 `right_zero` 实测位姿。托盘斜抓使用张爪和闭爪参考，第一次抬升使用 `tray_lift_reference`。暂放上方与下降分别参考 `right_table_above_reference` 和 `right_table_place_reference`。撤离时用 `right_table_release_reference` 和 `right_table_retreat_reference` 表示松爪后起点与撤离终点。松爪前后的观测分开保存。
+右近和右远分别读取 `right_near.json` 和 `right_far.json` 中各自的七组 `right_zero` 实测位姿。托盘斜抓使用张爪和闭爪参考，第一次抬升使用 `tray_lift_reference`。暂放上方与下降分别参考 `right_table_above_reference` 和 `right_table_place_reference`。撤离时用 `right_table_release_reference` 和 `right_table_retreat_reference` 表示松爪后起点与撤离终点。松爪前后的观测分开保存。
 
-右远在水平重抓前仍使用 `left_far.json` 的托盘参考和公共左侧暂放参考，镜像到 `right_zero` 时 Y、Roll、Yaw 取反，X、Z、Pitch 保持。镜像参考未经真机标定。两处均保留各自的夹持开度范围，旧交接和瓶口示范不参与规划。
+右远示范取自绿瓶抓取日志。第 7、9、11、13、15 帧执行后的实测值分别记录斜抓到位、抬升、暂放上方、落桌和撤离。第 9、15 帧执行前的当前位姿分别记录闭爪和松爪。斜抓到位的末端 Z 为 26.28 mm，低于闭爪后观测的 30.65 mm。规划仍以闭爪参考计算高度下限，不能照搬张爪示范的高度。
+
+两处均保留各自的夹持开度范围，旧交接和瓶口示范不参与规划。
 
 从水平重抓到位开始，右近和右远共用 `common.json` 的 `right_table_regrasp_reference`、`right_table_regrasp_closed_reference`、`right_table_lift_reference`。三者来自右近实测，分别对应张爪到位、闭爪和抬升。第 9 步参考前两组，第 11 步参考后两组。放瓶时也从同一标定读取对应参考。
 
@@ -145,7 +147,7 @@ held = pick_bottle(devices, "blue", console=console,
 
 - `tray_pregrasp_reference` 记录张爪抓取前的示范。左近瓶位在示范后继续下降时曾压到盘沿，程序对该瓶位保守地限制继续下降。可选的 `lift_m` 与公共标定最多相差 5 mm。该示范中的关节角、开度和时间保存在配置文件中，规划请求只取末端位姿。
 - `tray_pregrasp_alternatives` 可选，按与原始张爪参考相同的格式列出同一瓶位的其他示范。GPT 在托盘斜抓时收到各组完整位姿，分别参考。补充示范不参与计算高度下限。
-- `tray_grasp_reference` 用于左爪时须采用实测临界闭爪位姿。右近取斜抓闭爪后、抬升前的观测值，用于保守限高，未测定碰撞临界高度。
+- `tray_grasp_reference` 用于左爪时须采用实测临界闭爪位姿。右近和右远取斜抓闭爪后、抬升前的观测值，用于保守限高，未测定碰撞临界高度。
 
 右远瓶位（`right_far`）第 2 步的每轮规划都会提醒 GPT 前排蓝瓶曾被压到。低位起步时先抬高，保持净空越过前排，再斜向下接近。俯角增大时指尖可能随之下降。此提示按瓶位启用，不依赖目标颜色，也不提供本地碰撞检测。
 

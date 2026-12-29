@@ -634,33 +634,29 @@ class LivePickTest(TestCase):
                 self.assertEqual(cal["position"], slot)
                 self.assertEqual(cal["id"], common["id"])
 
-    def test_right_near_measured_far_mirrored_until_shared_regrasp(self):
+    def test_right_refs_are_slot_specific_through_retreat_then_shared(self):
         directory = DEFAULT_CALIBRATION_DIR
         common = load_calibration(directory / "common.json")
-        near = position_calibration(directory, common, "right_near")
-        far = position_calibration(directory, common, "right_far")
-        left = position_calibration(directory, common, "left_far")
-        raw = json.loads((directory / "right_near.json").read_text())
         shared = json.loads((directory / "common.json").read_text())
-        for cal in (near, far):
+        left = position_calibration(directory, common, "left_far")
+        for slot in ("right_near", "right_far"):
+            cal = position_calibration(directory, common, slot)
+            raw = json.loads((directory / (slot+".json")).read_text())
             self.assertFalse(any(k.startswith("left_") or "handoff" in k for k in cal))
+            for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
+                        "right_table_above_reference", "right_table_place_reference",
+                        "right_table_release_reference", "right_table_retreat_reference"):
+                ref = cal[key if key.startswith("right_") else "right_"+key]
+                self.assertEqual(ref["frame"], "right_zero")
+                self.assertEqual(ref["position_m"], tuple(raw[key]["position_m"]))
+                self.assertEqual(ref["rpy_deg"], tuple(raw[key]["rpy_deg"]))
             for key in ("right_table_regrasp_reference", "right_table_regrasp_closed_reference",
                         "right_table_lift_reference"):
+                self.assertNotIn(key, raw)
+                self.assertNotIn(key, left)
                 self.assertEqual(cal[key]["frame"], "right_zero")
                 self.assertEqual(cal[key]["position_m"], tuple(shared[key]["position_m"]))
                 self.assertEqual(cal[key]["rpy_deg"], tuple(shared[key]["rpy_deg"]))
-                self.assertNotIn(key, left)
-        for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
-                    "right_table_above_reference", "right_table_place_reference",
-                    "right_table_release_reference", "right_table_retreat_reference"):
-            ref = near[key if key.startswith("right_") else "right_"+key]
-            self.assertEqual(ref["frame"], "right_zero")
-            self.assertEqual(ref["position_m"], tuple(raw[key]["position_m"]))
-            self.assertEqual(ref["rpy_deg"], tuple(raw[key]["rpy_deg"]))
-        for key in ("tray_grasp_reference", "table_above_reference", "table_place_reference"):
-            self.assertEqual(far["right_"+key], asdict(EndPose(**left["left_"+key]).mirrored()))
-        self.assertNotIn("right_table_retreat_reference", far)
-        self.assertNotIn("right_tray_lift_reference", far)
 
     def test_right_measured_references_in_planning_requests(self):
         directory = DEFAULT_CALIBRATION_DIR
@@ -675,29 +671,33 @@ class LivePickTest(TestCase):
                         for i in (2, 4, 5, 6, 8, 9, 11)}
             data = {i: unpack(req) for i, req in requests.items()}
             for i, req in requests.items():
-                self.assertEqual("镜像" in req["messages"][0]["content"], slot == "right_far" and i < 9)
+                self.assertNotIn("镜像", req["messages"][0]["content"])
                 self.assertEqual("right_table_regrasp" in data[i], i == 9)
                 self.assertEqual("right_table_lift" in data[i], i == 11)
             self.assertEqual(data[9]["right_table_regrasp"]["closed_reference"],
                              data[11]["right_table_lift"]["closed_reference"])
             self.assertEqual(data[9]["right_table_regrasp"]["reference_endpoint"]["rpy_deg"],
                              list(common["right_table_regrasp_reference"]["rpy_deg"]))
-            if slot == "right_near":
-                self.assertEqual(data[2]["tray_height_limits"], sample.tray_height_limits("right"))
-                for i, group, field, key in (
-                    (2, "tray_pregrasp", "reference_endpoint", "tray_pregrasp"),
-                    (2, "right_tray_grasp", "reference_endpoint", "tray_grasp"),
-                    (4, "right_tray_lift", "reference_endpoint", "tray_lift"),
-                    (5, "right_table_above", "reference_endpoint", "table_above"),
-                    (6, "right_table_place", "reference_endpoint", "table_place"),
-                    (8, "right_table_retreat", "released_reference", "table_release"),
-                    (8, "right_table_retreat", "reference_endpoint", "table_retreat"),
-                ):
-                    self.assertEqual(data[i][group][field]["position_m"], list(cal["right_"+key+"_reference"]["position_m"]))
-            else:
-                self.assertNotIn("right_tray_lift", data[4])
-                self.assertNotIn("right_table_place", data[6])
-                self.assertNotIn("right_table_retreat", data[8])
+            self.assertEqual(data[2]["tray_height_limits"], sample.tray_height_limits("right"))
+            for i, group, field, key in (
+                (2, "tray_pregrasp", "reference_endpoint", "tray_pregrasp"),
+                (2, "right_tray_grasp", "reference_endpoint", "tray_grasp"),
+                (4, "right_tray_lift", "reference_endpoint", "tray_lift"),
+                (5, "right_table_above", "reference_endpoint", "table_above"),
+                (6, "right_table_place", "reference_endpoint", "table_place"),
+                (8, "right_table_retreat", "released_reference", "table_release"),
+                (8, "right_table_retreat", "reference_endpoint", "table_retreat"),
+            ):
+                expected = cal["right_"+key+"_reference"]
+                self.assertEqual(data[i][group][field]["position_m"], list(expected["position_m"]))
+                self.assertEqual(data[i][group][field]["rpy_deg"], list(expected["rpy_deg"]))
+
+            if slot == "right_far":
+                self.assertIn("先抬高", requests[2]["messages"][0]["content"])
+                self.assertIn("禁止照搬示范高度", requests[2]["messages"][0]["content"])
+                self.assertAlmostEqual(data[2]["tray_height_limits"]["min_endpoint_z_m"], .030649911556628)
+                pregrasp = data[2]["tray_pregrasp"]["reference_endpoint"]
+                self.assertLess(pregrasp["position_m"][2], data[2]["tray_height_limits"]["min_endpoint_z_m"])
 
     def test_first_identification_selects_slot_and_keeps_it_after_moving(self):
         directory = self.position_directory()
@@ -716,9 +716,6 @@ class LivePickTest(TestCase):
                     self.assertEqual(requests[0]["target_color"], color)
                     self.assertNotIn("calibration", requests[0])
                     self.assertEqual(requests[1]["arm"], self.side)
-                    if slot == "right_far":
-                        x, y, z = refs["left_"+self.row]["position_m"]
-                        ref = dict(ref, position_m=[x, -y, z])
                     self.assertEqual(requests[1][self.side+"_tray_grasp"]["reference_endpoint"], ref)
                     for data in requests[1:]:
                         self.assertEqual(data["initial_detection"]["position"], slot)
@@ -791,7 +788,7 @@ class LivePickTest(TestCase):
                 self.http = Console()
                 self.side, self.row = slot.split("_")
                 config = dict(position=slot, calibration_id="test")
-                if slot == "right_near":
+                if self.side == "right":
                     config["right_table_place_reference"] = dict(frame="right_zero", position_m=[.26, -.1, .02],
                                                                   rpy_deg=[0., 0., -90.])
                 (directory/(slot+".json")).write_text(json.dumps(config))

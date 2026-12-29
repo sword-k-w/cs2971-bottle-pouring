@@ -417,17 +417,15 @@ def build_request(model: str, detection: BottleDetection, index: int, sample: Sn
     label = "左" if arm == "left" else "右"
     lateral = "+Y" if arm == "left" else "-Y"
     after_regrasp = any(step.action == "regrasp" for step in tasks[:index])
-    if detection.position == "right_far" and task.action != "regrasp" and not after_regrasp:
-        instruction += "\n右远在水平重抓前使用左远镜像参考，未经实机验证，必须结合当前四图核实净空。"
     if task.action == "lift" and not after_regrasp and tray_lift_ref:
         data[arm+"_tray_lift"] = dict(reference_endpoint=tray_lift_ref, reference_lift_m=calibration["lift_m"])
         instruction += f"""
 {arm}_tray_lift 是托盘斜抓后抬升的实测终点，仅供参考。保持本次 subtask_start 的 XY 和姿态，
 从本次闭爪高度累计竖直抬升 10 cm，只规划剩余行程。"""
-    if task.action == "lower" and place_ref and detection.position == "right_near":
+    if task.action == "lower" and place_ref and arm == "right":
         data["right_table_place"] = dict(reference_endpoint=place_ref, reference_lift_m=calibration["lift_m"])
         instruction += """
-right_table_place 是右近瓶下降后、松爪前的观测。保持本次暂放点 XY 和姿态，依据最新四图判断桌面支撑，
+right_table_place 是当前右侧瓶位下降后、松爪前的观测。保持本次暂放点 XY 和姿态，依据最新四图判断桌面支撑，
 不要为达到参考高度继续下压。"""
     if task.action == "retreat" and (release_ref or retreat_ref):
         data[arm+"_table_retreat"] = dict(released_reference=release_ref, reference_endpoint=retreat_ref,
@@ -469,6 +467,8 @@ tray_pregrasp.alternative_endpoints 是同一瓶位的其他张爪示范。各�
 末端 position_m[2] 不得低于 min_endpoint_z_m。按目标姿态旋转 tcp_offset_m 后计算的指垫中心 Z 不得低于 min_pinch_z_m。
 为实测误差向上留余量。接近示范高度时优先保持高度水平对齐，不能为了再靠近瓶子继续下探或增大俯角压低夹爪。
 左近瓶位曾因下探压到盘沿，两侧都要检查盘沿净空。张爪示范用于限制下降，不代表已测出碰撞临界高度。"""
+        if pregrasp and pregrasp["position_m"][2] < limits["min_endpoint_z_m"]:
+            instruction += "\n张爪示范的末端 Z 低于本轮下限。只参考接近方向与水平位置，禁止照搬示范高度，始终遵守两个下限。"
     if task.action == "stage":
         if above_ref:
             data[arm+"_table_above"] = dict(reference_endpoint=above_ref, reference_lift_m=calibration["lift_m"])
@@ -507,7 +507,7 @@ previous_target 仅记录上次执行成功的目标。根据最新四图、实�
         z = limits["min_endpoint_z_m"]
         data[arm+"_tray_grasp"] = dict(reference_endpoint=ref, reference_lift_m=calibration["lift_m"],
                                        min_endpoint_z_m=z)
-        description = ("闭爪实测位姿，用于保守限高，未测定碰撞临界高度" if detection.position == "right_near"
+        description = ("闭爪实测位姿，用于保守限高，未测定碰撞临界高度" if arm == "right"
                        else "临界闭爪位姿，再低闭合会碰到托盘边缘")
         instruction += f"""
 {arm}_tray_grasp.reference_endpoint 是{label}爪在托盘内斜抓时的{description}。
