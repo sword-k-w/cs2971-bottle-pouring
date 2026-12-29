@@ -95,7 +95,7 @@ class RoundTripPolicyTests(TestCase):
         self.assertEqual(report["attempts"], 8)
         self.assertEqual(report["issue"], "goal_unreached")
         expected = [("read",)]
-        for angle in range(36, 44):
+        for angle in range(20, 28):
             expected.extend([("tilt", angle, angle / 3), ("wait", .5), ("return",), ("wait", 2), ("read",)])
         self.assertEqual(actions, expected)
 
@@ -103,7 +103,7 @@ class RoundTripPolicyTests(TestCase):
         error = VolumeReading("error", reason="read_timeout")
         actions, report = self.compare([HIDDEN, EMPTY, 5, 5, 4.9, 5.05, 33, error, 39, 40])
         self.assertTrue(report["success"])
-        self.assertEqual([a[1] for a in actions if a[0] == "tilt"], [36, 37, 39, 40, 41, 38, 37])
+        self.assertEqual([a[1] for a in actions if a[0] == "tilt"], [20, 21, 23, 24, 25, 22, 21])
         self.assertEqual([a[1] for a in actions if a[0] == "wait" and a[1] < 2],
                          [.5, .5, .8, .8, .8, .4, .2])
 

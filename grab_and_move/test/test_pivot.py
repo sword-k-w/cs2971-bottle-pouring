@@ -118,7 +118,8 @@ class PivotTests(TestCase):
         self.assertAlmostEqual(np.rad2deg(samples[-1, 5]), J6_POUR_TILT_DEG + 5.)
 
     def test_j6_prediction_checks_sweep_clearance_and_start_tilt(self):
-        rim = J6_RIM+[0., 0., .07]
+        # Place the simulated rim 10 mm below the lip at the predicted onset.
+        rim = BOTTLE.lip_geometry(J6_END, ARM.tcp)[0] - [0., 0., .010]
         BOTTLE.check_gap(*BOTTLE.geometry(POSE, ARM.tcp), rim)
         self.assertIn("净空不足", preview_j6(ARM, BOTTLE, np.rad2deg(Q).tolist(), rim).problem)
         with self.assertRaisesRegex(RobotError, "已达到预计出液角"):
@@ -129,10 +130,11 @@ class PivotTests(TestCase):
         preview = preview_j6(ARM, BOTTLE, joints, J6_RIM)
         result = ApproachResult(POSE, BOTTLE.angle(POSE), 0, preview, tuple(J6_RIM.tolist()), joints, BOTTLE)
         samples = []
+        blocked = J6_POUR_TILT_DEG + 5.
 
         def check_sample(q):
             samples.append(q.copy())
-            if abs(np.rad2deg(q[5]) - 70.) < 1e-6:
+            if abs(np.rad2deg(q[5]) - blocked) < 1e-6:
                 raise RobotError("模拟机身净空不足")
 
         with patch.object(ArmModel, "check_joints", side_effect=check_sample):
@@ -140,9 +142,10 @@ class PivotTests(TestCase):
         self.assertIs(checked.preview, preview)
         self.assertIsNone(result.sweep)
         self.assertIn("机身净空不足", checked.sweep.obstruction)
-        self.assertAlmostEqual(checked.sweep.end_j6_deg, 69.5)
+        self.assertAlmostEqual(checked.sweep.end_j6_deg, blocked - .5)
         np.testing.assert_allclose(np.array(samples)[:, :5], np.tile(Q[:5], (len(samples), 1)))
-        np.testing.assert_allclose(np.rad2deg(np.array(samples)[:, 5]), np.arange(65.5, 70.1, .5))
+        np.testing.assert_allclose(np.rad2deg(np.array(samples)[:, 5]),
+                                   np.arange(J6_POUR_TILT_DEG + .5, blocked + .1, .5))
 
     def test_j6_setup_cannot_command_the_pour_itself(self):
         joints = [0., 125., -73., -52., 0., J6_POUR_TILT_DEG - 1.5]
