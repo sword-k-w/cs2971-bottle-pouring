@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from math import isfinite
 from pathlib import Path
@@ -140,7 +140,7 @@ class LiveConfig:
 
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
               scenario: Scenario, expected_position: str | None = None,
-              manual_pour: bool = False) -> LiveBindings:
+              manual_pour: bool = False) -> tuple[LiveBindings, AdapterLimits]:
     module = config.site_module
     if not module:
         raise ValueError("Missing site_module")
@@ -148,9 +148,18 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
     if hasattr(site, "build_pulses"):
         if hasattr(site, "build_bindings"):
             raise ValueError("Choose either build_pulses or build_bindings")
+        from grab_and_move.console_feedback import MAX_READING_AGE_S
+
         from .x1_site import build_visual_bindings
-        return build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
-                                     expected_position=expected_position, manual_pour=manual_pour)
+        hooks = build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
+                                      expected_position=expected_position, manual_pour=manual_pour)
+        # The SDK polls several services in sequence. Match the visual driver's
+        # per-reading freshness policy instead of requiring simultaneous replies.
+        age = config.adapter.max_age_s
+        max_age = MAX_READING_AGE_S if age is None else min(age, MAX_READING_AGE_S)
+        adapter = replace(config.adapter, sync_warning_only=True, max_age_s=max_age)
+        progress(f"SDK 反馈逐项检查时效 ≤{max_age:g}s，采样跨度超限仅告警")
+        return hooks, adapter
     if manual_pour:
         raise ValueError("--manual-pour requires a visual site with build_pulses")
     if expected_position is not None:
@@ -158,7 +167,7 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
     bindings = site.build_bindings(task, progress)
     if not isinstance(bindings, LiveBindings):
         raise TypeError("Expected build_bindings() to return LiveBindings")
-    return bindings
+    return bindings, config.adapter
 
 
 def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment",
@@ -166,8 +175,8 @@ def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "expe
     """Load trusted factories without constructing any devices or clients."""
     from pouring.integration import AdaptivePourConfig
 
-    hooks = _bindings(config, task, print, scenario=scenario, expected_position=expected_position,
-                      manual_pour=manual_pour)
+    hooks, _ = _bindings(config, task, print, scenario=scenario, expected_position=expected_position,
+                         manual_pour=manual_pour)
     if hooks.pour_factory:
         settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
                                       retry_read_errors=False)
@@ -214,11 +223,11 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
             log.progress(message)
 
     try:
-        hooks = _bindings(config, task, site_progress, scenario=scenario,
-                          expected_position=expected_position, manual_pour=manual_pour)
+        hooks, adapter = _bindings(config, task, site_progress, scenario=scenario,
+                                   expected_position=expected_position, manual_pour=manual_pour)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
-            pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=config.adapter,
+            pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=adapter,
             supervision_limits=config.supervision,
             policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
             config=config.runtime, manual_pour=manual_pour,

@@ -197,7 +197,35 @@ class LiveRunnerTests(unittest.TestCase):
                 patch("controller.run.HttpVolumeReader", side_effect=AssertionError("phone client")):
             self.assertEqual(self.invoke("--manual-pour", "--check-bindings"), 0)
         self.assertTrue(assemble.call_args.kwargs["manual_pour"])
+        self.assertIn("采样跨度超限仅告警", self.stdout.getvalue())
         self.sdk.assert_not_called()
+
+    def test_visual_fresh_sequential_reads_do_not_interrupt_grasp(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        self.connection.round_data["odom"]["received"] = 100.614  # start at 99.980
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings):
+            self.assertEqual(self.invoke("--scenario", "test"), 0, self.stdout.getvalue())
+        samples = [r for r in self.rows() if r["kind"] == "sample"]
+        self.assertIn("sample span 0.634s exceeds 0.5s tolerance", samples[0]["warnings"])
+        self.assertFalse(samples[0]["rejections"])
+        self.assertTrue(self.rows()[-1]["success"])
+
+    def test_visual_rejects_stale_status_even_with_fresh_joints(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        self.connection.round_data["start"].update(start=98.98, received=98.99)
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings):
+            self.assertEqual(self.invoke("--scenario", "test"), 1)
+        self.assertNotIn("acquire", self.connection.calls)
+        self.assertIn("stale_sample", self.rows()[-1]["runtime_error"])
+
+    def test_visual_skew_cannot_hide_emergency_stop(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        self.connection.round_data["odom"]["received"] = 100.614
+        self.connection.round_data["start"]["msg"]["safety"]["emergency_stop_active"] = True
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings):
+            self.assertEqual(self.invoke("--scenario", "test"), 1)
+        self.assertNotIn("acquire", self.connection.calls)
+        self.assertEqual(self.rows()[-2]["feedback"]["health"], "FAULT")
 
     def test_custom_site_cannot_silently_run_automatic_pour(self):
         self.assertEqual(self.invoke("--manual-pour"), 1)

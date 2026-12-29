@@ -108,6 +108,8 @@ python -m unittest controller.tests.test_round_trip
 | `supervision` | 心跳、租约、后台采样和通信时限，见 [SupervisionLimits](../robot/supervision.py) |
 | `adapter` | 关节和夹爪范围、测量容差与已知良性告警，见 [AdapterLimits](../robot/x1_offline.py) |
 
+共享视觉往返（`build_pulses`，含手动试倒）按每条 SDK 读数的主机接收时间检查时效，沿用抓瓶模块的 2 秒上限。若 `adapter.max_age_s` 更短则沿用更短值。SDK 顺序读取多个设备，整组接收时间跨度超过 `adapter.sync_tolerance_s` 时只记录告警。反馈过期、急停、设备故障和持瓶丢失仍会中止任务。自定义 `build_bindings` 和独立设备工具默认保留原有同步检查。
+
 ## 3. 现场模块接口
 
 往返任务可直接提供下节的 `build_pulses(task)`。自定义整套流程时，现场模块导出 `build_bindings(task, progress)`，每轮创建一次。以下是调用约定，函数名应替换为现场实现。该函数只负责装配，设备连接及控制权由总控管理。业务模块在任务执行阶段才调用 `progress("...")` 上报进度。
