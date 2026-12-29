@@ -23,7 +23,7 @@ from grab_and_move.test import live_compare, live_pick, live_round_trip as trip
 from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.pick_gpt import POSITION_SIDES
 from grab_and_move.test.route_recovery import manual_drive_position, read_drive_checkpoint
-from grab_and_move.test.pick_console import (PickHTTP, SITE_WARNINGS, check_calibration, check_resume,
+from grab_and_move.test.pick_console import (PickHTTP, SIDES, SITE_WARNINGS, check_calibration, check_resume,
                                              opening, stationary)
 from grab_and_move.tools import RUNS
 from robot.errors import RobotError, TransientReadError
@@ -105,10 +105,18 @@ class TripConsole(ChassisConsole):
         finally:
             self._checking_stop = False
 
-    def start_carry(self, bottle=None):
+    def start_carry(self, bottle=None, *, detect_arm=False):
         if bottle is not None:
             self.arm = bottle.arm
-        status = self.ready(required=("health", self.arm+"_grip"))
+        if detect_arm:
+            # 回程只在启动时判侧，后续不能在夹持丢失时切换到另一爪。
+            status = self.ready(required=("health", "left_grip", "right_grip"))
+            candidates = [side for side in SIDES if holding_opening(opening(status, side), side, status)]
+            if len(candidates) != 1:
+                raise RobotError("无法唯一判断回程持瓶侧，请核实双爪开度及夹持状态")
+            self.arm = candidates[0]
+        else:
+            status = self.ready(required=("health", self.arm+"_grip"))
         baseline = opening(status, self.arm) if bottle is None else bottle.opening_rad
         if not holding_opening(baseline, self.arm, status):
             raise RobotError(f"{self.arm} 爪开度 {baseline} 不满足持瓶移动条件")
@@ -265,7 +273,10 @@ def run(args):
         steps = trip.OUTBOUND[1:]
         labels = [f"复核 {args.color} 移动准备断点"] + [name for _, name in steps]
     print(route.map_name, "sdk", " → ".join(labels))
-    print("回程空爪" if args.empty else "原侧夹爪持瓶移动", flush=True)
+    if args.direction == "return" and not args.empty and args.arm is None:
+        print("回程启动时根据双爪开度判断持瓶侧。", flush=True)
+    else:
+        print("回程空爪" if args.empty else "原侧夹爪持瓶移动", flush=True)
     drive_resume = None
     if args.resume_drive:
         console = TripConsole(args.server)
@@ -282,7 +293,8 @@ def run(args):
     if not drive_resume:
         console = TripConsole(args.server)
         server = f"{console.host}:50051"
-    console.arm = args.arm
+    if args.arm is not None:
+        console.arm = args.arm
     held = None if args.empty else console.arm
     resume = None
     if args.resume_prepared:
@@ -307,7 +319,8 @@ def run(args):
         start_pose = check_carry_pose(console, for_drive=True)
     else:
         if not args.empty:
-            console.start_carry()
+            console.start_carry(detect_arm=args.arm is None)
+            held = console.arm
         trip.check_pose(console, held=held, for_drive=args.check)
     if drive_resume:
         precheck = dict(start=monotonic(), samples=[])
@@ -392,7 +405,7 @@ def main(argv=None):
     parser.add_argument("direction", nargs="?", choices=("outbound", "carry", "return"), help="仅启动定位时可省略")
     parser.add_argument("--server", help="机器人 HOST、HOST:50051 或 HOST:8088，底盘 SDK 固定使用 50051")
     parser.add_argument("--backend", choices=("sdk",), help="底盘固定通过 SDK 执行")
-    parser.add_argument("--arm", choices=("left", "right"), help="carry / return 的持瓶侧，默认 left")
+    parser.add_argument("--arm", choices=("left", "right"), help="指定持瓶侧，carry 默认 left，return 默认按双爪开度判断")
     parser.add_argument("--position", choices=POSITION_SIDES, help="去程抓取前核对指定原瓶位")
     parser.add_argument("--color", choices=get_args(Color), help="去程抓取颜色")
     parser.add_argument("--resume-carry", type=Path, help="去程从原侧夹爪已抬升、水平移瓶尚未完成的记录续跑")
@@ -432,7 +445,8 @@ def main(argv=None):
         parser.error("--position 仅用于 outbound，carry 和 return 请用 --arm 指定持瓶侧")
     if args.direction == "outbound" and args.arm:
         parser.error("outbound 按识别瓶位选择手臂，请用 --position 核对原瓶位")
-    args.arm = args.arm or "left"
+    if args.direction != "return":
+        args.arm = args.arm or "left"
     if args.direction == "outbound":
         if args.empty or not args.color:
             parser.error("去程必须指定 --color，不能使用 --empty")
