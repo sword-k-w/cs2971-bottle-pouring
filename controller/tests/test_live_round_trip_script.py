@@ -99,6 +99,21 @@ class LiveRoundTripScriptTests(TestCase):
             with self.subTest(target=target):
                 self.assertEqual(self.run_script(POSITION="left_far", TARGET_ML=target).returncode, 2)
 
+    def test_operator_volume_only_changes_third_step(self):
+        args = ("--position", "right_far", "--target-ml", "32.5")
+        preview = self.run_controller(*args, "--manual-volume", VOLUME_URL="http://phone/read")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        commands = [shlex.split(line) for line in preview.stdout.splitlines() if " -m " in line]
+        self.assertEqual(len(commands), 5)
+        self.assertIn("pouring.live_cli", commands[2])
+        self.assertIn("--manual-volume", commands[2])
+        self.assertEqual(commands[2][commands[2].index("--onset-mode") + 1], "volume")
+        self.assertNotIn("volume-url", preview.stdout)
+        self.assertNotIn("phone", preview.stdout)
+        self.assertNotIn("DONE", preview.stdout)
+        self.assertEqual(self.run_controller(*args, "--manual-volume", "--manual-pour").returncode, 2)
+        self.assertEqual(self.run_script("--manual-volume", "--manual-pour", POSITION="right_far").returncode, 2)
+
     def test_manual_preview_and_console_handoff_never_need_pour_environment(self):
         (self.root / "pouring/round_trip.args").unlink()
         args = ("--manual-pour", "--position", "right_far", "--target-ml", "40")

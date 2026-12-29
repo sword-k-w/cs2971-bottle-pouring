@@ -200,6 +200,43 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertIn("采样跨度超限仅告警", self.stdout.getvalue())
         self.sdk.assert_not_called()
 
+    def test_operator_volume_uses_current_total_and_logs_source_without_phone(self):
+        with patch("controller.run.HttpVolumeReader", side_effect=AssertionError("phone client")), \
+                patch("builtins.input", side_effect=["", "oops", "NaN", "-1", "inf", "28.5", "40"]) as prompt:
+            self.assertEqual(self.invoke("--manual-volume", "--check-bindings"), 0)
+            prompt.assert_not_called()
+            self.sdk.assert_not_called()
+            self.assertEqual(self.invoke("--manual-volume", "--scenario", "test"), 0, self.stdout.getvalue())
+        self.assertEqual(prompt.call_count, 7)
+        self.assertIn("当前总量", prompt.call_args.args[0])
+        rows = self.rows()
+        self.assertEqual(rows[0]["volume_source"], "operator")
+        readings = [r for r in rows if r["kind"] == "reading"]
+        self.assertEqual([r["volume_ml"] for r in readings], [28.5, 40])
+        self.assertTrue(all(r["volume_source"] == "operator" for r in readings))
+        self.assertEqual(rows[-1]["volume_source"], "operator")
+        self.assertTrue(rows[-1]["goal_reached"])
+        self.assertFalse(rows[-1]["manual_pour"])
+        self.assertEqual(rows[-1]["pour"]["attempts"], 2)
+
+    def test_operator_read_abort_skips_rereads_and_return(self):
+        with patch("builtins.input", return_value="ABORT") as prompt:
+            self.assertEqual(self.invoke("--manual-volume"), 1)
+        prompt.assert_called_once()
+        result = self.rows()[-1]
+        self.assertEqual(result["failed_at"], "POURING")
+        self.assertEqual(result["events"][-1]["state"], "ABORTED")
+        self.assertIsNone(result["reset"])
+        self.assertFalse(result["success"])
+        self.read.assert_not_called()
+
+    def test_manual_volume_conflicts_rejected_before_connecting(self):
+        for extra in (["--manual-pour"], ["--readings", "40"], ["--volume-url", "http://phone/read"],
+                      ["--read-timeout-s", "2"], ["--mode", "mock"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.invoke("--manual-volume", *extra)
+        self.sdk.assert_not_called()
+
     def test_visual_fresh_sequential_reads_do_not_interrupt_grasp(self):
         self.load.return_value = SimpleNamespace(build_pulses=Mock())
         self.connection.round_data["odom"]["received"] = 100.614  # start at 99.980

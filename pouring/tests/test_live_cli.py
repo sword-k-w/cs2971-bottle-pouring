@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from math import radians
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -59,7 +60,7 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(profiles[PourLevel.FINE].angle_deg, 24)
         self.assertEqual(profiles[PourLevel.COARSE].angle_deg, 26)
 
-    def run_interrupted_pour(self, *, stop_fails, arm="left"):
+    def fake_hardware(self, arm):
         robot = Mock()
         getattr(robot, arm + "_gripper").get_position.return_value.position = 0.2
         twist = robot.chassis.get_odometry.return_value.twist.twist
@@ -70,29 +71,72 @@ class LiveCliTests(unittest.TestCase):
         pourer.config.direction = 1 if arm == "left" else -1
         pourer.upright = (0.0,) * 6
         pourer.arm.get_joint_states.return_value.position = pourer.upright
+        return robot, pourer
+
+    def test_manual_volume_runs_probe_and_reread_after_move_confirmation(self):
+        robot, pourer = self.fake_hardware("left")
+        pourer.pour_pulse.side_effect = lambda profile: (0.,) * 5 + (radians(profile.angle_deg),)
+        pourer.return_upright.return_value = pourer.upright
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
+                patch("pouring.live_cli.connect_x2robot", return_value=robot), \
+                patch("pouring.live_cli.X2JointPourer", return_value=pourer), \
+                patch("pouring.live_cli.VolumeHttpClient", side_effect=AssertionError("phone client")), \
+                patch("builtins.input", side_effect=["MOVE", "0", "5.5", "5.5"]) as prompt:
+            output = Path(folder) / "result.json"
+            code = main(["--arm", "left", "--output", str(output), "pour", "--target-ml", "5.5",
+                         "--color", "blue", "--onset-mode", "volume", "--manual-volume",
+                         "--probe-hold", "0", "--probe-settle", "0"])
+            report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["success"])
+        self.assertEqual(report["measured_ml"], 5.5)
+        self.assertEqual(report["volume_source"], "operator")
+        self.assertEqual(prompt.call_count, 4)
+        pourer.pour_pulse.assert_called_once()
+        pourer.return_upright.assert_called_once()
+
+    def run_interrupted_pour(self, *, stop_fails, arm="left", manual_input=None):
+        robot, pourer = self.fake_hardware(arm)
         if stop_fails:
             pourer.hold.side_effect = OSError("hold disconnected")
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "result.json"
-            with patch("pouring.live_cli._confirm"), \
+            with patch("pouring.live_cli._confirm") as confirm, \
                     patch("pouring.live_cli.connect_x2robot", return_value=robot), \
                     patch("pouring.live_cli._api"), \
                     patch("pouring.live_cli.X2JointPourer", return_value=pourer) as factory, \
+                    patch("pouring.live_cli.VolumeHttpClient") as phone, \
+                    patch("builtins.input", side_effect=[manual_input]) as prompt, \
                     patch("pouring.live_cli.FlowHttpClient") as flow, redirect_stdout(io.StringIO()):
                 flow.return_value.reset.side_effect = KeyboardInterrupt()
+                source = (["--onset-mode", "volume", "--manual-volume"] if manual_input is not None
+                          else ["--flow-url", "http://flow/read", "--volume-url", "http://volume/read"])
                 status = main([
                     "--arm", arm, "--output", str(output), "pour", "--target-ml", "40",
-                    "--color", "blue", "--flow-url", "http://flow/read", "--volume-url", "http://volume/read",
+                    "--color", "blue", *source,
                 ])
+                confirm.assert_called_once_with("MOVE")
+                if manual_input is not None:
+                    phone.assert_not_called()
+                    prompt.assert_called_once()
             self.assertEqual(status, 1)
             config = factory.call_args.args[1]
             self.assertEqual((config.arm, config.direction), (arm, pourer.config.direction))
             report = json.loads(output.read_text(encoding="utf-8"))
             self.assertFalse(report["success"])
-            self.assertIn("KeyboardInterrupt", report["error"])
+            if manual_input is None:
+                self.assertIn("KeyboardInterrupt", report["error"])
+            else:
+                self.assertEqual(report["volume_source"], "operator")
+                self.assertIn("人工读数", report["error"])
             pourer.hold.assert_called_once()
             pourer.pour_pulse.assert_not_called()
             return report
+
+    def test_manual_volume_abort_during_baseline_never_sends_a_pulse(self):
+        for answer in ("ABORT", EOFError(), KeyboardInterrupt()):
+            with self.subTest(answer=answer):
+                self.run_interrupted_pour(stop_fails=False, manual_input=answer)
 
     def test_right_pour_defaults_to_negative_j6(self):
         self.run_interrupted_pour(stop_fails=False, arm="right")

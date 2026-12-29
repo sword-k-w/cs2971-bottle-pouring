@@ -56,7 +56,10 @@ COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip
 
 脚本依次执行抓瓶去程、视觉粗调、持瓶臂定量倾倒、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出并报告步骤与退出码。请勿同时运行多个入口。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。共享会话模式仍用 `--mode live`，两种模式的检查和日志差异见[真机总控说明](docs/live-controller.md#五步串行模式)。
 
-缺少手机液量读数时，两个模式都可以添加 [`--manual-pour`](docs/live-controller.md#手动试倒)。粗调后由操作者接管并手动试倒，回到粗调起点、停稳并释放网页控制权后输入 `DONE` 才会返程。
+没有手机时，共享和串行总控均可选择一种方式。
+
+- [`--manual-volume`](docs/live-controller.md#人工读数与自动倾倒) 保留自动倾倒。按终端提示输入量筒当前总量（mL），空筒填 `0`，支持小数。
+- [`--manual-pour`](docs/live-controller.md#手动试倒) 在粗调后交给操作者手动试倒。回到粗调起点、停稳并释放网页控制权后输入 `DONE` 才会返程。
 
 串行总控必填 `--color`、`--position` 和 `--target-ml`。可选 `--robot-ip` 和 `--volume-url` 分别覆盖脚本环境变量 `ROBOT_IP` 和 `VOLUME_URL`。直接运行 Bash 脚本时使用下表中的环境变量。
 

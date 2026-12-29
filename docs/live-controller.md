@@ -2,6 +2,28 @@
 
 `python -m controller.run` 默认使用模拟设备。真机联调可选 `--mode serial` 按组员的五条命令接力，或 `--mode live` 使用公共 `X1Runtime` 统一管理控制权。每次调用只执行一项任务。
 
+## 人工读数与自动倾倒
+
+在共享模式或串行模式中添加 `--manual-volume`，操作者负责读量筒，机器人继续按原策略试流、补倒、判断是否达标和返程。全程无需网页接管或手机液量服务。仍需配置抓瓶和粗调用的模型凭据。该选项与 `--manual-pour`、`--volume-url` 和 `--read-timeout-s` 互斥，无需加 `--interactive`。
+
+以下两条命令只检查装配或预览，不要求输入读数，也不启动机器人。请按现场修改颜色、原瓶位和目标量。
+
+```bash
+.venv/bin/python -B -m controller.run --mode live --manual-volume --scenario test \
+  --config controller/live.local.json --color red --position left_near --target-ml 40 --check-bindings
+
+.venv/bin/python -B -m controller.run --mode serial --manual-volume \
+  --color red --position left_near --target-ml 40
+```
+
+核实机器人地址、托盘起点、空爪、空筒、路径净空及急停值守后，选一个入口执行。共享模式去掉 `--check-bindings`，串行模式加 `--execute`。串行仍使用 `exp/.venv` 运行第三步，保留原有的 `MOVE` 确认和空瓶或封盖测试条件。也可在 `scripts/live-round-trip` 中使用同名选项。
+
+1. 粗调完成后，试流前先读空筒基线，确认量筒为空时输入 `0` 并回车。
+2. 每次提示时，观察液面并输入**当前总量**，单位为 mL。若上次为 5 mL、这次为 12.5 mL，输入 `12.5`。试流后可能连续两次要求读数，请每次按实际读数填写。输入无效时会重新提示，期间不会发起下一次倾倒。
+3. 输入 `ABORT`、关闭输入或按 Ctrl+C 会中止本轮，不自动返程或松爪。请现场核实停稳及持瓶状态。正常结束无需输入 `DONE`。
+
+共享模式等待输入时仍保留心跳、监督和日志。共享日志和串行倾倒结果用 `volume_source=operator` 标记人工读数。若另行配置了 `flow_url`，共享模式仍按原配置复核停流。
+
 ## 手动试倒
 
 共享总控和五步串行模式都支持 `--manual-pour`。该选项只替换自动倾倒，抓瓶、视觉粗调、持瓶返程和原位放瓶仍由原有模块执行。无需手机液量服务，仍需导出 `OPENAI_API_KEY` 和 `OPENAI_MODEL`。视觉步骤会发送相机图像并产生模型费用。`--target-ml` 仍为必填任务参数，手动试倒不会按这个值控制动作或判定达标。
@@ -227,7 +249,7 @@ python -m controller.run --mode live --config controller/live.local.json \
 - 明确未持物、曾确认持物后信号消失、开度越界或未能取得有效的开度反馈都会中止。持瓶记录本身不会把未知信号变成已确认。仅凭开度不能识别开度不变的滑脱，现场须持续监护。
 - 普通转运和 J6 脉冲按实际开度范围监测。粗调按 `live_pivot` 另检查开度与该次进入视觉监测时的偏差不超过 0.04 rad。同一交接时刻的 SDK 与控制台读数仍须一致。该设置不改变独立断点恢复和关节到位检查。
 
-每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。读数来自总控的同一个 HTTP 客户端。读数不可用时不自动发撤离动作，核实持瓶臂仍在粗调参考位后可按交互实验规则暂停。恢复后先补读，仍需加液才重新粗调并更新参考位。正式测试或未启用交互时保留原始读数错误并终止本轮。
+每轮新建 `FixedStartAnglePlanner`，与 `VolumeAngleSearcher` 共用探测及正式档位。试流计入总次数，正式脉冲与试流采用同一动作时长。默认从手机 HTTP 服务读数，选择 `--manual-volume` 时从终端读数。读数不可用时不自动发撤离动作，核实持瓶臂仍在粗调参考位后可按交互实验规则暂停。恢复后先补读，仍需加液才重新粗调并更新参考位。正式测试或未启用交互时保留原始读数错误并终止本轮。
 
 ### 在同一任务中保留原瓶位
 
