@@ -5,7 +5,7 @@ from math import isfinite, radians
 from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
-from grab_and_move.route_execution import Checkpoint, point, stationary, verify_end, verify_start
+from grab_and_move.route_execution import Checkpoint, ZeroAckLost, point, stationary, verify_end, verify_start
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.tracking import pose_error, track_drive
 from robot.base_velocity import VelocityUpdateTimeout
@@ -15,6 +15,8 @@ from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 MAX_RECOVERY_ATTEMPTS = len(RETRY_DELAYS)
 INTERRUPTION_WINDOW_S = 30.
 MAX_INTERRUPTION_EVENTS = 3
+WATCHDOG_RECOVERY_S = 10.
+READ_RECOVERY_S = 6.
 
 
 class RouteRecovery:
@@ -51,28 +53,34 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
     if auto_localize and isinstance(error, MapStreamUnavailable):
         raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
     events = log.setdefault("recoveries", [])
-    watchdog = isinstance(error, VelocityUpdateTimeout)
+    watchdog = isinstance(error, (VelocityUpdateTimeout, ZeroAckLost))
     start = min(guard.deadline, monotonic()) if watchdog else monotonic()
+    if isinstance(error, ZeroAckLost):
+        start = min(start, error.started)
+    deadline = start + (WATCHDOG_RECOVERY_S if watchdog else READ_RECOVERY_S)
     event = dict(stage=checkpoint.stage, progress_m=checkpoint.progress_m,
                  pose=point(checkpoint.pose), error=str(error), t=start-log["start"],
                  attempts=[], verified=False)
     events.append(event)
     if watchdog:
         event.update(watchdog=True, zero_ack=False)
-        guard.begin_watchdog_recheck(base, event)
-        console.report(f"阶段 {checkpoint.stage} 看门狗超时，独立停车与零速均已应答。保留控制权，复核通过后自动续跑。")
+        if isinstance(error, ZeroAckLost):
+            event["zero_errors"] = [error.record]
+        guard.begin_watchdog_recheck(base, event, deadline=deadline)
+        cause = "零速应答丢失" if event.get("zero_errors") else "看门狗超时"
+        console.report(f"阶段 {checkpoint.stage} {cause}，独立停车与新零速均已应答。保留控制权，复核通过后自动续跑。")
     else:
         console.report(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。")
     for delay in RETRY_DELAYS:
         number = recovery.retry(error)
         sleep(delay)
-        if monotonic()-start >= 6.:
+        if monotonic() >= deadline:
             break
         attempt = {"attempt": number, "elapsed_s": monotonic()-start}
         event["attempts"].append(attempt)
         try:
             base.verify_velocity_mode()
-            stopped = stationary(base, guard, timeout=min(3., 6.-(monotonic()-start)),
+            stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()),
                                  reference=checkpoint.pose)
             if watchdog:
                 # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
@@ -89,7 +97,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, recovery, 
             error = exc
             attempt["error"] = str(exc)
             continue
-        if monotonic()-start >= 6.:
+        if monotonic() >= deadline:
             break
         if watchdog:
             guard.finish_watchdog_recheck()

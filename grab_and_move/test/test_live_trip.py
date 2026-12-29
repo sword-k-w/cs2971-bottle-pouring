@@ -1,6 +1,6 @@
 """离线串联真实抓瓶状态机、升降/关节任务与五阶段路线跟踪。"""
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -98,8 +98,7 @@ class TripTests(TestCase):
         for module in ("move_pose", "prepare_pour", "pour_console", "route_execution",
                        "test.live_round_trip", "test.live_compare", "test.live_trip", "test.route_recovery"):
             self.enterContext(patch(f"grab_and_move.{module}.monotonic", lambda: self.rig.now))
-            if module != "test.live_compare":
-                self.enterContext(patch(f"grab_and_move.{module}.sleep", lambda seconds: self.rig.sleep(seconds)))
+            self.enterContext(patch(f"grab_and_move.{module}.sleep", lambda seconds: self.rig.sleep(seconds)))
         self.enterContext(patch.dict(os.environ, OPENAI_API_KEY="", OPENAI_MODEL=""))
         self.client = Mock()
         self.client.chat.completions.create.side_effect = self.model
@@ -690,14 +689,16 @@ class TripTests(TestCase):
                 if failure == "interrupt" and r.mode == 2:
                     raise KeyboardInterrupt
                 if failure == "expired" and r.mode == 2:
-                    r.sleep(6.)
+                    r.sleep(10.)
             return reply
 
         def velocity(msg, timeout):
             reply = command(msg, timeout)
             if expired and not stops and failure == "slow_zero" and not (msg.vel_x or msg.vel_yaw):
                 r.sleep(.1)
-            if stops and failure == "zero_ack" and not (msg.vel_x or msg.vel_yaw):
+            if stops and failure in ("zero_ack", "first_zero") and not (msg.vel_x or msg.vel_yaw):
+                if failure == "first_zero" and len(r.commands) > stops[0]+1:
+                    return reply
                 raise TimeoutError("zero")
             return reply
 
@@ -734,6 +735,200 @@ class TripTests(TestCase):
         event, = drive["recoveries"]
         self.assertTrue(event["watchdog"] and event["verified"])
         self.assertEqual(self.rig.calls.count("control/acquire"), 1)
+
+    def test_watchdog_recovers_one_missing_confirmation_zero(self):
+        result, drive, expired = self.watchdog_trial(failure="first_zero")
+        self.assertEqual(result, 0, self.output.getvalue())
+        self.assertEqual(self.rig.commands[expired[0]:expired[0]+2], [(0., 0.)]*2)
+        event, = drive["recoveries"]
+        self.assertEqual(event["zero_errors"][0]["source"], "watchdog")
+        self.assertTrue(event["sdk_reconnect"]["ready"])
+        self.assertFalse(event["sdk_reconnect"]["rebuilt"])
+        self.assertTrue(event["stop_ack"] and event["zero_ack"] and event["verified"])
+        self.assertEqual(self.rig.calls.count("stop"), 1)
+
+    def lost_zero_trial(self, *, failure=None, stage_end=False):
+        """复现 status 超时后零速应答丢失，覆盖监测线程先触发、后触发两种顺序。"""
+        r = self.rig
+        r.height = .50
+        self.pick.grips["right"] = .516
+        send, command = r._request_once, r.set_velocity
+        lost, stops = [], []
+
+        class Deadline(Exception):
+            def code(self):
+                return NS(name="DEADLINE_EXCEEDED")
+
+        def request(path, body, *, timeout_s):
+            if (not stage_end and not lost and path == "status" and r.mode == 2
+                    and r.commands and r.commands[-1][0] > 0):
+                r.sleep(.1543 if failure == "expired" else .02)
+                raise TransientReadError("控制台 status 通信失败，timed out")
+            reply = send(path, body, timeout_s=timeout_s)
+            if path == "stop":
+                stops.append(len(r.commands))
+                if failure == "stop":
+                    return {}
+                if failure == "grip":
+                    r.contact = False
+                return {"ok": True}
+            if stops and path == "status" and failure == "lease":
+                reply["mine"] = False
+            return reply
+
+        def velocity(msg, timeout):
+            moving = bool(r.commands) and r.commands[-1][0] > 0
+            reply = command(msg, timeout)
+            if msg.vel_x or msg.vel_yaw:
+                return reply
+            if not lost and moving:
+                lost.append(len(r.commands))
+                if failure == "expired":
+                    r._guard.worker.join(timeout=.35)
+                if failure == "rejected":
+                    return NS(is_success=False)
+                r.sleep(.01)
+                raise Deadline()
+            if lost and failure == "twice":
+                raise TimeoutError("zero")
+            return reply
+
+        with patch.object(r, "_request_once", request), patch.object(r, "set_velocity", velocity):
+            rc = self.cli("carry", "--arm", "right", "--execute")
+        self.assertEqual(len(lost), 1, self.output.getvalue())
+        self.assertEqual(r.calls.count("control/acquire"), 1)
+        self.assertFalse(r.restarts)
+        self.assertIsNone(r._token)
+        self.assertTrue(stops)
+        return rc, self.log()["steps"][0], lost[0]
+
+    def test_lost_feedback_zero_ack_forces_independent_stop_and_resumes(self):
+        rc, drive, i = self.lost_zero_trial()
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertEqual(drive["feedback_errors"][0]["source"], "get_map_pose")
+        event, = drive["recoveries"]
+        self.assertTrue(event["verified"] and event["stop_ack"] and event["zero_ack"])
+        error, = event["zero_errors"]
+        self.assertEqual(error["source"], "feedback")
+        self.assertEqual(error["error"], "DEADLINE_EXCEEDED")
+        self.assertAlmostEqual(error["elapsed_ms"], 10.)
+        self.assertEqual(self.rig.calls.count("stop"), 1)
+        self.assertEqual(self.rig.commands[i], (0., 0.))
+        self.assertGreater(self.rig.commands[i+1][0], 0.)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+
+    def test_lost_zero_ack_reuses_already_triggered_watchdog(self):
+        rc, drive, _ = self.lost_zero_trial(failure="expired")
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertEqual(self.rig.calls.count("stop"), 1)
+        event, = drive["recoveries"]
+        self.assertTrue(event["verified"])
+        self.assertEqual(event["zero_errors"][0]["source"], "feedback")
+
+    def reconnect_trial(self, outage, *, wrong_mode=False):
+        r = self.rig
+        opened, closed, probes = [], [], []
+        _, sdk = live.live_compare.require_sdk()
+
+        @contextmanager
+        def channel(server, *, options):
+            self.assertEqual(len(opened), len(closed))
+            self.assertIn(("grpc.use_local_subchannel_pool", 1), options)
+            self.assertIn(("grpc.enable_retries", 0), options)
+            index = len(opened)
+            opened.append(index)
+
+            def mode(timeout):
+                if "stop" in r.calls and r.mode == 2:
+                    probes.append((index, r.now, len(r.commands)))
+                    if r.now-probes[0][1] < outage:
+                        raise ConnectionResetError("SDK offline")
+                    if wrong_mode:
+                        return NS(mode=1)
+                return r.get_control_mode(timeout)
+
+            try:
+                yield NS(get_control_mode=mode, set_control_mode=r.set_control_mode,
+                         set_velocity=r.set_velocity, get_pose_stream=r.get_pose_stream)
+            finally:
+                closed.append(index)
+
+        grpc = NS(insecure_channel=channel)
+        with (patch.object(live.live_compare, "require_sdk", return_value=(grpc, sdk)),
+              patch.object(sdk, "ChassisControllerStub", lambda ch: ch)):
+            rc, drive, i = self.lost_zero_trial()
+        self.assertEqual(opened, closed)
+        self.assertEqual(r.calls.count("sdk_mode"), 2)
+        self.assertTrue(probes)
+        self.assertEqual(probes[0][2], i)
+        event, = drive["recoveries"]
+        info = event["sdk_reconnect"]
+        self.assertEqual(opened[-1]-probes[0][0], int(info["rebuilt"]))
+        self.assertTrue(all(n == i for _, _, n in probes[:info["probes"]]))
+        return rc, i, event, info
+
+    def test_zero_reuses_original_channel_after_brief_outage(self):
+        rc, i, event, info = self.reconnect_trial(.5)
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertTrue(event["verified"] and info["ready"])
+        self.assertFalse(info["rebuilt"])
+        self.assertGreater(info["probes"], 1)
+        self.assertEqual(self.rig.commands[i], (0., 0.))
+
+    def test_zero_rebuilds_channel_once_and_recovers_after_six_seconds(self):
+        rc, i, event, info = self.reconnect_trial(6.5)
+        self.assertEqual(rc, 0, self.output.getvalue())
+        self.assertTrue(event["verified"] and info["ready"] and info["rebuilt"])
+        self.assertGreater(event["pause_s"], 6.)
+        self.assertLess(event["pause_s"], 10.)
+        self.assertEqual(self.rig.commands[i], (0., 0.))
+
+    def test_zero_permanent_disconnect_never_resumes(self):
+        rc, i, event, info = self.reconnect_trial(float("inf"))
+        self.assertEqual(rc, 1)
+        self.assertTrue(info["rebuilt"])
+        self.assertLessEqual(info["elapsed_ms"], 8000.)
+        self.assertFalse(info["ready"] or event["verified"] or event["zero_ack"])
+        self.assertFalse(any(v or w for v, w in self.rig.commands[i:]))
+
+    def test_zero_rebuilt_channel_must_still_be_in_velocity_mode(self):
+        rc, i, event, info = self.reconnect_trial(2.25, wrong_mode=True)
+        self.assertEqual(rc, 1)
+        self.assertTrue(info["rebuilt"])
+        self.assertIn("chassis_velocity_mode_lost", event["zero_failure"])
+        self.assertFalse(event["zero_ack"] or event["verified"])
+        self.assertFalse(any(v or w for v, w in self.rig.commands[i:]))
+
+    def test_lost_zero_at_goal_settles_without_chasing_again(self):
+        rc, drive, i = self.lost_zero_trial(stage_end=True)
+        self.assertEqual(rc, 0, self.output.getvalue())
+        event, = drive["recoveries"]
+        self.assertEqual(event["zero_errors"][0]["source"], "stage_end")
+        self.assertTrue(event["verified"])
+        row, = [s for s in drive["samples"] if s.get("zero_recovered")]
+        self.assertEqual(row["stage"], 2)
+        self.assertNotIn("write_ms", row)
+        self.assertEqual(self.rig.commands[i], (0., 0.))
+        self.assertEqual(self.rig.commands[i+1][0], 0.)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+
+    def test_lost_zero_requires_both_acks_and_valid_session(self):
+        for failure in ("stop", "twice", "lease", "grip", "rejected"):
+            with self.subTest(failure=failure):
+                self.rig = TripRig(self.pick)
+                self.connect.return_value = self.rig
+                with TemporaryDirectory() as logs, patch.object(self, "directory", Path(logs)):
+                    rc, drive, i = self.lost_zero_trial(failure=failure)
+                self.assertEqual(rc, 1)
+                self.assertFalse(any(v or w for v, w in self.rig.commands[i:]))
+                if failure == "rejected":
+                    self.assertNotIn("recoveries", drive)
+                else:
+                    event, = drive["recoveries"]
+                    self.assertFalse(event["verified"])
+                    if failure == "twice":
+                        self.assertEqual(len(event["zero_errors"]), 2)
+                        self.assertFalse(event["zero_ack"])
 
     def test_watchdog_rejects_unconfirmed_stop_or_failed_recheck(self):
         for failure in ("missing_ack", "stop_timeout", "rejected", "late_ack", "zero_ack", "mode",
