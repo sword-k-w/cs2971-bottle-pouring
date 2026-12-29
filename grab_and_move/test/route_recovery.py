@@ -1,4 +1,4 @@
-"""标准路线的断流恢复、短时频率保护和已退出试验的断点校验。"""
+"""标准路线的断流恢复和已退出试验的断点校验。"""
 
 import json
 from math import isfinite, radians
@@ -13,8 +13,6 @@ from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 
 
 MAX_RECOVERY_ATTEMPTS = len(RETRY_DELAYS)
-INTERRUPTION_WINDOW_S = 30.
-MAX_INTERRUPTION_EVENTS = 3
 WATCHDOG_RECOVERY_S = 10.
 READ_RECOVERY_S = 6.
 
@@ -26,19 +24,12 @@ class RouteRecovery:
         self.route_log = route_log
         self.last_progress = None
         self.attempts = 0
-        self.recent = []
 
     def retry(self, error):
         # 只认路线执行的已应答采样和已完成阶段。停稳、预检、重新接管都不算恢复成功。
         log = self.route_log
         progress = (len(log["samples"]), len(log["stages"]))
         if progress != self.last_progress:
-            now = monotonic()
-            self.recent = [t for t in self.recent if now-t < INTERRUPTION_WINDOW_S]
-            if len(self.recent) >= MAX_INTERRUPTION_EVENTS:
-                raise RobotError(f"{INTERRUPTION_WINDOW_S:g} 秒内第 {len(self.recent)+1} 次断流，"
-                                 "中断过于频繁，保持停车") from error
-            self.recent.append(now)
             self.last_progress = progress
             self.attempts = 0
         if self.attempts >= MAX_RECOVERY_ATTEMPTS:
