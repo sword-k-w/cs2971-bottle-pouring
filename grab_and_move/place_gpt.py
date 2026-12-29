@@ -93,7 +93,8 @@ def references(cal: dict, target: PlaceTarget) -> dict:
 INSTRUCTION = """你是双臂放瓶机器人的空间规划器。放回托盘 1，position 固定为抓瓶时识别的原瓶位。
 """ + MOTION_INSTRUCTION + """
 position 是唯一目的地，left/right 是机器人视角，near 靠近机器人，far 远离机器人。每轮根据四图重新定位目标瓶、原空位和障碍物。
-reference.goal 是当前动作的示范终点，origin 只用于理解出发状态，禁止先移动到 origin。右侧示范由对应左侧位姿镜像得到，尚未真机标定。
+reference.goal 是当前动作的示范终点，origin 只用于理解出发状态，禁止先移动到 origin。
+右近和右远共用右臂水平重抓与抬升示范。右远的桌面斜抓和托盘示范来自左远镜像，尚未真机标定。
 按实际夹持关系和停靠误差修正示范。保持升降柱不动，不移动非操作臂。远排须先确保瓶底和爪腕越过前排。
 若原位被其他瓶占用、错瓶、无法定位或路径无净空，返回 blocked=true、当前实测位姿和 is_final_step=false，
 不得换位或试探。能规划时返回 blocked=false。目标瓶已落盘后撤离时，目标瓶自身占用原位属正常。

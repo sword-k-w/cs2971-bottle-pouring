@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from grab_and_move.pick import pick_bottle
 from grab_and_move.pick_check import CheckResult, human_check, planner_check
 from grab_and_move.pick_confirmation import AutomaticConfirmation
-from grab_and_move.pick_gpt import EndPose, ImageSet, gpt_pose_planner
+from grab_and_move.pick_gpt import BottleDetection, EndPose, ImageSet, Snapshot, build_request, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
 from grab_and_move.test.live_pick import (
     DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration, main, position_calibration,
@@ -634,25 +634,70 @@ class LivePickTest(TestCase):
                 self.assertEqual(cal["position"], slot)
                 self.assertEqual(cal["id"], common["id"])
 
-    def test_right_references_use_left_row_and_right_frame(self):
+    def test_right_near_measured_far_mirrored_until_shared_regrasp(self):
         directory = DEFAULT_CALIBRATION_DIR
         common = load_calibration(directory / "common.json")
-        for row in ("near", "far"):
-            left = position_calibration(directory, common, "left_" + row)
-            right = position_calibration(directory, common, "right_" + row)
-            self.assertFalse(any(k.startswith("left_") or "handoff" in k for k in right))
-            for key, refs in left.items():
-                if not key.startswith("left_"):
-                    continue
-                mirrored = right["right_" + key[5:]]
-                if not isinstance(refs, list):
-                    refs, mirrored = [refs], [mirrored]
-                for a, b in zip(refs, mirrored, strict=True):
-                    x, y, z = a["position_m"]
-                    r, p, yaw = a["rpy_deg"]
-                    self.assertEqual(b["frame"], "right_zero")
-                    self.assertEqual(b["position_m"], (x, -y, z))
-                    self.assertEqual(b["rpy_deg"], (-r, p, -yaw))
+        near = position_calibration(directory, common, "right_near")
+        far = position_calibration(directory, common, "right_far")
+        left = position_calibration(directory, common, "left_far")
+        raw = json.loads((directory / "right_near.json").read_text())
+        shared = json.loads((directory / "common.json").read_text())
+        for cal in (near, far):
+            self.assertFalse(any(k.startswith("left_") or "handoff" in k for k in cal))
+            for key in ("right_table_regrasp_reference", "right_table_regrasp_closed_reference",
+                        "right_table_lift_reference"):
+                self.assertEqual(cal[key]["frame"], "right_zero")
+                self.assertEqual(cal[key]["position_m"], tuple(shared[key]["position_m"]))
+                self.assertEqual(cal[key]["rpy_deg"], tuple(shared[key]["rpy_deg"]))
+                self.assertNotIn(key, left)
+        for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference",
+                    "right_table_above_reference", "right_table_place_reference",
+                    "right_table_release_reference", "right_table_retreat_reference"):
+            ref = near[key if key.startswith("right_") else "right_"+key]
+            self.assertEqual(ref["frame"], "right_zero")
+            self.assertEqual(ref["position_m"], tuple(raw[key]["position_m"]))
+            self.assertEqual(ref["rpy_deg"], tuple(raw[key]["rpy_deg"]))
+        for key in ("tray_grasp_reference", "table_above_reference", "table_place_reference"):
+            self.assertEqual(far["right_"+key], asdict(EndPose(**left["left_"+key]).mirrored()))
+        self.assertNotIn("right_table_retreat_reference", far)
+        self.assertNotIn("right_tray_lift_reference", far)
+
+    def test_right_measured_references_in_planning_requests(self):
+        directory = DEFAULT_CALIBRATION_DIR
+        common = load_calibration(directory / "common.json")
+        obs = replace(observation(1), calibration_id=common["id"])
+        zero = (0., 0., 0.)
+        for slot in ("right_near", "right_far"):
+            cal = position_calibration(directory, common, slot)
+            sample = Snapshot(obs, EndPose("left_zero", zero, zero), EndPose("right_zero", zero, zero), cal)
+            detection = BottleDetection(1, "blue", "right", (1, 1), None, (1, 3), slot)
+            requests = {i: build_request("offline", detection, i-1, sample, sample.right, None)
+                        for i in (2, 4, 5, 6, 8, 9, 11)}
+            data = {i: unpack(req) for i, req in requests.items()}
+            for i, req in requests.items():
+                self.assertEqual("镜像" in req["messages"][0]["content"], slot == "right_far" and i < 9)
+                self.assertEqual("right_table_regrasp" in data[i], i == 9)
+                self.assertEqual("right_table_lift" in data[i], i == 11)
+            self.assertEqual(data[9]["right_table_regrasp"]["closed_reference"],
+                             data[11]["right_table_lift"]["closed_reference"])
+            self.assertEqual(data[9]["right_table_regrasp"]["reference_endpoint"]["rpy_deg"],
+                             list(common["right_table_regrasp_reference"]["rpy_deg"]))
+            if slot == "right_near":
+                self.assertEqual(data[2]["tray_height_limits"], sample.tray_height_limits("right"))
+                for i, group, field, key in (
+                    (2, "tray_pregrasp", "reference_endpoint", "tray_pregrasp"),
+                    (2, "right_tray_grasp", "reference_endpoint", "tray_grasp"),
+                    (4, "right_tray_lift", "reference_endpoint", "tray_lift"),
+                    (5, "right_table_above", "reference_endpoint", "table_above"),
+                    (6, "right_table_place", "reference_endpoint", "table_place"),
+                    (8, "right_table_retreat", "released_reference", "table_release"),
+                    (8, "right_table_retreat", "reference_endpoint", "table_retreat"),
+                ):
+                    self.assertEqual(data[i][group][field]["position_m"], list(cal["right_"+key+"_reference"]["position_m"]))
+            else:
+                self.assertNotIn("right_tray_lift", data[4])
+                self.assertNotIn("right_table_place", data[6])
+                self.assertNotIn("right_table_retreat", data[8])
 
     def test_first_identification_selects_slot_and_keeps_it_after_moving(self):
         directory = self.position_directory()
@@ -671,7 +716,7 @@ class LivePickTest(TestCase):
                     self.assertEqual(requests[0]["target_color"], color)
                     self.assertNotIn("calibration", requests[0])
                     self.assertEqual(requests[1]["arm"], self.side)
-                    if self.side == "right":
+                    if slot == "right_far":
                         x, y, z = refs["left_"+self.row]["position_m"]
                         ref = dict(ref, position_m=[x, -y, z])
                     self.assertEqual(requests[1][self.side+"_tray_grasp"]["reference_endpoint"], ref)
@@ -745,7 +790,11 @@ class LivePickTest(TestCase):
             with self.subTest(slot=slot):
                 self.http = Console()
                 self.side, self.row = slot.split("_")
-                (directory/(slot+".json")).write_text(json.dumps(dict(position=slot, calibration_id="test")))
+                config = dict(position=slot, calibration_id="test")
+                if slot == "right_near":
+                    config["right_table_place_reference"] = dict(frame="right_zero", position_m=[.26, -.1, .02],
+                                                                  rpy_deg=[0., 0., -90.])
+                (directory/(slot+".json")).write_text(json.dumps(config))
                 requests = self.position_cli(directory, "--execute")
                 regrasp = [(r["subtask_number"], r["left_table_regrasp"]) for r in requests if "left_table_regrasp" in r]
                 lift = [(r["subtask_number"], r["left_table_lift"]) for r in requests if "left_table_lift" in r]

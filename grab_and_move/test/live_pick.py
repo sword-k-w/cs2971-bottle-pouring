@@ -27,6 +27,9 @@ from grab_and_move.test.pick_console import (
 
 DEFAULT_CALIBRATION_DIR = Path(__file__).resolve().parents[1] / "calibration"
 TABLE_REFS = ("left_table_regrasp_reference", "left_table_regrasp_closed_reference", "left_table_lift_reference")
+RIGHT_TABLE_REFS = ("right_table_regrasp_reference", "right_table_regrasp_closed_reference", "right_table_lift_reference")
+RIGHT_NEAR_REFS = ("right_table_above_reference", "right_table_place_reference",
+                   "right_table_release_reference", "right_table_retreat_reference")
 PLACE_RECEIVE_REFS = ("place_receive_pregrasp_reference", "place_receive_closed_reference")
 HANDOFF_REFS = ("transfer_reference", "receive_pregrasp_reference", "receive_closed_reference", "retreat_reference")
 
@@ -108,18 +111,28 @@ def load_calibration(path, color=None):
                 and not raw.get("right_tray_grasp_reference"), "公共标定不能绑定颜色、瓶位或托盘斜抓参考")
     cal = {k: raw[k] for k in ("id", "lift_m", "tcp_offset_m", "neutral_origin_m", "cameras")}
     cal["grip_range_rad"] = raw.get("grip_range_rad", {})
-    load_left_references(cal, raw, ("left_tray_grasp_reference", "left_table_above_reference",
-                                    "left_table_place_reference", *TABLE_REFS))
+    load_references(cal, raw, ("left_tray_grasp_reference", "left_table_above_reference",
+                               "left_table_place_reference", *TABLE_REFS, *RIGHT_TABLE_REFS))
     return cal
 
 
-def load_left_references(cal, raw, keys):
+def _reference_pose(ref, frame, lift_m, name):
+    require(isinstance(ref, dict) and ref.get("frame") == frame, f"{name} 参考必须使用 {frame}")
+    if "lift_m" in ref:
+        require(finite_number(ref["lift_m"]) and abs(ref["lift_m"] - lift_m) <= .005,
+                f"{name} 示范与公共标定的升降高度不符")
+    return EndPose(frame, tuple(ref["position_m"]), tuple(ref["rpy_deg"]))
+
+
+def load_references(cal, raw, keys):
     for key in keys:
         ref = raw.get(key)
         if ref is not None:
-            require(ref.get("frame", "left_zero") == "left_zero", f"{key} 必须使用左臂零位系")
-            cal[key] = asdict(EndPose("left_zero", tuple(ref["position_m"]), tuple(ref["rpy_deg"])))
-            if key in ("left_table_regrasp_closed_reference", "left_table_lift_reference") and "opening_rad" in ref:
+            frame = key.split("_", 1)[0] + "_zero"
+            if frame == "left_zero" and isinstance(ref, dict) and "frame" not in ref:
+                ref = dict(ref, frame=frame)  # 兼容旧版左臂标定。
+            cal[key] = asdict(_reference_pose(ref, frame, cal["lift_m"], key))
+            if key.endswith(("_table_regrasp_closed_reference", "_table_lift_reference")) and "opening_rad" in ref:
                 value = ref["opening_rad"]
                 require(finite_number(value) and 0 <= value <= 1.6, f"{key} 参考开度无效")
                 cal[key]["opening_rad"] = value
@@ -137,7 +150,7 @@ def _position_data(directory, common, position):
     else:
         allowed.update(("tray_lift_reference", *PLACE_RECEIVE_REFS, *HANDOFF_REFS))
     if position == "right_near":
-        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference"))
+        allowed.update(("handoff_from", "place_above_tray_reference", "place_tray_down_reference", *RIGHT_NEAR_REFS))
     if position == "right_far":
         allowed.update(("pick_handoff_reference", "place_handoff_reference"))
         allowed.update(("place_mouth_reference", "place_mouth_above_reference", "place_mouth_retreat_reference"))
@@ -146,44 +159,42 @@ def _position_data(directory, common, position):
 
 
 def position_calibration(directory, common, position):
-    """右侧暂用对应左侧的镜像示范，保留本侧夹爪开度标定。"""
+    """右近使用实测，右远仅在水平重抓前使用左远镜像。"""
     arm = tray_side(position)
     raw = _position_data(directory, common, position)
-    source = position.replace("right_", "left_")
-    refs = raw if arm == "left" else _position_data(directory, common, source)
-    cal = dict(common, position=position)
-    load_left_references(cal, refs, TABLE_REFS)
+    source = "left_far" if position == "right_far" else position
+    refs = raw if source == position else _position_data(directory, common, source)
+    source_arm = tray_side(source)
+    other_prefix = "right_" if arm == "left" else "left_"
+    cal = {k: v for k, v in common.items() if not k.startswith(other_prefix)}
+    cal["position"] = position
+    if arm == "left":
+        load_references(cal, refs, TABLE_REFS)
+    elif position == "right_near":
+        load_references(cal, refs, RIGHT_NEAR_REFS)
+    else:
+        for key in ("table_above_reference", "table_place_reference"):
+            if "left_"+key in common:
+                cal["right_"+key] = asdict(EndPose(**common["left_"+key]).mirrored())
     bounds = raw.get("grip_range_rad", {})
     require(isinstance(bounds, dict) and bounds.keys() <= set(SIDES), "瓶位开度区间格式错误")
     cal["grip_range_rad"] = {**common.get("grip_range_rad", {}),
                              **{key: value for key, value in bounds.items() if value is not None}}
 
-    def reference_pose(ref):
-        require(isinstance(ref, dict) and ref.get("frame") == "left_zero", f"{source} 瓶位参考必须使用 left_zero")
-        if "lift_m" in ref:
-            require(finite_number(ref["lift_m"]) and abs(ref["lift_m"] - common["lift_m"]) <= .005,
-                    f"{source} 瓶位示范与公共标定的升降高度不符")
-        return asdict(EndPose("left_zero", tuple(ref["position_m"]), tuple(ref["rpy_deg"])))
+    def tray_pose(ref):
+        pose = _reference_pose(ref, source_arm+"_zero", common["lift_m"], source)
+        return asdict(pose.mirrored() if source_arm != arm else pose)
 
-    for key in ("tray_grasp_reference", "tray_pregrasp_reference"):
+    for key in ("tray_grasp_reference", "tray_pregrasp_reference", "tray_lift_reference"):
         if refs.get(key) is not None:
-            cal["left_"+key] = reference_pose(refs[key])
+            cal[arm+"_"+key] = tray_pose(refs[key])
     alternatives = refs.get("tray_pregrasp_alternatives", [])
     require(isinstance(alternatives, list), "补充张爪示范须为列表")
     if alternatives:
-        require("left_tray_pregrasp_reference" in cal, "补充张爪示范需保留原始参考")
-        cal["left_tray_pregrasp_alternatives"] = [reference_pose(ref) for ref in alternatives]
-    if arm == "right":
-        def mirror(ref):
-            pose = EndPose(ref["frame"], ref["position_m"], ref["rpy_deg"])
-            return dict(ref, **asdict(pose.mirrored()))
-
-        for key in list(cal):
-            if key.startswith("left_"):
-                value = cal.pop(key)
-                cal["right_"+key[5:]] = [mirror(v) for v in value] if isinstance(value, list) else mirror(value)
+        require(arm+"_tray_pregrasp_reference" in cal, "补充张爪示范需保留原始参考")
+        cal[arm+"_tray_pregrasp_alternatives"] = [tray_pose(ref) for ref in alternatives]
     check_calibration(cal)
-    note = "（镜像参考，未经真机标定）" if arm == "right" else ""
+    note = "（水平重抓前使用左远镜像，未经真机标定）" if position == "right_far" else ""
     print(f"已选择 {position}，首抓臂 {arm}，参考 {directory / (source+'.json')}{note}", flush=True)
     return cal
 
