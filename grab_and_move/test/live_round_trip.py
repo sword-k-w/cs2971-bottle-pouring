@@ -178,9 +178,8 @@ def _drive(console, server, step, auto_localize, drive_resume):
     step.update(samples=[], stages=[], backend="sdk", server=server)
     if drive_resume:
         step.update(resume_stage=drive_resume.stage, resume_progress_m=drive_resume.progress_m)
-        live_compare.execute(console, server, step, resume=drive_resume, manual_resume=True)
-    else:
-        live_compare.execute(console, server, step, auto_localize=auto_localize)
+    live_compare.execute(console, server, step, auto_localize=auto_localize,
+                         resume=drive_resume, manual_resume=drive_resume is not None)
     if not step.get("stopped") or not step.get("released"):
         raise RobotError("未确认底盘停稳与控制权释放")
 
@@ -188,8 +187,8 @@ def _drive(console, server, step, auto_localize, drive_resume):
 def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None,
         route_session=None, carry=None, verified_warnings=None, progress=None):
     """姿态任务用 console。共享会话可为停稳复核和行驶提供独立的底盘授权。"""
-    if drive_resume and (steps != CARRY or held not in ("left", "right") or auto_localize):
-        raise ValueError("断点恢复仅允许单爪持瓶去程底盘移动")
+    if drive_resume and (steps not in (CARRY, RETURN[1:]) or held not in ("left", "right")):
+        raise ValueError("断点恢复仅允许单爪持瓶去程行驶或回程行驶及移动结束动作")
     offset = len(log["steps"])
     with ExitStack() as reservations:
         route = None

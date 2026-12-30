@@ -31,6 +31,7 @@ class Checkpoint:
     stage: int
     pose: BaseGoal
     progress_m: float
+    settle_only: bool = False  # 到点零速已应答，尚未完成停稳验收
 
 
 class RecoveryPoseGap(RobotError):
@@ -281,7 +282,17 @@ def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
         last = sample
         wait_period(t)
 
-    actual = stationary(base, guard)
+    try:
+        actual = stationary(base, guard)
+    except TransientReadError as exc:
+        if recover_watchdog is None or isinstance(exc, MapStreamUnavailable):
+            raise
+        # 已发零速。只重做停稳复核，不再追点或重发本阶段运动指令。
+        actual = recover_watchdog(base, guard, Checkpoint(index, p, progress, settle_only=True), exc)
+    _finish_stage(log, index, stage, actual, start, sent, standard_route)
+
+
+def _finish_stage(log, index, stage, actual, start, sent, standard_route):
     goal = stage.goal if stage else BaseGoal(*log["origin"])
     d, a = pose_error(actual, goal)
     if log is not None:
@@ -306,17 +317,23 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
     if resume:
         if not 1 <= resume.stage <= len(plan):
             raise RobotError("续跑阶段无效")
-        stage_command(plan[resume.stage-1], origin, None)
+        if not resume.settle_only:
+            stage_command(plan[resume.stage-1], origin, None)
     elif plan:
         verify_start(origin, plan[0].start, stage_index=1 if standard_route else None)
     elif log is None or log.get("trial") != "zero":
         raise RobotError("缺少运动阶段")
     sleep(PERIOD)
     with base.velocity_mode():
+        mode_ready = monotonic()
         ready = stationary(base, guard, recovering=bool(resume))
         verify_still(ready, origin)
         for i, stage in enumerate(plan or (None,), 1):
             if resume and i < resume.stage:
+                continue
+            if resume and i == resume.stage and resume.settle_only:
+                # 定位中断后已重新接管并确认停稳，直接验收，不能再次追点。
+                _finish_stage(log, i, stage, ready, mode_ready, mode_ready, standard_route)
                 continue
             sleep(PERIOD)
             started = monotonic()

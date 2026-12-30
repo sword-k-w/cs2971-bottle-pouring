@@ -414,24 +414,27 @@ def trial_control(console, log):
 
 def execute(console, server, log, *, resume=None, auto_localize=False, manual_resume=False):
     if manual_resume:
-        if resume is None or auto_localize or log["trial"] != "to_tray_2":
-            raise ValueError("人工恢复仅用于已校验的持瓶去程，禁止自动重启定位")
-        # 单次受监督执行。再次中断时退出，不能在此分支自动接管或续跑。
-        return _drive_once(console, server, log, resume, False, None, manual_resume=True)
+        if resume is None or log["trial"] not in ROUTES:
+            raise ValueError("人工恢复仅用于已校验的持瓶标准路线")
+        auto_localize = True
     if auto_localize and log["trial"] not in ROUTES:
         raise ValueError("仅标准路线可自动恢复定位")
+    # stages 只包含本进程验收的阶段。重新接管时不能把更新后的断点再次计入偏移。
+    first_stage = resume.stage if resume else 1
     recovery = RouteRecovery(log)
     while True:
-        interruption = _drive_once(console, server, log, resume, auto_localize, recovery)
+        interruption = _drive_once(console, server, log, resume, auto_localize, recovery,
+                                   manual_resume=manual_resume)
         if interruption is None:
             return
         # follow_stages 已成功退出速度模式。只有停稳、释放均确认才会返回中断。
-        index = len(log["stages"]) + 1
+        index = first_stage + len(log["stages"])
         last = log["samples"][-1] if log["samples"] else None
         if last and last["stage"] == index:
             if "write_ms" not in last:
                 raise RobotError("未确认最后的底盘指令，禁止续跑")
-            resume = Checkpoint(index, BaseGoal(*last["pose"]), last["progress_m"])
+            resume = Checkpoint(index, BaseGoal(*last["pose"]), last["progress_m"],
+                                settle_only=not (last["v"] or last["w"]))
         elif log["stages"]:
             resume = Checkpoint(index, BaseGoal(*log["stages"][-1]["actual"]), 0.)
         lost_map = isinstance(interruption, MapStreamUnavailable)
@@ -470,9 +473,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
     recover = None
     route = load_standard_route(log["trial"]) if log["trial"] in ROUTES else None
     if route:
-        if not manual_resume:
-            recover = partial(recover_feedback, console, log, route=route, recovery=recovery,
-                              auto_localize=auto_localize)
+        recover = partial(recover_feedback, console, log, route=route, recovery=recovery,
+                          auto_localize=auto_localize)
         log["map_name"] = route.map_name
     with sdk_transport(console, guard.check, server=server, log=log) as base:
         # Keep these samples separate from motion metrics and never use them to drive.
@@ -482,7 +484,8 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
                         recovering=bool(recovery and recovery.attempts))
             if resume:
                 # 阶段交界处尚未发送下一段指令，仍按新阶段起点验收。
-                at_start = bool(log["stages"] and log["samples"][-1]["stage"] < resume.stage)
+                at_start = bool(log["stages"] and
+                                (not log["samples"] or log["samples"][-1]["stage"] < resume.stage))
                 resume = resume_position(route, resume, precheck["samples"], at_start=at_start)
                 log.update(resume_pose=point(resume.pose), projected_progress_m=resume.progress_m)
             elif auto_localize:
@@ -491,11 +494,12 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
         except (OSError, RobotError) as exc:
             prefix = "行驶前定位检查失败。" if auto_localize else "接管前定位检查失败，未申请控制权，未发送运动指令。"
             raise RobotError(prefix + str(exc)) from exc
-        if auto_localize or manual_resume:
+        if auto_localize:
             # 持瓶联测还需要为夹持反馈及停车留出时间。
             base.pose_timeout_s = .10
         if resume and auto_localize:
-            detail = remaining_motion(route.stages[resume.stage-1], resume.pose, resume.progress_m)
+            detail = ("仅复核到点停稳" if resume.settle_only else
+                      remaining_motion(route.stages[resume.stage-1], resume.pose, resume.progress_m))
             console.report(f"断点复核通过，续跑阶段 {resume.stage}，{detail}。")
         log.update(stopped=False, released=False)
         with trial_control(console, log):
@@ -504,7 +508,7 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
                     _verify_stop_channel(console, log)
                 with guard:
                     try:
-                        with console.drive_feedback(guard) if auto_localize or manual_resume else nullcontext():
+                        with console.drive_feedback(guard) if auto_localize else nullcontext():
                             plan_for = (lambda _: route.stages) if route else partial(stages_for, log["trial"])
                             follow_stages(base, guard, plan_for,
                                           log=log, recover=recover, resume=resume,
