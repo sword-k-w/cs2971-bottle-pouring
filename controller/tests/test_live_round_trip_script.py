@@ -123,7 +123,7 @@ class LiveRoundTripScriptTests(TestCase):
         self.assertIn("DONE", preview.stdout)
         self.assertNotIn("volume-url", preview.stdout)
         self.assertNotIn("pouring.live_cli", preview.stdout)
-        self.assertIn("return --server 192.168.31.125:50051 --arm right", preview.stdout)
+        self.assertIn("return --server 192.168.31.126:50051 --arm right", preview.stdout)
         stub = self.root / ".venv/bin/python"
         stub.parent.mkdir(parents=True)
         stub.write_text('#!/bin/sh\nif [ "$2" != "-c" ]; then echo "$3" >> calls; fi\n')

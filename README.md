@@ -68,7 +68,7 @@ COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip
 | `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于核对首帧瓶位、选择持瓶臂和放回原位。右侧全程由右手操作，暂用左侧镜像参考，尚未真机验证 |
 | `COLOR` | 默认 `red`，也可用 `green`、`blue`、`yellow`，抓、倒、放使用相同颜色 |
 | `TARGET_ML` | 默认 40，接受 5～50 mL，可带小数 |
-| `ROBOT_IP` | 默认 `192.168.31.125`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
+| `ROBOT_IP` | 默认 `192.168.31.126`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
 | `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |
 
 执行前检查 [抓放环境](grab_and_move/README.md#python-环境) `.venv` 和倾倒环境 `exp/.venv`，导出 `OPENAI_MODEL` 和 `OPENAI_API_KEY`。核对机器人、读数地址、瓶位与量筒空筒状态，确认路径净空、现场有人值守急停后，才可在预览命令末尾添加 `--execute`。抓放与粗调使用免确认模式。倾倒入口仍要求空瓶或封盖测试条件及 `MOVE` 确认。
