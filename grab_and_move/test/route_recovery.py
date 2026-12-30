@@ -1,7 +1,9 @@
 """标准路线的断流恢复和已退出试验的断点校验。"""
 
 import json
+import re
 from math import degrees, isfinite, radians
+from pathlib import Path
 from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
@@ -53,7 +55,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
         raise error  # 联测先退出速度模式并释放控制权，再从断点复核定位。
     events = log.setdefault("recoveries", [])
     watchdog = isinstance(error, (VelocityUpdateTimeout, ZeroAckLost))
-    at_goal = isinstance(error, ZeroAckLost) and error.record["source"] == "stage_end"
+    at_goal = checkpoint.settle_only or (isinstance(error, ZeroAckLost) and error.record["source"] == "stage_end")
     start = min(guard.deadline, monotonic()) if watchdog else monotonic()
     if isinstance(error, ZeroAckLost):
         start = min(start, error.started)
@@ -62,6 +64,8 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
                  pose=point(checkpoint.pose), error=str(error), t=start-log["start"],
                  attempts=[], verified=False)
     events.append(event)
+    if at_goal:
+        event["settle_only"] = True
     if watchdog:
         event.update(watchdog=True, zero_ack=False)
         if isinstance(error, ZeroAckLost):
@@ -69,6 +73,8 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
         guard.begin_watchdog_recheck(base, event, deadline=deadline)
         cause = "零速应答丢失" if event.get("zero_errors") else "看门狗超时"
         console.report(f"阶段 {checkpoint.stage} {cause}，独立停车与新零速均已应答。保留控制权，复核通过后自动续跑。")
+    elif at_goal:
+        console.report(f"阶段 {checkpoint.stage} 到点后读取中断，保持零速并重新复核停稳。")
     else:
         console.report(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。")
     original_lease_only = watchdog
@@ -89,7 +95,7 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
                 guard.heartbeat()
                 attempt["heartbeat_ack"] = True
             stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()), recovering=True)
-            if original_lease_only and auto_localize:
+            if (original_lease_only or at_goal) and auto_localize:
                 # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
                 console.stationary(retry=False)
             else:
@@ -179,34 +185,113 @@ def _slow_map_precheck(error, drive):
             and event.get("progress_m") == last["progress_m"])
 
 
-def read_drive_checkpoint(path, server, *, arm="left"):
-    """核对原始持瓶去程的停车故障或定位复核慢帧记录，不自动授权恢复。"""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    route = load_standard_route("to_tray_2")
+def _legacy_watchdog_stop(error, drive):
+    """旧版复核提前退出，须能对应到已确认停车和零速的最后一个断点。"""
+    if (drive.get("trial_error") != error
+            or drive.get("stop_error") or not drive.get("samples") or not drive.get("recoveries")):
+        return False
+    event, last = drive["recoveries"][-1], drive["samples"][-1]
+    attempts = event.get("attempts", [])
+    return (event.get("watchdog") is True and event.get("verified") is False
+            and event.get("stop_ack") is True and event.get("zero_ack") is True
+            and not event.get("stop_error") and not event.get("zero_failure")
+            and finite_number(event.get("stop_ms")) and 0 <= event["stop_ms"] < 250
+            and 0 < len(attempts) < MAX_RECOVERY_ATTEMPTS
+            and attempts[-1].get("attempt") == len(attempts) and "error" not in attempts[-1]
+            and event.get("stage") == last["stage"] and event.get("pose") == last["pose"]
+            and event.get("progress_m") == last["progress_m"])
+
+
+def read_drive_checkpoint(path, server, *, arm="left", returning=False):
+    """从指定日志回溯原始任务，再按执行顺序核验每次人工续跑。"""
+    path = path.resolve(strict=True)
+    directory = path.parent
+    seen = set()
+    attempts = []
+    while True:
+        if path in seen or path.parent != directory or not path.is_file():
+            raise ValueError("续跑日志引用循环或不在同一目录")
+        seen.add(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if "resume_drive" not in data:
+            break
+        attempts.append(data)
+        path = Path(data["resume_drive"]).resolve(strict=True)
+
+    route = load_standard_route("return_home" if returning else "to_tray_2")
+    checkpoint, opening, color = _original_checkpoint(data, route, server, arm, returning)
+    for attempt in reversed(attempts):
+        checkpoint = _continued_checkpoint(attempt, route, server, arm, returning, checkpoint, opening)
+    return checkpoint, opening, color
+
+
+def _original_checkpoint(data, route, server, arm, returning):
     steps = data["steps"]
-    expected = {"outbound": ["pick", "prepare", "to_tray_2"], "carry": ["to_tray_2"]}
+    expected = ({"return": ["prepare", "return_home"]} if returning else
+                {"outbound": ["pick", "prepare", "to_tray_2"], "carry": ["to_tray_2"]})
     if (data["server"] != server or data["backend"] != "sdk" or data["ok"] is not False
             or data["map_name"] != route.map_name or data.get("resume_drive")
             or [s["trial"] for s in steps] != expected.get(data["direction"])
             or not all(s["ok"] is True for s in steps[:-1])):
-        raise ValueError("需要同机、同地图、在底盘移动中断的原始持瓶去程日志")
+        raise ValueError("需要同机、同地图、同方向且在底盘移动中断的原始持瓶日志")
     drive = steps[-1]
     error = data.get("error")
     stop_failed = (error == "StopUnconfirmed 独立停车请求失败，立即现场急停"
                    and drive.get("trial_error") == error)
-    if drive["map_name"] != route.map_name or not (stop_failed or _slow_map_precheck(error, drive)):
-        raise ValueError("仅支持独立停车请求失败或行驶中断后定位复核慢帧的持瓶去程日志")
-    if arm != data.get("arm", "left"):
+    if drive["map_name"] != route.map_name:
+        raise ValueError("底盘日志的地图不匹配")
+    if returning:
+        if (not re.fullmatch(r"RobotError 起点不符，位置偏差 \d+\.\d+ cm，航向差 [+-]\d+\.\d+°", error or "")
+                or not _legacy_watchdog_stop(error, drive)):
+            raise ValueError("回程仅支持旧版看门狗已确认停车及零速、复核旧断点偏差中止的日志")
+    elif not (stop_failed or _slow_map_precheck(error, drive)
+              or (error == "RobotError 恢复检查期间地图位姿断帧" and _legacy_watchdog_stop(error, drive))):
+        raise ValueError("仅支持独立停车请求失败、旧版定位复核慢帧或看门狗停车复核断帧的持瓶去程日志")
+    if arm not in ("left", "right") or arm != data.get("arm", None if returning else "left"):
         raise ValueError("持瓶侧与断点记录不一致")
     opening = data[arm+"_opening_rad"]
     if not holding_opening(opening, arm):
         raise ValueError("缺少有效的原始持瓶开度")
-    checkpoint = _route_checkpoint(drive, server, route.name)
+    return _drive_checkpoint(drive, server, route.name), opening, data.get("color")
+
+
+def _continued_checkpoint(data, route, server, arm, returning, previous, opening):
+    """只接受人工续跑时已确认停车、释放的状态读取 502，保留首次持瓶基准。"""
+    error = "TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502"
+    current = data.get(arm+"_opening_rad")
+    if (data["server"] != server or data["backend"] != "sdk" or data["map_name"] != route.map_name
+            or data["direction"] != ("return" if returning else "carry") or data["ok"] is not False
+            or data.get("operator_confirmed") is not True or data.get("error") != error
+            or data["arm"] != arm or data["original_opening_rad"] != opening
+            or not holding_opening(current, arm) or abs(current-opening) > .04
+            or len(data["steps"]) != 1):
+        raise ValueError("续跑记录与原任务不符，或未在底盘状态读取 502 时中断")
+    drive = data["steps"][0]
+    if (drive["trial_error"] != error or drive["map_name"] != route.map_name
+            or drive.get("stop_error") or drive.get("stop_probe_ok") is not True
+            or not finite_number(drive["stop_probe_ms"]) or not 0 <= drive["stop_probe_ms"] < 250
+            or drive["resume_stage"] != previous.stage or drive["resume_progress_m"] != previous.progress_m
+            or not drive["samples"] or drive["samples"][0]["stage"] != previous.stage):
+        raise ValueError("续跑阶段、原断点或独立停车验证不符")
+    last = drive["samples"][-1]
+    failures = drive.get("feedback_errors", [])
+    if last["v"] or last["w"]:
+        if (len(failures) != 1 or failures[0]["source"] != "guard.health"
+                or failures[0]["stage"] != last["stage"] or failures[0]["t"] < last["t"]
+                or "TransientReadError " + failures[0]["error"] != error):
+            raise ValueError("无法将读取故障对应到最后的运动指令")
+    elif failures:
+        raise ValueError("到点停车和读取故障记录不一致")
+    return _drive_checkpoint(drive, server, route.name, previous=previous)
+
+
+def _drive_checkpoint(drive, server, trial, *, previous=None):
+    checkpoint = _route_checkpoint(drive, server, trial, previous=previous)
     last = drive["samples"][-1]
     if (not all(finite_number(last[k]) for k in ("v", "w", "write_ms"))
             or not 0 <= last["v"] <= .05 or abs(last["w"]) > .12 + 1e-12 or last["write_ms"] < 0):
         raise ValueError("断点指令或应答无效")
-    return checkpoint, opening, data.get("color")
+    return checkpoint
 
 
 def resume_position(route, checkpoint, samples, *, at_start=False):
@@ -218,11 +303,15 @@ def resume_position(route, checkpoint, samples, *, at_start=False):
         pose = _pose(row["pose"])
         if at_start:
             verify_start(pose, stage.start, stage_index=checkpoint.stage)
-        _, progress = stage_command(stage, pose, None)
-    return Checkpoint(checkpoint.stage, pose, progress)
+        if checkpoint.settle_only:
+            verify_end(checkpoint.stage, stage, *pose_error(pose, stage.goal))
+            progress = checkpoint.progress_m
+        else:
+            _, progress = stage_command(stage, pose, None)
+    return Checkpoint(checkpoint.stage, pose, progress, settle_only=checkpoint.settle_only)
 
 
-def _route_checkpoint(data, server, trial):
+def _route_checkpoint(data, server, trial, *, previous=None):
     route = load_standard_route(trial)
     if (data["server"] != server or data["backend"] != "sdk" or data["trial"] != trial
             or data["ok"] is not False or data["stopped"] is not True or data["released"] is not True
@@ -233,18 +322,26 @@ def _route_checkpoint(data, server, trial):
         raise ValueError("没有运动记录")
     last = data["samples"][-1]
     index = last["stage"]
-    if (type(index) is not int or not 1 <= index <= len(route.stages)
-            or len(data["stages"]) != index-1 or "write_ms" not in last
-            or not (last["v"] or last["w"])):
+    first = previous.stage if previous else 1
+    if (type(index) is not int or not first <= index <= len(route.stages)
+            or len(data["stages"]) != index-first or "write_ms" not in last):
         raise ValueError("中断阶段或最后一条指令的应答不明确")
-    verify_start(_pose(data["origin"]), route.start, stage_index=1)
-    for i, completed in enumerate(data["stages"], 1):
+    origin = _pose(data["origin"])
+    if previous:
+        stage_command(route.stages[first-1], origin, None)
+    else:
+        verify_start(origin, route.start, stage_index=1)
+    for i, completed in enumerate(data["stages"], first):
         stage = route.stages[i-1]
         if completed["stage"] != i or _pose(completed["goal"]) != stage.goal:
             raise ValueError("已完成阶段与标准路线不一致")
         verify_end(i, stage, *pose_error(_pose(completed["actual"]), stage.goal))
     p = _pose(last["pose"])
     stage = route.stages[index-1]
+    if not (last["v"] or last["w"]):
+        # 到点零速已应答，验收期间发生 502。仍从本阶段复核，不能直接跳到下一段。
+        if previous is None or not stage_command(stage, p, None)[0].reached:
+            raise ValueError("未确认阶段到点停车")
     progress = last["progress_m"]
     if type(progress) not in (int, float) or not 0. <= progress <= stage.length_m:
         raise ValueError("断点进度超出行驶段")
@@ -255,4 +352,4 @@ def _route_checkpoint(data, server, trial):
             raise ValueError("断点不在计划转角内")
     else:
         track_drive(p, stage, progress)
-    return Checkpoint(index, p, progress)
+    return Checkpoint(index, p, progress, settle_only=not (last["v"] or last["w"]))

@@ -266,6 +266,8 @@ def run(args):
     outbound = args.direction == "outbound"
     carry = args.direction == "carry"
     steps = {"outbound": trip.OUTBOUND, "carry": trip.CARRY, "return": trip.RETURN}[args.direction]
+    if args.resume_drive and args.direction == "return":
+        steps = trip.RETURN[1:]  # 原日志的准备动作已完成，当前高度及关节仍须复核。
     route = load_standard_route("return_home" if args.direction == "return" else "to_tray_2")
     label = "续跑原侧夹爪持瓶平移" if args.resume_carry else "抓取"
     labels = ([f"{label} {args.color}（ConfirmationFree）"] if outbound else []) + [label for _, label in steps]
@@ -281,11 +283,15 @@ def run(args):
     if args.resume_drive:
         console = TripConsole(args.server)
         server = f"{console.host}:50051"
-        drive_resume, console.resume_opening, color = read_drive_checkpoint(args.resume_drive, server, arm=args.arm)
+        drive_resume, console.resume_opening, color = read_drive_checkpoint(
+            args.resume_drive, server, arm=args.arm, returning=args.direction == "return")
         stage = route.stages[drive_resume.stage-1]
         print(f"{server}，瓶色 {color or '未记录'}，原侧夹爪记录开度 {console.resume_opening:.3f} rad，"
               f"断点阶段 {drive_resume.stage}，{stage.kind}，进度 {drive_resume.progress_m:.3f} m。")
-        print("只继续底盘行驶，到托盘 2 后停稳。不会抓瓶、升降、调整双臂或松爪。", flush=True)
+        if carry:
+            print("只继续底盘行驶，到托盘 2 后停稳。不会抓瓶、升降、调整双臂或松爪。", flush=True)
+        else:
+            print("跳过移动准备，续跑到托盘 1，停稳验收后降至 40 cm。不会回零双臂或松爪。", flush=True)
     if not (args.execute or args.check):
         print("仅预览，未连接设备。")
         return
@@ -314,7 +320,7 @@ def run(args):
             console.arm = POSITION_SIDES[resume["position"]]
             console.start_carry()
         console.stationary(for_drive=args.check)
-    elif carry:
+    elif carry or drive_resume:
         console.start_carry()
         start_pose = check_carry_pose(console, for_drive=True)
     else:
@@ -354,6 +360,8 @@ def run(args):
     if drive_resume:
         print("请确认原故障已排除、独立停车通道可用、定位稳定、停稳后未被移车、原侧夹爪仍夹稳原瓶、"
               "当前定位地图为 tray_map_01、内置规划已关闭、余程和转身范围净空，现场有人值守实体急停。")
+        print("本次确认覆盖剩余行程。途中短暂断流会先停车，必要时重启定位并重新接管，"
+              "复核通过后自动续跑，不再询问。要终止请按 Ctrl+C。", flush=True)
         if input("确认后将接管、试发停车并复核，通过后立即续行。输入 RESUME，其他输入取消 > ").strip() != "RESUME":
             raise RobotError("取消恢复，未接管")
         start_pose = check_carry_pose(console, for_drive=True)
@@ -362,7 +370,7 @@ def run(args):
     path = args.log_dir / f"{args.direction}_{now:%Y%m%d_%H%M%S_%f}.json"
     log = dict(time=now.isoformat(), direction=args.direction, server=server, map_name=route.map_name,
                backend="sdk", color=args.color, steps=[], ok=False)
-    if carry:
+    if carry or drive_resume:
         log["start_pose"] = start_pose
     if drive_resume:
         log.update(resume_drive=str(args.resume_drive), color=color,
@@ -379,8 +387,7 @@ def run(args):
             log["arm"] = held
             if held:
                 log[held+"_opening_rad"] = console.baseline
-            trip.run(console, server, log, steps=steps, held=held,
-                     auto_localize=drive_resume is None, drive_resume=drive_resume)
+            trip.run(console, server, log, steps=steps, held=held, auto_localize=True, drive_resume=drive_resume)
             log["ok"] = True
         except BaseException as exc:
             log["error"] = describe_error(exc)
@@ -412,7 +419,7 @@ def main(argv=None):
     parser.add_argument("--color", choices=get_args(Color), help="去程抓取颜色")
     parser.add_argument("--resume-carry", type=Path, help="去程从原侧夹爪已抬升、水平移瓶尚未完成的记录续跑")
     parser.add_argument("--resume-prepared", type=Path, help="从移动准备释放 403 的原始去程日志续跑到倾倒准备位")
-    parser.add_argument("--resume-drive", type=Path, help="carry 从已复核停稳的去程故障日志人工恢复底盘")
+    parser.add_argument("--resume-drive", type=Path, help="从持瓶行驶故障日志人工恢复，回程须指定 --arm")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
     parser.add_argument("--calibration-dir", type=Path, default=live_pick.DEFAULT_CALIBRATION_DIR)
     parser.add_argument("--empty", action="store_true", help="仅回程，现场已确认双爪空载")
@@ -426,9 +433,11 @@ def main(argv=None):
     if args.resume_prepared and (args.direction != "outbound" or args.resume_carry or args.resume_drive
                                  or not (args.check or args.execute)):
         parser.error("--resume-prepared 仅适用于 outbound --check 或 --execute，不可与其他恢复入口混用")
-    if args.resume_drive and (args.direction != "carry" or not args.server or args.start_localization
-                              or args.resume_carry):
-        parser.error("--resume-drive 仅搭配 carry 和 --server，不能与定位启动或抓瓶恢复混用")
+    if args.resume_drive and (args.direction not in ("carry", "return") or not args.server
+                              or args.start_localization or args.resume_carry or args.empty):
+        parser.error("--resume-drive 仅搭配持瓶 carry 或 return 和 --server，不能与定位启动或抓瓶恢复混用")
+    if args.resume_drive and args.direction == "return" and not args.arm:
+        parser.error("回程断点恢复须用 --arm 指定原持瓶侧")
     if args.resume_carry and (args.direction != "outbound" or not (args.check or args.execute)):
         parser.error("--resume-carry 只适用于 outbound --check 或 --execute")
     if (args.check or args.execute or args.start_localization) and not args.server:

@@ -1614,6 +1614,30 @@ class TripTests(TestCase):
         self.assertTrue(drive["stop_probe_ok"] and drive["stopped"] and drive["released"])
         self.assertFalse(r.jobs or r.restarts or self.pick.calls)
 
+    def test_manual_drive_legacy_watchdog_gap_requires_confirmed_matching_stop(self):
+        path = self.slow_map_checkpoint()
+        log = json.loads(path.read_text())
+        drive = log["steps"][-1]
+        del drive["map_interruptions"], drive["precheck"]
+        last = drive["samples"][-1]
+        log["error"] = drive["trial_error"] = "RobotError 恢复检查期间地图位姿断帧"
+        event = dict(stage=4, pose=last["pose"], progress_m=last["progress_m"], watchdog=True,
+                     verified=False, stop_ack=True, stop_ms=19., zero_ack=True,
+                     attempts=[dict(attempt=1, error="GetPoseStream 超时"), dict(attempt=2)])
+        args = ("carry", "--resume-drive", str(path))
+        for change in (dict(stop_ack=False), dict(zero_ack=False), dict(stop_ms=250.),
+                       dict(verified=True), dict(progress_m=0.), dict(stage=2), dict(attempts=[])):
+            with self.subTest(change=change):
+                drive["recoveries"] = [event | change]
+                path.write_text(json.dumps(log))
+                self.assertEqual(self.cli(*args, "--check"), 1)
+                self.assertFalse(self.rig.calls)
+        drive["recoveries"] = [event]
+        path.write_text(json.dumps(log))
+        self.assertEqual(self.cli(*args, "--check"), 0, self.output.getvalue())
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.commands)
+
     def test_slow_map_resume_requires_consistent_fault_and_checkpoint(self):
         path = self.slow_map_checkpoint()
         original = path.read_text()
@@ -1770,6 +1794,248 @@ class TripTests(TestCase):
         self.assertEqual(self.pick.grips["left"], .489)
         self.pick_connect.assert_not_called()
         self.openai.assert_not_called()
+
+    def return_checkpoint(self):
+        route = load_standard_route("return_home")
+        completed = []
+        for i, stage in enumerate(route.stages[:2], 1):
+            goal = list(vars(stage.goal).values())
+            completed.append(dict(stage=i, actual=goal, goal=goal))
+        common = dict(server="offline:50051", backend="sdk", map_name=route.map_name, ok=False)
+        error = "RobotError 起点不符，位置偏差 0.22 cm，航向差 +3.18°"
+        checkpoint = dict(stage=3, progress_m=0., pose=[.176, -1.173, radians(130.45)])
+        event = dict(**checkpoint, watchdog=True, verified=False, stop_ack=True, stop_ms=38.,
+                     zero_ack=True, attempts=[dict(attempt=1)])
+        drive = dict(**common, trial=route.name, trial_error=error, released=True, stopped=True,
+                     origin=list(vars(route.start).values()), stages=completed, recoveries=[event],
+                     samples=[dict(**checkpoint, v=0., w=-.12, write_ms=123.)])
+        log = dict(**common, direction="return", arm="right", right_opening_rad=.512,
+                   error=error, steps=[dict(trial="prepare", ok=True), drive])
+        path = self.directory / "return.json"
+        path.write_text(json.dumps(log))
+        self.rig.p = BaseGoal(.176, -1.171, radians(127.27))
+        self.rig.height = .50
+        self.pick.grips.update(left=0., right=.511)
+        return path
+
+    def test_manual_return_resumes_only_remaining_stages_then_lowers(self):
+        args = ("return", "--arm", "right", "--resume-drive", str(self.return_checkpoint()))
+        r = self.rig
+        self.assertEqual(self.cli(*args, "--check"), 0, self.output.getvalue())
+        with patch("builtins.input", return_value="NO"):
+            self.assertEqual(self.cli(*args, "--execute"), 1)
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.commands or r.jobs)
+        request = r._request_once
+
+        def stop_ok(path, body, *, timeout_s):
+            reply = request(path, body, timeout_s=timeout_s)
+            return {"ok": True} if path == "stop" else reply
+
+        with patch("builtins.input", return_value="RESUME"), patch.object(r, "_request_once", stop_ok):
+            self.assertEqual(self.cli(*args, "--execute"), 0, self.output.getvalue())
+        drive, finish = self.log()["steps"]
+        self.assertEqual([s["stage"] for s in drive["stages"]], [3, 4, 5])
+        self.assertLess(drive["samples"][0]["w"], 0.)
+        self.assertTrue(drive["stop_probe_ok"] and drive["stopped"] and drive["released"])
+        self.assertEqual(finish["trial"], "finish")
+        self.assertEqual([j["target"] for j in r.jobs], [.40])
+        self.assertFalse(r.restarts or self.pick.calls)
+
+    def run_manual_trip(self, path, *, returning=True, rc=0, fail_probe=0):
+        r = self.rig
+        send = r._request_once
+        probes = []
+
+        def stop_ok(name, body, *, timeout_s):
+            reply = send(name, body, timeout_s=timeout_s)
+            if name != "stop":
+                return reply
+            probes.append(len(r.commands))
+            return {} if len(probes) == fail_probe else {"ok": True}
+
+        direction, arm = ("return", "right") if returning else ("carry", "left")
+        with patch("builtins.input", return_value="RESUME") as confirm, patch.object(r, "_request_once", stop_ok):
+            self.assertEqual(self.cli(direction, "--arm", arm, "--resume-drive", str(path), "--execute"),
+                             rc, self.output.getvalue())
+        confirm.assert_called_once()
+        self.assertIsNone(r._token)
+        return self.log()["steps"][0], probes
+
+    def test_manual_return_recovers_502_at_goal_and_across_stages(self):
+        path = self.return_checkpoint()
+        r = self.rig
+        flags = r.motion_flags
+        faults = []
+
+        def intermittent(*args, **kwargs):
+            if r.mode == 2 and len(r.commands) >= 2:
+                v, w = r.commands[-1]
+                if ((not faults and not v and not w and r.commands[-2][1] < 0)
+                        or (len(faults) == 1 and v > 0 and r.p.y_m > -.55)
+                        or (len(faults) == 2 and r.p.y_m > -.1 and w < -.1 and not v)):
+                    faults.append(len(r.commands))
+                    raise TransientReadError("控制台 RobotStatus/GetRobotStatus HTTP 502")
+            return flags(*args, **kwargs)
+
+        with patch.object(r, "motion_flags", intermittent):
+            drive, probes = self.run_manual_trip(path)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual([e["stage"] for e in drive["recoveries"]], [3, 4, 5])
+        self.assertTrue(all(e["verified"] for e in drive["recoveries"]))
+        self.assertTrue(drive["recoveries"][0]["settle_only"])
+        self.assertGreater(r.commands[faults[0]][0], 0)  # 验收通过后直接进入直行
+        for i in faults[1:]:
+            self.assertEqual(r.commands[i], (0., 0.))
+        self.assertEqual([s["stage"] for s in drive["stages"]], [3, 4, 5])
+        self.assertEqual([j["target"] for j in r.jobs], [.40])
+        self.assertFalse(r.restarts)
+
+    def test_manual_return_restarts_map_in_stages_four_and_five(self):
+        path = self.return_checkpoint()
+        r = self.rig
+        r.drop_map = lambda: r.p.y_m > -.55
+        def after_restart():
+            if len(r.restarts) == 1:
+                r.drop_map = lambda: r.p.y_m > -.1 and r.p.yaw_rad < 1.3
+        r.on_restart = after_restart
+        drive, probes = self.run_manual_trip(path)
+        self.assertEqual(len(probes), 3)
+        self.assertEqual([e["stage"] for e in drive["map_interruptions"]], [4, 5])
+        self.assertEqual([s["stage"] for s in drive["stages"]], [3, 4, 5])
+        self.assertEqual([j["target"] for j in r.jobs], [.40])
+        self.assertEqual(self.log()["original_opening_rad"], .512)
+
+    def test_manual_drive_map_loss_at_goal_does_not_repeat_stage(self):
+        path = self.drive_checkpoint()
+        r = self.rig
+        r.drop_map = lambda: (len(r.commands) >= 2 and r.commands[-2][0] > 0
+                              and r.commands[-1] == (0., 0.))
+        drive, probes = self.run_manual_trip(path, returning=False)
+        event, = drive["map_interruptions"]
+        self.assertEqual(event["stage"], 2)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [2, 3, 4, 5])
+        self.assertEqual(sum(s["stage"] == 2 and not (s["v"] or s["w"]) for s in drive["samples"]), 1)
+        self.assertFalse(r.jobs or self.pick.calls)
+
+    def test_manual_return_stops_if_second_stop_probe_fails(self):
+        path = self.return_checkpoint()
+        r = self.rig
+        r.drop_map = lambda: r.p.y_m > -.55
+        drive, probes = self.run_manual_trip(path, rc=1, fail_probe=2)
+        self.assertFalse(drive["stop_probe_ok"])
+        self.assertFalse(any(v or w for v, w in r.commands[probes[1]:]))
+        self.assertFalse(r.jobs)
+
+    def test_manual_drive_no_progress_exhausts_original_budget(self):
+        path = self.drive_checkpoint()
+        r = self.rig
+        r.drop_map = lambda: r.mode == 2
+        drive, probes = self.run_manual_trip(path, returning=False, rc=1)
+        self.assertIn("定位连续 3 次恢复失败", self.log()["error"])
+        self.assertEqual(len(probes), 4)
+        self.assertTrue(all(e["stage"] == 2 for e in drive["map_interruptions"]))
+        self.assertFalse(any(v or w for v, w in r.commands))
+
+    def test_manual_drive_watchdog_recovers_with_initial_stop_probe(self):
+        path = self.drive_checkpoint()
+        r = self.rig
+        send = r._request_once
+        expired = []
+
+        def slow(name, body, *, timeout_s):
+            reply = send(name, body, timeout_s=timeout_s)
+            if name == "status?page=arms" and r.commands and r.commands[-1][0] > 0 and not expired:
+                expired.append(len(r.commands))
+                r.sleep(.26)
+            return reply
+
+        with patch.object(r, "_request_once", slow):
+            drive, stops = self.run_manual_trip(path, returning=False)
+        event, = drive["recoveries"]
+        self.assertTrue(event["watchdog"] and event["stop_ack"] and event["zero_ack"] and event["verified"])
+        self.assertEqual(event["stage"], 2)
+        self.assertEqual(len(stops), 2)
+        self.assertEqual(r.commands[expired[0]], (0., 0.))
+        self.assertEqual(r.calls.count("control/acquire"), 1)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [2, 3, 4, 5])
+
+    def test_manual_return_persistent_502_after_zero_never_starts_next_stage(self):
+        path = self.return_checkpoint()
+        r = self.rig
+        flags = r.motion_flags
+        failures = []
+
+        def offline(*args, **kwargs):
+            if r.mode == 2 and len(r.commands) >= 2 and not any(r.commands[-1]):
+                failures.append(len(r.commands))
+                raise TransientReadError("控制台 RobotStatus/GetRobotStatus HTTP 502")
+            return flags(*args, **kwargs)
+
+        with patch.object(r, "motion_flags", offline):
+            drive, _ = self.run_manual_trip(path, rc=1)
+        event, = drive["recoveries"]
+        self.assertTrue(event["settle_only"])
+        self.assertEqual(len(event["attempts"]), 3)
+        self.assertFalse(event["verified"] or drive["stages"] or r.jobs)
+        self.assertFalse(any(v or w for v, w in r.commands[failures[0]:]))
+
+    def test_manual_return_follows_legacy_502_chain_across_stages(self):
+        original = self.return_checkpoint()
+        route = load_standard_route("return_home")
+        error = "控制台 RobotStatus/GetRobotStatus HTTP 502"
+        common = dict(server="offline:50051", backend="sdk", map_name=route.map_name, ok=False)
+        def interrupted(parent, index, pose, progress, previous_progress):
+            stage = route.stages[index-2]
+            goal = list(vars(stage.goal).values())
+            drive = dict(**common, trial=route.name, trial_error="TransientReadError "+error,
+                         stopped=True, released=True, stop_probe_ok=True, stop_probe_ms=20.,
+                         resume_stage=index-1, resume_progress_m=previous_progress, origin=goal,
+                         stages=[dict(stage=index-1, actual=goal, goal=goal)],
+                         samples=[dict(stage=index-1), dict(stage=index, t=5., pose=pose, write_ms=8.,
+                                   v=.05 if index == 4 else 0., w=0. if index == 4 else -.12,
+                                   progress_m=progress)],
+                         feedback_errors=[dict(stage=index, t=5.1, source="guard.health", error=error)])
+            log = dict(**common, direction="return", arm="right", right_opening_rad=.511,
+                       error=drive["trial_error"], steps=[drive], operator_confirmed=True,
+                       original_opening_rad=.512, resume_drive=str(parent))
+            path = self.directory / f"interrupted-{index}.json"
+            path.write_text(json.dumps(log))
+            return path, log
+        fourth, first = interrupted(original, 4, [.1193, -.5192, 1.671], .645, 0.)
+        fifth, _ = interrupted(fourth, 5, [.0706, -.0402, 1.2], 0., .645)
+        r = self.rig
+        r.p = BaseGoal(.0706, -.0402, 1.2)
+        drive, _ = self.run_manual_trip(fifth)
+        self.assertEqual([s["stage"] for s in drive["stages"]], [5])
+        self.assertEqual([j["target"] for j in r.jobs], [.40])
+
+        r.calls.clear()
+        for key, value in (("released", False), ("stopped", False), ("stop_probe_ok", False),
+                           ("stages", []), ("resume_stage", 4), ("feedback_errors", [])):
+            with self.subTest(field=key):
+                broken = first | {"steps": [first["steps"][0] | {key: value}]}
+                fourth.write_text(json.dumps(broken))
+                self.assertEqual(self.cli("return", "--arm", "right", "--resume-drive", str(fifth)), 1)
+        fourth.write_text(json.dumps(first | {"resume_drive": str(fifth)}))
+        self.assertEqual(self.cli("return", "--arm", "right", "--resume-drive", str(fifth)), 1)
+        self.assertFalse(r.calls)
+
+    def test_manual_return_checks_direction_grip_and_watchdog_before_control(self):
+        path = self.return_checkpoint()
+        args = ("--arm", "right", "--resume-drive", str(path), "--execute")
+        self.assertEqual(self.cli("carry", *args), 1)
+        self.assertEqual(self.cli("return", "--arm", "left", "--resume-drive", str(path), "--execute"), 1)
+        self.pick.grips["right"] = .65
+        self.assertEqual(self.cli("return", *args), 1)
+        self.pick.grips["right"] = .511
+        log = json.loads(path.read_text())
+        log["steps"][-1]["recoveries"][-1]["zero_ack"] = False
+        path.write_text(json.dumps(log))
+        self.assertEqual(self.cli("return", *args), 1)
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.commands or self.rig.jobs)
 
     def test_return_detects_right_for_read_only_check(self):
         self.rig.p = load_standard_route("return_home").start
