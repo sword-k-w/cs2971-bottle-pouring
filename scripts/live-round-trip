@@ -28,7 +28,7 @@ if (( manual && manual_volume )); then usage >&2; exit 2; fi
 
 cd -P "$(dirname "$0")/.."
 root=$PWD
-robot_ip=${ROBOT_IP:-192.168.31.125}
+robot_ip=${ROBOT_IP:-192.168.31.126}
 color=${COLOR:-red}
 position=${POSITION:-}
 target_ml=${TARGET_ML-40}

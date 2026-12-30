@@ -114,7 +114,7 @@ held = pick_bottle(devices, "blue", console=console,
 使用抓瓶与移动共用的[项目根目录环境](README.md#python-环境)。在仓库根目录执行只读检查。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --check
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --check
 ```
 
 默认模式读取双臂状态，调用控制台目录中四个只读相机 RPC，解码 JPEG 和毫米深度 PNG。四图设备时间差上限为 0.5 秒。此模式不调用 GPT，也不申请控制权。只读通过只表示采集成功。头部深度和 RGB 的尺寸、光学坐标系不同，不能按同一像素直接取深度。
@@ -124,7 +124,7 @@ held = pick_bottle(devices, "blue", console=console,
 在终端环境设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`，后者也可用 `--model` 指定。模型须支持四图输入和严格 JSON Schema。不要将密钥写入仓库、标定文件或命令参数。以下命令向模型发送本次四图并打印识别结果，会产生 API 费用，无运动和控制权申请。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color blue --identify
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color blue --identify
 ```
 
 ### 实测标定
@@ -200,7 +200,7 @@ held = pick_bottle(devices, "blue", console=console,
 仅在需要额外限制开度时使用。先核实设备状态并退出底盘驾驶。在现场监护下用网页控制台夹稳有支撑的目标瓶，停稳后指定原瓶位文件。以下以左近位置为例。采样期间网页可保留控制权，程序不发动作、不调用 GPT。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/calibration/left_near.json --record-grip left
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color green --calibration grab_and_move/calibration/left_near.json --record-grip left
 ```
 
 现场核对夹持和支撑后输入 `held`。程序读取 5 次新反馈，拒绝极差超过 0.02 rad 或接近开闭限位的读数。核对中位数 ±0.04 rad 的建议区间后输入 `save` 写入指定瓶位文件。该区间仅用于开度检查，不能证明瓶子已夹稳。
@@ -214,10 +214,10 @@ held = pick_bottle(devices, "blue", console=console,
 执行前核实控制台无人占用、双爪空载、底盘驾驶关闭、双臂停稳、设备健康、现场可急停。若 `body`、`left_gripper`、`right_gripper` 报 error，仅在现场逐项确认是已知常驻误报后输入 `verified`。抓瓶及暂放重抓不检查充电状态。供电故障、急停、活动故障及其他组件异常仍会阻止执行。输入 `start` 后申请控制权。控制台未设置模式时，按提示核实后输入 `joint` 切换关节模式，程序必须读到模式 1 才能执行。现场核实路径、瓶子和两爪状态后按提示逐步确认。以下四条命令分开运行，**每次结束都要现场处理持瓶并复位，不能连续粘贴运行**。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color red --execute
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --execute
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color blue --execute
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color yellow --execute
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color red --execute
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color green --execute
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color blue --execute
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color yellow --execute
 ```
 
 - 执行时重新采集和识别。按提示核对目标颜色和 GPT 返回的具体瓶位，输入瓶位名确认。每次移动前核对起点、目标、整段路径净空和当前夹持状态。等待 GPT 和人工输入期间持续发送控制台心跳。超过 60 秒或状态变化时拒绝使用旧观测下发动作。
@@ -243,10 +243,10 @@ held = pick_bottle(devices, "blue", console=console,
 
 仅用于前往暂放点上方时仍需移动、上次 `is_final_step=false` 且中止后没有新指令的情况。操作爪须仍夹稳直立悬空的目标瓶，另一爪空载。原任务可为成功移动后观测中止，或上述模式读取冲突。后者必须带左侧原瓶位及同一失败任务的记录，并核对中止前实测位姿。请先只读核对。
 
-完整去程可使用 `live_trip outbound --color green --server 192.168.31.125:50051 --resume-carry <恢复记录路径> --check`。按实际瓶色和记录路径替换，现场确认负载、路线净空和急停值守后将 `--check` 换为 `--execute`。联测使用免人工确认策略，从悬空移瓶继续至托盘 2 倾倒准备位。普通去程日志缺少完整设备快照，不能直接作为恢复记录。下方 `live_pick` 示例只完成抓瓶。
+完整去程可使用 `live_trip outbound --color green --server 192.168.31.126:50051 --resume-carry <恢复记录路径> --check`。按实际瓶色和记录路径替换，现场确认负载、路线净空和急停值守后将 `--check` 换为 `--execute`。联测使用免人工确认策略，从悬空移瓶继续至托盘 2 倾倒准备位。普通去程日志缺少完整设备快照，不能直接作为恢复记录。下方 `live_pick` 示例只完成抓瓶。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-carry grab_and_move/test/runs/resume.carry.green.json --check
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-carry grab_and_move/test/runs/resume.carry.green.json --check
 ```
 
 现场状态符合时将 `--check` 换为 `--execute`。按提示输入 `resume` 后重新采集四图，GPT 识别操作爪悬空夹持的瓶子。仅此模式允许瓶顶被夹爪挡住时返回空瓶顶像素，仍须确认颜色、持瓶臂、瓶身中心及瓶底。核对后输入 `carry`。从当前实测位姿规划剩余移动和调姿，移动前逐步核对目标和路径后输入 `move`。下降后确认桌面支撑及瓶身与盘沿净距至少 7 cm 才能输入 `release`。
@@ -256,7 +256,7 @@ held = pick_bottle(devices, "blue", console=console,
 仅适用于暂放下降已完成、瓶底已稳放在托盘同侧桌面、操作爪仍夹住目标瓶、另一爪空载且尚未发送松爪指令的情况。使用与本次下降任务对应的本地记录。以下为绿瓶示例。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-release grab_and_move/test/runs/resume.release.green.json --check
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-release grab_and_move/test/runs/resume.release.green.json --check
 ```
 
 只读核对通过且现场状态未变时，保留 `--resume-release` 及路径，将 `--check` 换为 `--execute`。按提示核实夹持及桌面支撑后输入 `resume`，核对 GPT 重新识别的桌面目标后输入 `table`。再次确认瓶底受支撑、瓶身距盘左缘至少 7 cm 后输入 `release`。程序会在松爪前复核最后任务、位姿和夹爪开度。松爪后近排先撤离再水平重抓，远排原地下降重抓，随后抬升 10 cm。若已松爪或状态不明，勿使用该记录。
@@ -266,7 +266,7 @@ held = pick_bottle(devices, "blue", console=console,
 仅适用于目标瓶已直立暂放在托盘同侧桌面、操作爪已张开（近排已撤离，远排仍在瓶身两侧）、双爪空载、水平重抓的末端请求在规划阶段明确未下发的情况。需要本次失败对应的本地恢复记录。以下为绿瓶示例，先只读比对。
 
 ```bash
-.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.125:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-regrasp grab_and_move/test/runs/resume.green.json --check
+.venv/bin/python -m grab_and_move.test.live_pick --server 192.168.31.126:8088 --color green --calibration grab_and_move/test/runs/pick.green.json --resume-regrasp grab_and_move/test/runs/resume.green.json --check
 ```
 
 确认现场状态后，将最后一个参数换成 `--execute`。保留 `--resume-regrasp` 和文件路径，省略它们会从托盘抓取重新开始。程序核对控制台的失败任务、标定、双臂位姿及关节、开度、升降、头部和底盘。输入 `resume` 授权接管，GPT 用新四图识别桌上目标，现场核实后输入 `table`。水平重抓时使用实测位姿重新规划，原失败目标仅作为拒绝记录。仍需逐次确认 `move`、`close` 及 `held`。完成重抓后从新闭爪位置累计抬升 10 cm。

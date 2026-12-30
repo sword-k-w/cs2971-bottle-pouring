@@ -81,7 +81,7 @@ async def test_halfway(server, client, model, *, verified_warnings=()):
 ```
 
 - 传入 `approach` 时，起点为粗调结束时的持瓶臂实测关节角，`arm` 必须与粗调位姿的坐标系一致。绑定时复核六个关节。共享视觉往返提供 `approach.sweep` 时，目标只允许在起点和本轮路径检查得到的 `approach.sweep.end_j6_deg` 之间。预测出液点仍保存在 `approach.preview.end_j6_deg`，两者可以不同。独立粗调未提供 `sweep` 时仍限于起点和预测出液点之间。执行时不会重做视觉估计或检测液流。
-- 单独运行 `--approach-only` 后命令行会退出，不保存粗调对象。若上层已独立验证运动路径，可用 `wrist = J6Controller("192.168.31.125:8088", arm="left")` 将此刻实测角作为起点。未传 `approach` 时只应用关节限位，J6 参考范围为 ±1.71 rad，约 ±97.98°。该范围不代表现场净空。
+- 单独运行 `--approach-only` 后命令行会退出，不保存粗调对象。若上层已独立验证运动路径，可用 `wrist = J6Controller("192.168.31.126:8088", arm="left")` 将此刻实测角作为起点。未传 `approach` 时只应用关节限位，J6 参考范围为 ±1.71 rad，约 ±97.98°。该范围不代表现场净空。
 - 独立模式构造时只读状态，每个方法单独获取并释放控制权。调用间隙没有后台持瓶监测。重抓、移动机身、改变场景或其他任务接管后须重新确认起点和路径。
 - `verified_warnings` 默认空。仅在现场逐项确认常驻误报后，传入本次核实的组件名集合，限 `body`、`left_gripper`、`right_gripper`。例如只核实机身误报时传 `{"body"}`。活动故障、急停和供电异常仍会阻止执行。
 
