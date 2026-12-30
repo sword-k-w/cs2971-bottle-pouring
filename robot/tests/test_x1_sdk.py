@@ -7,9 +7,9 @@ how failures surface. Real behavior stays a real-machine verification item.
 import dataclasses
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from robot.errors import RobotError, RobotTimeout
+from robot.errors import ConsoleReadError, RobotError, RobotTimeout, TransientReadError
 from robot.x1_sdk import _STATUS_POLL_TRIES, X1SdkConnection
 
 
@@ -244,6 +244,53 @@ class SdkConnectionTests(unittest.TestCase):
         self.assertEqual([c[1] for c in self.sdk.stub_calls["ChassisControllerStub"]],
                          ["get_odometry"])
         self.assertIn("get_robot_status", [c[1] for c in self.sdk.stub_calls["RobotStatusStub"]])
+
+    def test_sdk_status_window_closes_even_on_error(self):
+        self._archive_stubs()
+        self.assertIsNone(self.connection.last_status_read)
+
+        def fail(*args, **kwargs):
+            self.assertEqual(self.connection.last_status_read, (100., None))
+            self.connection._clock = lambda: 100.05
+            raise TimeoutError
+
+        self.connection._stubs["status"].get_robot_status = fail
+        with self.assertRaises(TimeoutError):
+            self.connection.read_state(.2, ("start", "odom"))
+        self.assertEqual(self.connection.last_status_read, (100., 100.05))
+
+    def test_console_error_body_is_nonblocking_bounded_and_never_echoed(self):
+        for data, category in (
+            (b'{"error":"previous read still pending; no duplicate sent","token":"secret"}', "read_pending"),
+            (b"DEADLINE_EXCEEDED secret", "deadline_exceeded"),
+            (b"<html>secret</html>", "unknown"),
+            (BlockingIOError(), "unknown"),
+        ):
+            with self.subTest(category=category), patch("robot.x1_sdk.HTTPConnection") as http:
+                conn = http.return_value
+                response = conn.getresponse.return_value
+                response.status = 502
+                response.read1.side_effect = [data]
+                with self.assertRaises(TransientReadError) as caught:
+                    self.connection.route_request("rpc", {"key": "RobotStatus/GetRobotStatus", "data": {}}, .14)
+                exc = caught.exception
+                self.assertIsInstance(exc, ConsoleReadError)
+                self.assertEqual((exc.status, exc.category), (502, category))
+                self.assertNotIn("secret", str(exc))
+                conn.sock.setblocking.assert_called_once_with(False)
+                response.read1.assert_called_once_with(2048)
+                response.read.assert_not_called()
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
+    def test_console_command_502_is_not_a_retryable_read(self):
+        with patch("robot.x1_sdk.HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.status = 502
+            with self.assertRaisesRegex(RobotError, "console_stop_failed") as caught:
+                self.connection._console("stop", "POST")
+            self.assertNotIsInstance(caught.exception, TransientReadError)
+            response.read1.assert_not_called()
 
     def test_read_state_rejects_unknown_devices(self):
         self._archive_stubs()

@@ -346,6 +346,26 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertIn("pour attempt=2", self.stdout.getvalue())
         self.assertIn("40 / 40 mL", self.stdout.getvalue())
 
+    def test_idle_alert_uses_cached_status_and_matches_log(self):
+        notified = Event()
+        original = LiveOutput.idle
+
+        def inspect(output, runtime, message):
+            before = self.connection.calls.copy()
+            original(output, runtime, message)
+            if runtime.status.device == "left_gripper":
+                self.assertEqual(self.connection.calls, before)
+                notified.set()
+
+        self.connection.command_hook.side_effect = lambda *args: self.assertTrue(notified.wait(2))
+        with patch.object(LiveOutput, "idle", inspect):
+            self.assertEqual(self.invoke("--warn-s", "0.05"), 0, self.stdout.getvalue())
+        message = next(r["message_text"] for r in self.rows()
+                       if r["kind"] == "idle" and "设备=left_gripper" in r["message_text"])
+        self.assertIn("未收到新的步骤报告", message)
+        self.assertIn("执行状态=EXECUTING 最近反馈=#", message)
+        self.assertIn(message, self.stdout.getvalue())
+
     def test_periodic_snapshot_during_action_uses_cached_feedback(self):
         self.config["status_interval_s"] = .01
         sampled = Event()
@@ -388,6 +408,33 @@ class LiveRunnerTests(unittest.TestCase):
         self.assertEqual(result["error"], "camera_disconnected")
         self.assertEqual(self.connection.calls.count("acquire"), 1)
         self.assertEqual(self.connection.calls[-2:], ["release", "close"])
+
+    def test_route_failure_keeps_step_and_distinct_stop_evidence(self):
+        def bind(config, task, progress, **options):
+            def fail(devices):
+                progress("pick color=red")
+                progress("prepare_move")
+                progress("to_tray_2")
+                progress("阶段 1 反馈中断，已发零速。")
+                options["route_log"]({"route": "to_tray_2", "stopped": True, "released": True})
+                raise RuntimeError("控制台 rpc HTTP 502")
+
+            return replace(self.bindings, grasp_factory=fail), config.adapter
+
+        with patch("controller.live_runner._bindings", side_effect=bind):
+            self.assertEqual(self.invoke(), 1)
+        row = self.rows()[-1]
+        self.assertEqual((row["failed_at"], row["failed_step"]), ("GRASPING", "to_tray_2"))
+        self.assertTrue(row["route_stopped"] and row["route_released"])
+        self.assertFalse(row["stop"]["confirmed"])
+        self.assertEqual(row["stop"]["request_status"], "sent")
+        for text in ("持瓶去程", "路线底盘停稳=已确认", "路线控制权释放=已确认",
+                     "整机停止请求=已发送", "整机停稳未确认", "控制台 rpc HTTP 502"):
+            self.assertIn(text, self.stdout.getvalue())
+        summary, = summarize([self.log])
+        self.assertEqual(summary.failed_step, "to_tray_2")
+        self.assertTrue(summary.route_stopped and summary.route_released)
+        self.assertFalse(summary.stop_confirmed)
 
     def test_release_error_does_not_erase_completed_task(self):
         self.connection.release_hook.side_effect = OSError("release failed")

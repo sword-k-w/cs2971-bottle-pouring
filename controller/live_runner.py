@@ -6,10 +6,12 @@ import json
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from importlib import import_module
 from math import isfinite
 from pathlib import Path
 from threading import TIMEOUT_MAX
+from typing import Any
 from urllib.parse import urlsplit
 
 from robot.feedback import RobotFeedback
@@ -27,6 +29,7 @@ from .adapters.live import (
 )
 from .adapters.round_trip import RoundTrip
 from .adapters.volume import ManualVolumeReader
+from .diagnostics import failure_text
 from .interfaces import VolumeReader
 from .live_status import LiveOutput, ReportingReader
 from .monitor import monitor_progress
@@ -247,7 +250,7 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
             log=log, scenario=scenario, operator=operator,
         )
         with runtime, output.monitor(runtime, log, config.status_interval_s), monitor_progress(
-            log, lambda msg: output.emit("idle", msg, message_text=msg), warn_s=warn_s, check_s=check_s,
+            log, partial(output.idle, runtime), warn_s=warn_s, check_s=check_s,
         ):
             result = controller.run(task, initial_volume_ml=0.0)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - record third-party driver failures
@@ -256,16 +259,18 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     if runtime is not None:
         output.sample(runtime, log)
     stop = runtime.stop_result if runtime else None
-    record: dict[str, object]
+    record: dict[str, Any]
     if result is None:
         record = {
             "task": asdict(task), "scenario": scenario, "session_id": runtime.session_id if runtime else None,
             "manual_pour": manual_pour, "volume_source": output.volume_source,
             "success": False, "completed": False, "goal_reached": False, "stop": stop_record(stop),
+            "failed_step": None,
         }
     else:
         record = result_record(result, output.volume_source, stop, mode="live")
         record.pop("mode")
+        record.update(output.routes.get(record["failed_step"], {}))
     if error:
         record["success"] = False
     message = f"completed={record['completed']} goal_reached={record['goal_reached']}"
@@ -276,7 +281,12 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     if result and result.error:
         message += f"  {result.error}"
     if stop:
-        message += f"  停止原因 {stop.reason}  停稳确认={stop.confirmed}"
+        message += f"  停止原因 {stop.reason}"
+    evidence = record.get("stop") or {}
+    details = failure_text(record.get("failed_step"), record.get("route_stopped"), record.get("route_released"),
+                           evidence.get("request_status"), evidence.get("confirmed"))
+    if details:
+        message += f"  {details}"
     if error:
         message += f"  {error}"
     output.emit("result", message, runtime_error=error, **record)

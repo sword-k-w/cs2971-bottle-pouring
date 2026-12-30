@@ -31,14 +31,15 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Callable, Collection, Mapping
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse
 from math import isfinite, radians
+from socket import socket
 from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any, Literal
 
 from ._checks import finite, text
-from .errors import ConsoleJointConflict, RobotError, RobotTimeout, TransientReadError
+from .errors import ConsoleJointConflict, ConsoleReadError, RobotError, RobotTimeout
 from .feedback import SensorFrame
 from .results import Device
 from .types import Vector3
@@ -63,6 +64,31 @@ _STATE_DEVICES = {
     "head": ("head", "get_pose"),
     "odom": ("chassis", "get_odometry"),
 }
+
+
+def _read_error_category(response: HTTPResponse, sock: socket | None) -> str:
+    # This one-shot connection closes immediately. Never wait for an error body
+    # during a drive or copy arbitrary server text into the task log.
+    if sock is None:
+        return "unknown"
+    try:
+        sock.setblocking(False)
+        data = (response.read1(2048) or b"").lower()
+    except (HTTPException, OSError, ValueError):
+        return "unknown"
+    for marker, category in (
+        (b"previous read still pending", "read_pending"),
+        (b"deadline_exceeded", "deadline_exceeded"),
+        (b"deadline exceeded", "deadline_exceeded"),
+        (b"resource_exhausted", "resource_exhausted"),
+        (b"connection refused", "connection_refused"),
+        (b"unavailable", "unavailable"),
+        (b"timed out", "timeout"),
+        (b"timeout", "timeout"),
+    ):
+        if marker in data:
+            return category
+    return "unknown"
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -101,6 +127,7 @@ class X1SdkConnection:
         self._stop_lock = Lock()
         self._stop_requested = Event()
         self._stop_sent = False
+        self.last_status_read: tuple[float, float | None] | None = None
 
     # -- session -----------------------------------------------------------
 
@@ -190,8 +217,13 @@ class X1SdkConnection:
         unknown = set(devices) - set(_STATE_DEVICES) - {"start"}
         if unknown:
             raise RobotError(f"unknown_state_devices:{','.join(sorted(unknown))}")
-        status = json.loads(stubs["status"].get_robot_status(
-            sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s).json)
+        started = self._clock()
+        self.last_status_read = (started, None)
+        try:
+            reply = stubs["status"].get_robot_status(sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s)
+        finally:
+            self.last_status_read = (started, self._clock())
+        status = json.loads(reply.json)
         # The robot status report is always required; the caller selects the
         # remaining devices so chassis-only rounds stay light.
         round_data: dict[str, Mapping] = {
@@ -603,6 +635,7 @@ class X1SdkConnection:
             payload = json.dumps(body).encode() if body is not None else \
                 (b"{}" if method == "POST" else None)
             connection.request(method, "/api/" + path, body=payload, headers=headers)
+            sock = connection.sock  # getresponse may detach a Connection: close socket.
             response = connection.getresponse()
             if path == "joints" and response.status == 409:
                 raise ConsoleJointConflict("console_joints_conflict")
@@ -613,7 +646,7 @@ class X1SdkConnection:
                 (path == "rpc" and body and body.get("key") in (
                     "RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"))
             ):
-                raise TransientReadError(f"控制台 {path} HTTP {response.status}")
+                raise ConsoleReadError(path, response.status, _read_error_category(response, sock))
             if response.status != 200 and not (pose_request and 200 <= response.status < 300):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())

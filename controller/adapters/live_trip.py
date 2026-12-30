@@ -14,7 +14,7 @@ from grab_and_move.console_feedback import (
 from grab_and_move.test import live_pivot, live_trip
 from grab_and_move.test import live_round_trip as trip
 from grab_and_move.test.pick_console import PickHTTP
-from robot.errors import RobotError
+from robot.errors import ConsoleReadError, RobotError
 from robot.x1_route import X1Route
 
 from .console import RuntimeConsoleAdapter
@@ -81,18 +81,26 @@ class _RouteConsole(_CarryConsole):
     def authorize_drive(self):
         self.route.authorize_drive()
 
-    def _record_error(self, endpoint, started, error):
-        self.errors.append({"endpoint": endpoint, "started_s": started,
-                            "elapsed_ms": 1000*(monotonic()-started), "error": str(error)})
+    def _record_error(self, endpoint, started, error, timeout_s=None):
+        record = {"endpoint": endpoint, "started_s": started,
+                  "elapsed_ms": 1000*(monotonic()-started), "error": str(error)}
+        if timeout_s is not None:
+            record["timeout_ms"] = 1000*timeout_s
+        if isinstance(error, ConsoleReadError):
+            record.update(http_status=error.status, category=error.category)
+        window = getattr(self.route.connection, "last_status_read", None)
+        if window is not None:
+            record.update(sdk_status_started_s=window[0], sdk_status_finished_s=window[1])
+        self.errors.append(record)
 
-    def _call(self, path, body=None, *, timeout_s=1.):
+    def _request_once(self, path, body, *, timeout_s):
+        # TripConsole has already reserved time for braking and capped this request.
         started = monotonic()
         try:
-            return super()._call(path, body, timeout_s=timeout_s)
+            return self.route.request(path, body, timeout_s)
         except Exception as exc:
-            # Only record the endpoint. Never retain headers, tokens or request bodies.
             endpoint = body.get("key", path) if path == "rpc" and body else path
-            self._record_error(endpoint, started, exc)
+            self._record_error(endpoint, started, exc, timeout_s)
             raise
 
     def check_load(self, execution):
@@ -103,9 +111,6 @@ class _RouteConsole(_CarryConsole):
             # A successful arms response can still contain a stale grip sample.
             self._record_error("status?page=arms", started, exc)
             raise
-
-    def _request_once(self, path, body, *, timeout_s):
-        return self.route.request(path, body, timeout_s)
 
     def release(self, timeout_s=5.):
         self.route.change(acquire=False, timeout_s=timeout_s)

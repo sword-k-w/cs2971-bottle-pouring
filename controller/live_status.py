@@ -13,6 +13,7 @@ from robot.supervision import SessionStatus
 from robot.x1_offline import OfflineFeedback
 from robot.x1_runtime import X1Runtime
 
+from .diagnostics import ROUTES, route_evidence
 from .interfaces import VolumeReader
 from .state_machine import TaskEvent, TaskLog, TaskState
 from .types import Mode, VolumeReading
@@ -40,6 +41,7 @@ class LiveOutput:
         self.lock = Lock()
         self.write_error: OSError | None = None
         self._last_warnings: tuple[str, ...] = ()
+        self.routes: dict[str, dict[str, bool | None]] = {}
 
     def emit(self, kind: str, message: str, **fields: object) -> None:
         with self.lock:
@@ -65,8 +67,21 @@ class LiveOutput:
             message = ""  # ReportingReader already printed the sample.
         self.emit("event", message, state=event.state, progress=event.progress)
 
+    def idle(self, runtime: X1Runtime, message: str) -> None:
+        status = runtime.status
+        report = runtime.latest_sample
+        feedback = "暂无可用反馈"
+        if report and report.feedback:
+            feedback = f"#{report.feedback.sample_seq} {report.feedback.health}"
+        elif report and report.rejections:
+            feedback = "已拒绝 " + " | ".join(report.rejections)
+        message += f"  设备={status.device or '-'} 执行状态={status.motion} 最近反馈={feedback}"
+        self.emit("idle", message, message_text=message)
+
     def route_feedback(self, record: dict) -> None:
         try:
+            if record.get("route") in ROUTES:
+                self.routes[record["route"]] = route_evidence(record)
             self.emit("route_feedback", "", **record)
         except (TypeError, ValueError) as exc:
             # A malformed diagnostic must not hide the original route failure.

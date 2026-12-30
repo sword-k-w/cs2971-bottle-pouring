@@ -13,6 +13,15 @@ class TransientReadError(StateReadError):
     """Transport failure of a read-only operation, never a rejected command."""
 
 
+class ConsoleReadError(TransientReadError):
+    """A retryable console response with a bounded, non-sensitive diagnosis."""
+
+    def __init__(self, path: str, status: int, category: str) -> None:
+        self.status = status
+        self.category = category
+        super().__init__(f"控制台 {path} HTTP {status} ({category})")
+
+
 class MapStreamUnavailable(StateReadError):
     """No fresh map samples. Does not include status, command or frame errors."""
 
