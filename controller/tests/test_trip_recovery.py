@@ -15,7 +15,7 @@ from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.test import live_pivot
 from grab_and_move.test.test_live_pick import Console
 from grab_and_move.test.test_live_trip import TripRig
-from robot.errors import RobotError, StopUnconfirmed
+from robot.errors import ConsoleReadError, RobotError, StopUnconfirmed
 from robot.tests.test_x1_runtime import FakeX1, build, make_round
 from robot.tests.test_x1_sdk import build as sdk_build
 from robot.x1_route import manual_pour_control
@@ -360,6 +360,10 @@ class TripRecoveryTests(TestCase):
                     and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"):
                 indexes.append(len(r.commands))
                 r.sleep(.025)
+                if len(indexes) == 1:
+                    self.connection.last_status_read = (r.now - .01, None)
+                    raise ConsoleReadError("rpc", 502, "read_pending")
+                self.connection.last_status_read = (r.now - .01, r.now)
                 raise TimeoutError("simulated")
             return original(path, body)
 
@@ -373,9 +377,15 @@ class TripRecoveryTests(TestCase):
         self.assertLess(row["recoveries"][-1]["t"] - row["recoveries"][0]["t"], 30.)
         self.assertEqual(len(row["feedback_errors"]), 4)
         self.assertEqual(len(row["console_errors"]), 4)
+        first = row["console_errors"][0]
+        self.assertEqual((first["http_status"], first["category"]), (502, "read_pending"))
+        self.assertAlmostEqual(first["sdk_status_started_s"] - first["started_s"], .015)
+        self.assertIsNone(first["sdk_status_finished_s"])
+        self.assertIsNotNone(row["console_errors"][-1]["sdk_status_finished_s"])
         for error in row["console_errors"]:
             self.assertEqual(error["endpoint"], "RobotStatus/GetRobotStatus")
             self.assertAlmostEqual(error["elapsed_ms"], 25.)
+            self.assertTrue(0 < error["timeout_ms"] < 1000)
         self.assertNotIn("trial_error", row)
         self.assertTrue(row["stopped"] and row["released"])
         self.assertTrue(all(r.commands[index] == (0., 0.) for index in indexes))

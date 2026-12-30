@@ -328,12 +328,18 @@ python -m controller.run --mode live --config controller/live.local.json \
 默认追加到 `logs/live.jsonl`，可用 `--log` 指定独立文件。每行含 UTC 时间、`run_id`、`mode` 和 `kind`。首行记录参数与标定编号，设备会话建立后可按 `session_id` 关联采样和结果。
 
 - `start` 记录任务、场景和生效参数。日志无法打开时不会连接设备。
-- `event` 记录阶段、动作进度、倾倒次数与目标角度。`idle` 记录原有的进展超时提醒。
+- `event` 记录阶段、动作进度、倾倒次数与目标角度。`idle` 记录未收到新步骤报告的提醒，附本阶段最近步骤、设备、执行状态和最近一次反馈。提醒复用已有采样，不触发停车。长时间抓瓶或摆姿期间也可能收到提醒，可对照相邻 `sample` 检查关节变化。
 - `sample` 记录连接、控制权、心跳、当前设备、请求编号、双臂、夹爪、底盘、头部、升降及告警。终端用 `?` 表示缺测，JSON 保留 `null` 或 `UNKNOWN`。
 - `lift_check` 记录升降两路高度不一致时的原始读数、主机接收时间和时间差 `skew_ms`。仅当控制台升降任务仍在执行、唯一拒绝原因是两路高度不一致且本轮还有时间时，连续重读关节和升降各一次。重读通过记为 `resampled`，只表示这一帧反馈可用。不会重发动作，静止时的一致性检查和动作结束后的目标高度检查照旧。
-- `route_feedback` 在持瓶去程或返程退出后写入，包括失败退出。`console_errors` 记录控制台接口、耗时和原始报错，`feedback_errors` 记录行驶阶段和采样耗时，`recoveries` 记录逐次复核结果。`map_interruptions` 和 `read_interruptions` 记录退出速度模式后处理的中断。缺少某类记录表示本段未记录该类事件。这里的 `stopped`、`released` 仅对应路线模块的底盘停稳和控制权释放复核，整机停止证据见 `result`。
+- `route_feedback` 在持瓶去程或返程退出后写入，包括失败退出。`console_errors` 记录控制台请求异常和夹持遥测失效，`feedback_errors` 记录行驶阶段和采样耗时，`recoveries` 记录逐次复核结果。`map_interruptions` 和 `read_interruptions` 记录退出速度模式后处理的中断。缺少某类记录表示本段未记录该类事件。
 - `reading` 每次实际读取一行，包含目标、读数、状态与原因。补读不增加倾倒次数。
-- `result` 分别记录归位完成、液量达标、失败阶段、停止证据与运行时错误。即使退出时抛出 `StopUnconfirmed`，原始任务错误仍会保留。
+- `result` 分别记录归位完成、液量达标、失败阶段、失败步骤、停止证据与运行时错误。即使退出时抛出 `StopUnconfirmed`，原始任务错误仍会保留。
+
+**排查路线中断**　按 `run_id` 和路线查看 `route_feedback.console_errors`。失败请求记录接口 `endpoint`、主机单调时钟起点 `started_s`、耗时 `elapsed_ms` 和实际传入的超时值 `timeout_ms`。行驶时超时值可能因预留停车时间而缩短。收到响应后发现夹持读数过期的记录没有请求超时值。
+
+只读请求返回 HTTP 502、503 或 504 时，记录 `http_status` 和 `category`。从当时可读的响应正文中最多取 2048 字节匹配已知错误，如 `read_pending`（上次读取仍在等待）和 `deadline_exceeded`。未匹配或正文尚未到达时记 `unknown`。不等待正文，不记录响应原文、请求体或令牌。最近一次 SDK 状态读取的起止时间为 `sdk_status_started_s` 和 `sdk_status_finished_s`，与 `started_s` 使用同一主机时钟。结束时间为 `null` 表示记录时仍在读取。时间重叠不能单独证明请求冲突。
+
+**核对停止结果**　路线失败时，`route_stopped` 和 `route_released` 仅表示该段路线的底盘停稳与控制权释放复核。整机停止请求见 `stop.request_status`，整机停稳确认仍以 `stop.confirmed` 为准。`no_lease` 表示交接期间未确认控制权，公共执行层没有发出整机停止请求。`sent` 表示请求已发出，仍需检查停稳证据。`partial`、`unavailable`、`unknown` 分别表示部分设备确认已发送、无法取得请求证据、发送情况未知。整机停稳未确认时须现场核实。
 
 退出码 0 表示离线配置检查通过，或实际任务成功且日志写入正常。1 表示任务、运行时或记录失败，2 表示参数或配置有误。
 
@@ -352,6 +358,7 @@ python3 -m controller.summary logs/*.jsonl --csv logs/runs.csv
 - `attempts` 统计倾倒，补读不增加次数。`pauses` 只统计进入暂停状态的次数。
 - `measured_ml` 取最终程序读数，读数未知时留空，保留此前读数的任务也遵守这条规则。`relative_error_pct` 为液量差绝对值除以目标液量再乘 100。组均值只使用有最终读数的轮次。
 - `success`、`completed`、`goal_reached` 分别表示程序成功、归位完成、程序判定液量达标。失败阶段、任务原因、停止证据和运行时错误分列保留。
+- `failed_at` 保留状态机阶段，`failed_step` 取该阶段本次进入后最后可识别的步骤，恢复提示和告警不会覆盖步骤。例如 `GRASPING` 下的 `pick`、`prepare_move` 和 `to_tray_2` 分别表示抓瓶、移动准备和持瓶去程。无法判断时留空。旧日志可从结果内的事件和同轮、同方向的路线记录补齐。CSV 另列 `route_stopped`、`route_released`、`stop_request` 和 `stop_confirmed`，缺失证据留空。
 
 如有裁判实测值，可在导出的表中填写真机任务的 `judge_ml` 列，保留完整 `run_id`，另存为 UTF-8 CSV。也可以单独准备仅含 `run_id,judge_ml` 两列的文件。空读数跳过，模拟任务、找不到对应任务或同一轮有多条读数时拒绝关联。
 
