@@ -280,7 +280,7 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                 for failure in rejected:
                     d, a = pinch_error(target, failure.target, model.tcp)
                     check(d > 1e-9 or a > 1e-7, f"GPT 重复了被拒绝的目标，未下发。{failure.error}")
-            # Catch only a local planning rejection. Never retry a submitted motion here.
+            # Only a local rejection or a verified pre-motion rejection may replan.
             try:
                 if reply["action"] == "j6_ready":
                     # Recompute with this frame's new grip fit and rim, not the hint sent to GPT.
@@ -295,15 +295,14 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):
                     raise PosePlanRejected(f"累计行程超限，剩余指垫行程 {1000*(limits.total_m-distance):.3f} mm，"
                                            f"剩余转角 {limits.total_deg-rotation_deg:.3f}°")
+                print(f"[{stage}] 第 {moves+1} 步目标 {target}", flush=True)
+                actual, joints = driver.move(target)
             except PosePlanRejected as exc:
                 check(replans < MAX_REPLANS_PER_STAGE, f"[{stage}] 重规划次数耗尽，未下发。{exc}")
                 replans += 1
                 rejected.append(RejectedPlan(seq, view.pose, target, str(exc)))
                 print(f"[{stage}] 未下发，{exc}。重新采图规划 {replans}/{MAX_REPLANS_PER_STAGE}", flush=True)
                 continue
-            print(f"[{stage}] 第 {moves+1} 步目标 {target}", flush=True)
-            try:
-                actual, joints = driver.move(target)
             except ObservationDrift as exc:
                 # LiveDriver can raise this only at its final pre-submit check.
                 refreshes = _retry_observation(stage, refreshes, exc)

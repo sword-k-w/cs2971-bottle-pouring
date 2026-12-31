@@ -39,7 +39,7 @@ from time import monotonic, sleep
 from typing import Any, Literal
 
 from ._checks import finite, text
-from .errors import ConsoleJointConflict, ConsoleReadError, RobotError, RobotTimeout
+from .errors import ConsoleJointConflict, ConsolePose502, ConsoleReadError, RobotError, RobotTimeout
 from .feedback import SensorFrame
 from .results import Device
 from .types import Vector3
@@ -639,6 +639,8 @@ class X1SdkConnection:
             response = connection.getresponse()
             if path == "joints" and response.status == 409:
                 raise ConsoleJointConflict("console_joints_conflict")
+            if path == "pose" and method == "POST" and response.status == 502:
+                raise ConsolePose502()
             pose_request = path in ("joints", "lift", "pose", "gripper", "status?page=arms",
                                     "status?page=lift-head", "status?page=chassis")
             if response.status in (502, 503, 504) and (

@@ -990,6 +990,44 @@ class SessionTests(TestCase):
         self.assertEqual(self.api.chat.completions.create.call_count, 4)
         self.assertEqual(self.http.pose_count, 0)
 
+    def test_lost_pose_reply_recovers_once_and_still_checks_settled_feedback(self):
+        self.offset()
+        self.http.lost_pose_replies.add(1)
+        with self.session as driver:
+            align(driver, self.planner, ARM)
+            self.assertFalse(driver.adjusting)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_verified_unsent_502_replans_from_fresh_approach_frame(self):
+        self.http.lost_pose_replies.add(1)
+        self.http.pose_failures[1] = dict(state="failed", phase="planning", progress=0.,
+                                          error="路径不可达，未下发运动")
+        frames = []
+
+        def plan(**request):
+            data = unpack(request)
+            reply = self.observation(data, rim=J6_RIM)
+            if data["stage"] == "approach":
+                frames.append(data["capture_seq"])
+                if len(frames) == 1:
+                    reply.update(action="move", position_m=(np.array(POSE.position_m)+[.002, 0., 0.]).tolist(),
+                                 rpy_deg=POSE.rpy_deg)
+                else:
+                    failure, = data["rejected_plans"]
+                    self.assertFalse(failure["motion_sent"])
+                    self.assertIn("502", failure["error"])
+                    reply.update(data["current"]["left"], action="j6_ready")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = plan
+        with self.session as driver:
+            result = align(driver, self.planner, ARM, approach_only=True)
+            self.assertFalse(driver.adjusting)
+        self.assertEqual(frames, [2, 3])
+        self.assertEqual(result.moves, 0)
+        self.assertEqual(self.http.pose_count, 1)
+
     def test_failed_job_no_retry(self):
         self.offset()
         self.http.pose_failures[1] = dict(state="failed", error="reject")
@@ -1134,7 +1172,8 @@ class SessionTests(TestCase):
     def prepared(self):
         self.http.q = np.deg2rad(POUR_POSE_DEG["left"])
         self.http.positions["left"] = ARM.fk(self.http.q)
-        self.http.job = dict(kind="joints", state="cancelled", progress=1., finished=self.http.t, error=None)
+        self.http.job = dict(id="prepared", kind="joints", state="cancelled", progress=1.,
+                             finished=self.http.t, error=None)
         self.http.component_errors = {"body", "left_gripper", "right_gripper"}
 
     def test_check_cli_uses_real_preparation_targets_without_acquiring(self):

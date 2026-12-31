@@ -333,8 +333,10 @@ class WristTests(ConsoleCase):
     def test_drift_or_grip_loss_prevents_dispatch(self):
         wrist = J6Controller("offline")
         self.grip += .05
-        with self.assertRaisesRegex(RobotError, "开度"):
+        with self.assertRaisesRegex(RobotError, "开度") as caught:
             wrist.rotate_j6(3, 5).result(timeout=2)
+        self.assertIn("baseline=0.501 drift=0.05", str(caught.exception))
+        self.assertIn("stage=console_before_motion arm=left J6=32.0000°", str(caught.exception))
         self.grip -= .05
         wrist = J6Controller("offline")
         self.positions["left"][4] += .02
@@ -380,6 +382,13 @@ class WristTests(ConsoleCase):
 
     def test_expired_gripper(self):
         self.assert_abort(lambda s: s["reading_times"].update(left_grip=self.t - 3), "过期")
+
+    def test_poll_reports_lost_grip_and_missing_joint_without_other_requests(self):
+        def lose_contact(status):
+            status["readings"]["health"]["execution"]["is_holding_object"] = False
+            status["arm_poll_paused"] = True
+
+        self.assert_abort(lose_contact, r"夹持未确认.*stage=console_poll arm=left J6=unknown.*contact=False")
 
     def test_timeout_waiting_for_new_feedback(self):
         self.assert_abort(lambda s: s.update(arm_poll_paused=True), "超时", RobotTimeout)

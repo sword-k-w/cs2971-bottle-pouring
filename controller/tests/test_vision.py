@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from controller.adapters.vision import SharedVision, Vision
 from controller.examples.module_fixtures import prepare_pour
 from controller.tests.test_live import LIVE_LIMITS, build, upright_round
-from robot.errors import RobotError
+from robot.errors import ConsolePose502, RobotError
 from robot.tests.test_x1_runtime import FakeX1
 from robot.x1_sdk import X1SdkConnection
 
@@ -83,6 +83,9 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(self.http.calls)
 
     def test_pick_place_with_original_slot_and_one_lease(self):
+        self.pick_and_place()
+
+    def pick_and_place(self):
         from grab_and_move.test import test_live_place
 
         self.configure_pick()
@@ -175,6 +178,19 @@ class VisionTests(unittest.TestCase):
             self.runtime.finish()
 
     def test_handoff_after_moving_uses_the_final_fit_and_joints(self):
+        self.approach_and_handoff()
+
+    def test_shared_approach_accepts_verified_pose_after_502(self):
+        def lost(path, method, token, body):
+            reply = self.request(path, method, token, body)
+            if path == "pose":
+                raise ConsolePose502()
+            return reply
+
+        self.sdk._console_client = lost
+        self.approach_and_handoff()
+
+    def approach_and_handoff(self):
         from controller.x1_site import pinch_pose
         from grab_and_move import HeldBottle
         from grab_and_move.test import test_pivot as pivot
@@ -330,6 +346,41 @@ class VisionTests(unittest.TestCase):
             load.return_value.OpenAI.assert_not_called()
             plan.bind.assert_not_called()
             self.assertFalse(self.fake.calls)
+
+    def test_shared_pose_502_keeps_original_grant_and_observes_existing_job(self):
+        posts = []
+        phases = set()
+
+        def lose_reply(path, method, token, body):
+            reply = self.request(path, method, token, body)
+            if path == "pose":
+                posts.append(body)
+                if self.runtime.phase not in phases:
+                    phases.add(self.runtime.phase)
+                    raise ConsolePose502()
+            return reply
+
+        self.sdk._console_client = lose_reply
+        self.pick_and_place()
+        self.assertEqual(phases, {"grasp", "reset"})
+        self.assertGreater(len(posts), 1)
+        self.assertEqual(posts.count(posts[0]), 1)
+
+    def test_shared_pose_502_without_new_job_stops_without_replay(self):
+        self.configure_pick()
+        posts = []
+
+        def refuse(path, method, token, body):
+            if path == "pose":
+                posts.append(body)
+                raise ConsolePose502()
+            return self.request(path, method, token, body)
+
+        self.sdk._console_client = refuse
+        with self.assertRaisesRegex(RobotError, "未确认新任务"), self.runtime:
+            self.vision.pick(self.runtime.grasp(), "red")
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(self.runtime.phase, "stopped")
 
     def test_ambiguous_pose_reply_is_never_retried(self):
         self.sdk._console_client = send = Mock(side_effect=TimeoutError("lost reply"))
@@ -856,6 +907,18 @@ class VisionTests(unittest.TestCase):
 
 
 class VisionHttpTests(unittest.TestCase):
+    def test_pose_502_has_a_distinct_non_retryable_write_error(self):
+        sdk = X1SdkConnection("offline.invalid:50051")
+        sdk._token = "shared"
+        with patch("robot.x1_sdk.HTTPConnection") as connect:
+            http = connect.return_value
+            http.getresponse.return_value.status = 502
+            with self.assertRaises(ConsolePose502):
+                sdk.submit_pose("left", (.1, 0., .2), (0., 0., 0.), .4)
+            http.request.assert_called_once()
+            with self.assertRaisesRegex(RobotError, "console_gripper_failed"):
+                sdk.submit_gripper("left", .4, .2, .4)
+
     def test_async_pose_submission_uses_lease_and_fixed_speeds(self):
         import json
         from math import radians

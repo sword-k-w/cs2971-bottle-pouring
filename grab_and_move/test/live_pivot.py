@@ -10,6 +10,7 @@ from time import monotonic, sleep
 import numpy as np
 
 from grab_and_move.console_feedback import fresh_stamp, holding_opening
+from grab_and_move.pick import PosePlanRejected
 from grab_and_move.pick_confirmation import ConfirmationFree, ConfirmationPolicy, HumanConfirmation
 from grab_and_move.pivot import J6_POUR_TILT_DEG, ArmModel, check, validate_motion, vector
 from grab_and_move.pivot_control import TiltController, align, check_capture_pose, check_pose
@@ -18,9 +19,9 @@ from grab_and_move.prepare_pour import pour_targets, joint_degrees
 from grab_and_move.test.live_pick import DEFAULT_CALIBRATION_DIR, load_calibration
 from grab_and_move.test.live_round_trip import joint_arrival
 from grab_and_move.test.pick_console import (BEFORE_CONTROL, REQUIRED, PickHTTP, check_calibration, check_pose_job,
-                                            confirm_site_warnings, endpoint, healthy, opening, pose_command,
-                                            site_warnings, stationary, unchanged)
-from robot.errors import RobotTimeout
+                                            confirm_site_warnings, endpoint, healthy, opening, recover_pose_502,
+                                            site_warnings, stationary, submit_pose, unchanged)
+from robot.errors import ConsolePose502, RobotTimeout
 
 
 def snapshot(images, status, side="left"):
@@ -174,11 +175,20 @@ class LiveDriver:
 
     def move(self, target):
         before = self.recheck()
-        with self.lock:
-            self.active()
-            self.adjusting = True
-            job_id = self.http._submit_job("pose", pose_command(self.side, target))
         deadline = monotonic()+25.
+        try:
+            with self.lock:
+                self.active()
+                self.adjusting = True
+                job_id = submit_pose(self.http, self.side, target)
+        except ConsolePose502:
+            # Never hold the emergency-stop lock during the read-only recovery.
+            try:
+                job_id = recover_pose_502(self.http, before, self.side, target, self.cal, self.warnings,
+                                          self.active, self._held, deadline)
+            except PosePlanRejected:
+                self.adjusting = False
+                raise
         previous = None
         cutoff = before["time"]
         while monotonic() < deadline:

@@ -15,6 +15,7 @@ from grab_and_move.pick_check import CheckResult, human_check, planner_check
 from grab_and_move.pick_confirmation import AutomaticConfirmation
 from grab_and_move.pick_gpt import BottleDetection, EndPose, ImageSet, Snapshot, build_request, gpt_pose_planner
 from grab_and_move.pick_plan import PlanError
+from grab_and_move.pour_console import ConsoleHTTPError
 from grab_and_move.test.live_pick import (
     DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration, main, position_calibration,
 )
@@ -40,8 +41,16 @@ class Console(PickHTTP):
         self.pose_failures = {}
         self.grip_changes = {}
         self.pose_count = 0
+        self.lost_pose_replies = set()
         self.mode = 1
         self.energy = dict(has_power_fault=False, is_charging=False)
+
+    def _submit_job(self, path, body):
+        job_id = super()._submit_job(path, body)
+        if path == "pose" and self.pose_count in self.lost_pose_replies:
+            self._submitted_job_id = None
+            raise ConsoleHTTPError("pose", 502)
+        return job_id
 
     def capture(self, seq, timeout_s=6., *, guard=None):
         before, after = self.status(), self.status()
@@ -86,7 +95,8 @@ class Console(PickHTTP):
             self.pose_count += 1
             if self.pose_count in self.grip_changes:
                 self.grips[arm] = self.grip_changes[self.pose_count]
-            self.job = dict(id=len(self.calls), kind="pose-"+arm, state="succeeded", progress=1., finished=self.t)
+            self.job = dict(id=len(self.calls), kind="pose-"+arm, state="succeeded", progress=1.,
+                            started=self.t, finished=self.t+.01)
             if self.pose_count in self.pose_failures:
                 self.job.update(self.pose_failures[self.pose_count])
             else:
@@ -1899,6 +1909,32 @@ class LivePickTest(TestCase):
             self.assertEqual(s["subtask_start"], stages[0]["subtask_start"])
         self.assertEqual(sum(k == "gripper" for k, _ in self.http.calls), 4)
 
+    def test_pose_502_requires_new_observation_after_verified_refusal(self):
+        self.http.lost_pose_replies.update((1, 2))
+        self.http.pose_failures[1] = dict(state="failed", phase="checking_scene", progress=0.,
+                                          error=MODE_READ_PENDING)
+        self.http.pose_failures[2] = dict(state="failed", phase="planning", progress=0.,
+                                          error="触及关节限位，未下发运动")
+        frames = []
+
+        def replan(**request):
+            data = unpack(request)
+            if data.get("subtask", {}).get("action") == "grasp":
+                frames.append(data["capture_seq"])
+            if "rejected_plans" not in data:
+                return self.model(**request)
+            rejection, = data["rejected_plans"]
+            self.assertFalse(rejection["motion_sent"])
+            self.assertIn("502", rejection["error"])
+            pose = data["arms"]["right"]["endpoint"]
+            pose["position_m"][0] += .015
+            return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **pose))
+
+        self.api.chat.completions.create.side_effect = replan
+        self.assertEqual(self.run_trial().arm, "right")
+        self.assertEqual(frames, [2, 3, 4])
+        self.assertEqual(sum(path == "control/acquire" for path, _ in self.http.calls), 1)
+
     def test_mode_conflict_is_bounded_and_checks_post_failure_state(self):
         failure = dict(state="failed", phase="checking_scene", progress=0., error=MODE_READ_PENDING)
         for case in ("limit", "moved", "replaced", "stale", "lost", "mode"):
@@ -1995,6 +2031,81 @@ class LivePickTest(TestCase):
                 with self.subTest(path=path), self.assertRaises(TimeoutError):
                     client._call(path, {})
                 self.assertEqual(send.call_count, 1)
+
+    def test_pose_502_binds_running_job_and_never_dispatches_twice(self):
+        self.http.lost_pose_replies.add(1)
+        original = self.http.readings
+        states = iter(("old", "running", "succeeded"))
+
+        def delayed():
+            status = original()
+            if self.http.pose_count == 1:
+                state = next(states, None)
+                if state == "old":
+                    status["job"] = {}
+                elif state == "running":
+                    status["job"].update(state="running", phase="command_sent", progress=.5, finished=None)
+            return status
+
+        with patch.object(self.http, "readings", side_effect=delayed):
+            self.assertEqual(self.run_trial().arm, "right")
+        self.assertEqual(self.http.pose_count, sum("输入 move" in c.args[0] for c in self.inputs.call_args_list))
+        self.assertEqual(sum(path == "control/acquire" for path, _ in self.http.calls), 1)
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_pose_502_ambiguous_status_never_replans_or_opens_gripper(self):
+        self.enterContext(patch("grab_and_move.pour_console.monotonic", side_effect=lambda: self.http.t))
+        self.enterContext(patch("grab_and_move.pour_console.sleep"))
+        for case in ("missing", "wrong_arm", "stale", "replaced", "lost_lease", "off_target",
+                     "target_mismatch", "started_motion", "drift_on_rejection", "missing_finished",
+                     "stale_feedback", "wrong_target", "motion_sent"):
+            with self.subTest(case=case):
+                self.http = Console()
+                self.http.lost_pose_replies.add(1)
+                original = self.http.readings
+                count = 0
+
+                def status():
+                    nonlocal count
+                    reply = original()
+                    if not self.http.pose_count:
+                        return reply
+                    count += 1
+                    job = reply["job"]
+                    if case == "missing":
+                        job.clear()
+                    elif case == "wrong_arm":
+                        job["kind"] = "pose-left"
+                    elif case == "stale":
+                        job["started"] = 1.
+                    elif case == "replaced" and count > 1:
+                        job["id"] = "another"
+                    elif case == "lost_lease":
+                        reply["mine"] = False
+                    elif case == "off_target":
+                        reply["readings"]["right_pose"]["pose"]["position"]["x"] += .03
+                    elif case == "target_mismatch":
+                        job["xyz"] = [0., 0., 0.]
+                    elif case == "wrong_target":
+                        job["target"] = {"side": "left"}
+                    elif case == "stale_feedback":
+                        reply["reading_times"]["right_pose"] = 0.
+                    elif case == "motion_sent":
+                        job.update(state="failed", phase="planning", motion_sent=True,
+                                   progress=0., error="路径不可达，未下发运动")
+                    elif case == "missing_finished":
+                        job.pop("finished")
+                    elif case in ("started_motion", "drift_on_rejection"):
+                        if case == "started_motion" and count == 1:
+                            job.update(state="running", phase="command_sent", progress=.1)
+                        else:
+                            job.update(state="failed", phase="planning", progress=0., error="路径不可达，未下发运动")
+                    return reply
+
+                with patch.object(self.http, "readings", side_effect=status), self.assertRaises(RobotError):
+                    self.run_trial()
+                self.assertEqual(self.http.pose_count, 1)
+                self.assertEqual([p for p, _ in self.http.calls[-2:]], ["stop", "control/release"])
 
     def test_interrupted_camera_read_discards_first_group(self):
         client = PickHTTP("offline.invalid")

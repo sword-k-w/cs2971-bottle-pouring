@@ -140,14 +140,37 @@ class J6Controller:
         """Return J6 to this grasp's starting angle."""
         return self.rotate_j6_to(self.ready_deg, speed_deg_s)
 
-    def _monitor(self, status, *, before_control=False):
-        self._observe(status)
-        healthy(status, warnings=self._warnings, before_control=before_control)
+    def _monitor(self, status, *, before_control=False, stage="console_poll"):
+        try:
+            self._observe(status)
+            healthy(status, warnings=self._warnings, before_control=before_control)
+        except TransientReadError:
+            raise  # Preserve the existing read retry policy.
+        except RobotError as exc:
+            raise RobotError(f"{exc} {self._diagnosis(status, stage)}") from exc
         if not before_control and status.get("mine") is not True:
             raise RobotError("控制台控制权已丢失")
-        if (self._opening is not None
-                and abs(status["readings"][self._arm + "_grip"]["position"] - self._opening) > .04):
-            raise RobotError("持瓶侧夹爪开度变化超过 0.04 rad")
+        if self._opening is not None:
+            drift = abs(status["readings"][self._arm + "_grip"]["position"] - self._opening)
+            if drift > .04:
+                raise RobotError(f"持瓶侧夹爪开度变化超过 0.04 rad baseline={self._opening:.8g} "
+                                 f"drift={drift:.8g} {self._diagnosis(status, stage)}")
+
+    def _diagnosis(self, status, stage):
+        readings = status.get("readings") or {}
+        health = readings.get("health") or {}
+        motion = health.get("motion") or {}
+        contact = (health.get("execution") or {}).get("is_holding_object")
+        opening = (readings.get(self._arm + "_grip") or {}).get("position")
+        joint = "unknown"
+        if not status.get("arm_poll_paused"):
+            try:
+                joint = f"{joint_degrees(status, self._arm)[5]:.4f}°"
+            except (RobotError, KeyError, TypeError, ValueError, IndexError):
+                pass  # Never mask the monitor failure with missing joint data.
+        return (f"stage={stage} arm={self._arm} J6={joint} opening_rad={opening} "
+                f"contact={contact} moving={motion.get('is_moving')} "
+                f"navigating={motion.get('is_navigating')} drive_enabled={(status.get('drive') or {}).get('enabled')}")
 
     def _stationary(self, status):
         readings = status["readings"]
@@ -160,7 +183,8 @@ class J6Controller:
                 and max(map(abs, speeds)) < .05)
 
     def _at_rest(self, status, *, before_control=False):
-        self._monitor(status, before_control=before_control)
+        self._monitor(status, before_control=before_control,
+                      stage="console_bind" if before_control else "console_before_motion")
         job = status.get("job") or {}
         if ((job and (job.get("state") != "succeeded" or job.get("error")))
                 or status.get("arm_poll_paused") or not self._stationary(status)):

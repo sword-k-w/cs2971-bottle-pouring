@@ -33,6 +33,7 @@ from grab_and_move.test.pick_console import (
 )
 from pouring.arm_executor import ArmRobotPourExecutor
 from robot.errors import RobotError, StopUnconfirmed
+from robot.feedback import hold_feedback
 from robot.interfaces import ArmRobot, Robot, RobotView
 from robot.j6_limits import within_j6_return
 from robot.supervision import SupervisionPolicy
@@ -282,9 +283,12 @@ def physical_hold(state, session_id, axis_local, arm) -> PourState:
     from scipy.spatial.transform import Rotation  # type: ignore[import-untyped]
 
     policy = SupervisionPolicy(measured_only=True)
-    require(state.session_id == session_id and policy.accepts_health(state) and policy.accepts_idle(state)
-            and policy.accepts_contact(state, arm) and holding_opening(state.grippers[arm].opening_rad, arm),
-            "未确认停稳或持瓶")
+    checks = {"session": state.session_id == session_id, "health": policy.accepts_health(state),
+              "idle": policy.accepts_idle(state), "contact": policy.accepts_contact(state, arm),
+              "opening": holding_opening(state.grippers[arm].opening_rad, arm)}
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise RobotError(f"未确认停稳或持瓶 failed={','.join(failed)} {hold_feedback(state, arm)}")
     q = state.arms[arm].tcp_pose.quaternion_xyzw
     x, y, z = Rotation.from_quat(q).apply(axis_local)
     tilt = degrees(atan2(hypot(x, y), z))

@@ -14,7 +14,7 @@ from threading import TIMEOUT_MAX
 from typing import Any
 from urllib.parse import urlsplit
 
-from robot.feedback import RobotFeedback
+from robot.feedback import RobotFeedback, hold_feedback
 from robot.supervision import SupervisionLimits, SupervisionPolicy
 from robot.x1_offline import AdapterLimits, PinchPose
 from robot.x1_runtime import InverseKinematics, X1Runtime, X1RuntimeConfig
@@ -277,11 +277,22 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     if manual_pour:
         message = f"手动试倒 completed={record['completed']}  未测量液量"
     if result and result.pour:
-        message += f"  倾倒 {result.pour.attempts} 次  读数 {result.pour.measured_ml} mL"
+        message += f"  倾倒 {result.pour.attempts} 次"
+        if result.pour.measured_ml is not None:
+            message += f"  读数 {result.pour.measured_ml} mL"
+        elif result.pour.last_known_ml is not None:
+            message += f"  最后有效读数 {result.pour.last_known_ml:g} mL，最终液量未知"
+        else:
+            message += "  最终液量未知"
     if result and result.error:
         message += f"  {result.error}"
     if stop:
         message += f"  停止原因 {stop.reason}"
+    if runtime is not None and runtime.rejected_hold is not None:
+        rejected, arm = runtime.rejected_hold
+        detail = f"stage=supervision sample={rejected.sample_seq} {hold_feedback(rejected, arm)}"
+        record["rejected_hold"] = detail
+        message += f"  {detail}"
     evidence = record.get("stop") or {}
     details = failure_text(record.get("failed_step"), record.get("route_stopped"), record.get("route_released"),
                            evidence.get("request_status"), evidence.get("confirmed"))

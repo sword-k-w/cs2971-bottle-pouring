@@ -401,6 +401,32 @@ class PlaceTest(TestCase):
                 self.place(arm+"_far")
             self.assertEqual(self.grips(), [(arm, 1.526), (arm, 0.)])
 
+    def test_right_far_table_regrasp_recovers_502_without_replaying_move(self):
+        self.reset("right")
+
+        def plan(**request):
+            data = unpack(request)
+            if data.get("subtask", {}).get("action") == "table_grasp":
+                self.http.lost_pose_replies.add(self.http.pose_count+1)
+            return self.model(**request)
+
+        self.api.chat.completions.create.side_effect = plan
+        self.place("right_far", confirmation=ConfirmationFree())
+        self.assertTrue(self.http.lost_pose_replies)
+        self.assertEqual(self.http.pose_count, len(self.moves))
+        self.assertEqual(self.grips(), [("right", 1.526), ("right", 0.), ("right", 1.526), ("right", 0.)])
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_pose_502_with_grip_loss_stops_before_release_or_replan(self):
+        self.reset("right")
+        self.http.lost_pose_replies.add(1)
+        self.http.grip_changes[1] = .02
+        with self.assertRaisesRegex(RobotError, "夹持开度异常"):
+            self.place("right_far", confirmation=ConfirmationFree())
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertFalse(self.grips())
+        self.assertEqual([key for key, _ in self.http.calls[-2:]], ["stop", "control/release"])
+
     def test_right_far_replans_above_tray_after_singularity(self):
         self.reset("right")
         error = "逆解在奇异点附近不连续，未下发运动"

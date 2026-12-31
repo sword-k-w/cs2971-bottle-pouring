@@ -40,6 +40,36 @@ from .source_level import FixedStartAnglePlanner, SourceLevelAnglePlanner
 from .standalone_motion import describe_failure, request_hold
 
 
+class HoldChanged(RuntimeError):
+    """A failed hold check with the evidence from that same sample."""
+
+
+@dataclass(frozen=True)
+class X2HoldSample:
+    baseline: float
+    current: float
+    drift_limit: float
+    velocity: tuple[float, float, float]
+
+    def check(self, stage: str, arm: str, j6_deg: float | None) -> tuple[bool, bool]:
+        drift = abs(self.current - self.baseline)
+        grip = drift <= self.drift_limit
+        limit = 1e-3
+        stopped = all(abs(value) <= limit for value in self.velocity)
+        if not grip or not stopped:
+            vx, vy, wz = self.velocity
+            joint = "unknown" if j6_deg is None else f"{j6_deg:.4f}°"
+            source = "last_J6" if stage == "before_return" else "J6"
+            raise HoldChanged(
+                f"hold_changed stage={stage} arm={arm} {source}={joint} "
+                f"gripper={'OK' if grip else 'FAILED'} baseline={self.baseline:.8g} "
+                f"current={self.current:.8g} drift={drift:.8g} limit={self.drift_limit:g} "
+                f"chassis={'OK' if stopped else 'FAILED'} vx={vx:.8g} vy={vy:.8g} m/s "
+                f"wz={wz:.8g} rad/s limit={limit:g}"
+            )
+        return grip, stopped
+
+
 @dataclass(frozen=True)
 class AdaptivePourConfig:
     """Bounded stop-and-measure policy settings."""
@@ -172,7 +202,12 @@ def _verified_upright(state: PourState) -> bool:
 
 def _hold_error(executor: PourExecutor, reason: str = "hold_changed") -> str | None:
     try:
-        return None if _verified_upright(executor.get_state()) else reason
+        state = executor.get_state()
+        if not state.upright or state.angle_deg != 0.0:
+            return f"{reason} stage=hold_check upright={state.upright} angle_deg={state.angle_deg:.4f}"
+        return None if _verified_upright(state) else reason
+    except HoldChanged as exc:
+        return str(exc)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - unknown feedback requires stop
         return f"{reason}: {describe_failure(exc)}"
 
@@ -232,6 +267,7 @@ class AdaptivePourController:
     ) -> PourResult:
         attempts = previous.attempts if previous else 0
         last_known = previous.last_known_ml if previous else 0.0
+        last_reading = previous.last_known_ml if previous else None
         needs_read = previous is not None
         no_change_offset_deg = 0.0
         retry: VolumePulse | None = None
@@ -260,6 +296,7 @@ class AdaptivePourController:
             if isinstance(searched, VolumeAngleSearchResult):
                 # Do not restart pouring after a lower confirmation reading.
                 last_known = searched.detected_ml
+                last_reading = searched.detected_ml
             needs_read = True
         elif previous is None and self.aligner is not None:
             try:
@@ -275,7 +312,7 @@ class AdaptivePourController:
 
         while needs_read or attempts < self.config.max_attempts:
             if error := _hold_error(executor):
-                return self._stop_failed(executor, task.target_ml, attempts, error)
+                return self._stop_failed(executor, task.target_ml, attempts, error, last_reading)
 
             pulse_sent = False
             if not needs_read:
@@ -301,19 +338,19 @@ class AdaptivePourController:
                     tilt = executor.tilt_to(pulse.command_deg, pulse.speed)
                     if not tilt.success:
                         return self._stop_failed(
-                            executor, task.target_ml, attempts, tilt.error or "tilt_failed",
+                            executor, task.target_ml, attempts, tilt.error or "tilt_failed", last_reading,
                         )
                     upright = _return_after_hold(executor, pulse.profile.hold_s, self.sleep)
                 pulse_sent = True
                 if (not upright.success or upright.state is None
                         or not _verified_upright(upright.state)):
                     return self._stop_failed(
-                        executor, task.target_ml, attempts, upright.error or "return_upright_failed",
+                        executor, task.target_ml, attempts, upright.error or "return_upright_failed", last_reading,
                     )
                 try:
                     retry = pulse.after_return(self.config.max_angle_deg, self.progress)
                 except ValueError as exc:
-                    return self._stop_failed(executor, task.target_ml, attempts, str(exc))
+                    return self._stop_failed(executor, task.target_ml, attempts, str(exc), last_reading)
                 if self.config.settle_s:
                     self.sleep(self.config.settle_s)
 
@@ -357,6 +394,7 @@ class AdaptivePourController:
             measured = reading.volume_ml
             if measured is None:
                 raise ValueError("missing_volume")
+            last_reading = measured
             if measured == task.target_ml:
                 return PourResult(True, task.target_ml, measured, attempts)
             if measured > task.target_ml:
@@ -374,7 +412,8 @@ class AdaptivePourController:
                 # A new dose needs a fresh reading. Never stack the policy's
                 # no-flow increment on top of the tracking correction.
                 if poured_delta < 0:
-                    return self._stop_failed(executor, task.target_ml, attempts, "j6_correction_reading_regressed")
+                    return self._stop_failed(executor, task.target_ml, attempts,
+                                             "j6_correction_reading_regressed", last_reading)
                 last_known = effective_measured
                 continue
             if pulse_sent and poured_delta <= self.config.no_change_delta_ml:
@@ -424,7 +463,7 @@ class AdaptivePourController:
     ) -> PourResult:
         """Return a recoverable outcome only while the verified upright hold remains valid."""
         if hold_error := _hold_error(executor):
-            return self._stop_failed(executor, target_ml, attempts, hold_error)
+            return self._stop_failed(executor, target_ml, attempts, hold_error, last_known_ml)
         return PourResult(
             False,
             target_ml,
@@ -437,9 +476,9 @@ class AdaptivePourController:
 
     @staticmethod
     def _stop_failed(
-        executor: PourExecutor, target_ml: float, attempts: int, error: str,
+        executor: PourExecutor, target_ml: float, attempts: int, error: str, last_known_ml: float | None,
     ) -> PourResult:
-        result = PourResult(False, target_ml, None, attempts, error)
+        result = PourResult(False, target_ml, None, attempts, error, last_known_ml=last_known_ml)
         try:
             executor.stop()
         except Exception as exc:
@@ -761,10 +800,14 @@ class VolumeAngleSearcher:
     ) -> None:
         try:
             state = executor.get_state()
+        except HoldChanged as exc:
+            VolumeAngleSearcher._fail_motion(executor, str(exc), attempts, last_known)
         except Exception as exc:
             VolumeAngleSearcher._fail_motion(executor, f"hold_feedback_failed: {exc}", attempts, last_known)
         if not _verified_upright(state):
-            VolumeAngleSearcher._fail_motion(executor, "hold_changed", attempts, last_known)
+            detail = (f"hold_changed stage=hold_check upright={state.upright} angle_deg={state.angle_deg:.4f} "
+                      f"grip_verified={state.grip_verified} base_stopped={state.base_stopped}")
+            VolumeAngleSearcher._fail_motion(executor, detail, attempts, last_known)
 
 
 class X2PourExecutor(PulseExecutor):
@@ -776,7 +819,7 @@ class X2PourExecutor(PulseExecutor):
         ready: PourReady,
         pourer: X2JointPourer,
         *,
-        hold_probe: Callable[[], tuple[bool, bool]],
+        hold_probe: Callable[[], X2HoldSample | tuple[bool, bool]],
         upright_tolerance_deg: float = 0.5,
     ) -> None:
         if (session.session_id != ready.robot.session_id
@@ -796,6 +839,7 @@ class X2PourExecutor(PulseExecutor):
         self.ready = ready
         self.pourer = pourer
         self.hold_probe = hold_probe
+        self._last_j6_deg: float | None = None
         self._last_probe_s = 0.0
         self.upright_tolerance_deg = upright_tolerance_deg
         self.control_epoch = control_epoch
@@ -812,8 +856,14 @@ class X2PourExecutor(PulseExecutor):
             and getattr(self.session, "control_epoch", None) == self.control_epoch
         )
 
+    def _probe(self, stage: str) -> tuple[bool, bool]:
+        sample = self.hold_probe()
+        if isinstance(sample, X2HoldSample):
+            return sample.check(stage, self.ready.arm, self._last_j6_deg)
+        return sample
+
     def _sample(
-        self, measured: tuple[float, ...] | None = None,
+        self, measured: tuple[float, ...] | None = None, *, stage: str = "hold_check",
     ) -> tuple[PourState, tuple[float, ...]]:
         if not self._bound(allow_paused=True):
             raise RuntimeError("executor_handoff_mismatch")
@@ -828,8 +878,9 @@ class X2PourExecutor(PulseExecutor):
         if (abs(angle) <= self.upright_tolerance_deg
                 or (index == 5 and self.pourer.pulse_returned is True and within_j6_return(angle))):
             angle = 0.0
+        self._last_j6_deg = degrees(measured[5])
         started = time.monotonic()
-        grip_verified, base_stopped = self.hold_probe()
+        grip_verified, base_stopped = self._probe(stage)
         self._last_probe_s = time.monotonic() - started
         if not self._bound(allow_paused=True):
             raise RuntimeError("executor_handoff_mismatch")
@@ -884,25 +935,32 @@ class X2PourExecutor(PulseExecutor):
                 if not self._bound():
                     return MotionResult(False, error="executor_handoff_mismatch")
                 started = time.monotonic()
-                grip, stopped = self.hold_probe()
+                grip, stopped = self._probe("before_return")
                 remaining = window - (time.monotonic() - started)
                 if grip is True and stopped is True and remaining > 0:
                     sleep_fn(remaining)
             else:
-                before = self.get_state()
+                before, _ = self._sample(stage="before_tilt")
                 grip, stopped = before.grip_verified, before.base_stopped
             if grip is not True or stopped is not True:
-                return MotionResult(False, error="hold_changed")
+                stage = "before_return" if target == 0 else "before_tilt"
+                return MotionResult(False, error=f"hold_changed stage={stage} grip_verified={grip} "
+                                                 f"base_stopped={stopped}")
             if not self._bound():
                 return MotionResult(False, error="executor_handoff_mismatch")
             # Use the very sample that verified all six joints. Older adapters
             # with no returned sample still require a fresh feedback read.
             measured = dispatch()
-            state, _ = self._sample(measured if isinstance(measured, tuple) else None)
+            state, _ = self._sample(measured if isinstance(measured, tuple) else None,
+                                    stage="after_return" if target == 0 else "after_tilt")
+        except HoldChanged as exc:
+            return MotionResult(False, error=str(exc))
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - SDK transport boundary
             return MotionResult(False, error=f"joint_motion_failed: {describe_failure(exc)}")
         if state.grip_verified is not True or state.base_stopped is not True:
-            return MotionResult(False, error="hold_changed")
+            stage = "after_return" if target == 0 else "after_tilt"
+            return MotionResult(False, error=f"hold_changed stage={stage} grip_verified={state.grip_verified} "
+                                             f"base_stopped={state.base_stopped}")
         if not defer_peak and abs(state.angle_deg - target) > self.upright_tolerance_deg:
             return MotionResult(False, error="target_angle_unverified")
         return MotionResult(True, state)

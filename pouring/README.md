@@ -11,6 +11,13 @@
 0 和 3 均要求未请求异常停止，且退出前重新读取反馈，确认倾倒关节回到参考位、夹爪开度漂移在限值内、底盘停稳。参考位不等于世界竖直，开度稳定也不能单独证明未滑瓶或已停流。
 结果 JSON 中的 `exit_code` 与进程退出码对应，复核异常另记 `handoff_error`。参数或写文件失败时可能没有新报告，以本次进程退出码为准。
 
+### 持瓶检查失败时怎样读日志
+
+- `hold_changed` 后的 `stage` 标明失败的检查点。`before_tilt` 和 `after_tilt` 表示倾倒前后，`before_return` 和 `after_return` 表示回位前后，`hold_check` 表示动作之外的持瓶复核。
+- 独立脚本打印夹爪初始开度、当前开度、绝对偏差和允许偏差，以及底盘速度 vx、vy（m/s）、wz（rad/s）。`FAILED` 表示该项未通过。J6 为绝对关节角。回位前只复查夹爪和底盘，`last_J6` 为上次关节采样值。
+- 总控显示已有的持物、开度、移动和导航反馈。`console_bind`、`console_before_motion`、`console_poll` 分别表示控制台绑定、动作前检查和任务轮询。后台监控拦截时，结果日志的 `rejected_hold` 保留触发拦截的反馈。未知信号不等于静止或持瓶已确认。
+- 动作失败时，`last_known_ml` 保存最近有效读数（若有），`measured_ml` 仍为空。`hold_requested` 表示请求保持当前位置，不能据此确认回位或停流。
+
 
 真机分阶段测试和验收流程见 [`docs/real-robot-pouring-test.md`](../docs/real-robot-pouring-test.md)。
 

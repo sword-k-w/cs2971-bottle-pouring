@@ -29,8 +29,11 @@ class J6ExecutorTests(TestCase):
         self.ready = NS(arm="left", preparation=NS(opening_rad=.4),
                         robot=NS(mode="live", session_id="s", handoff_id="h"),
                         bottle=NS(axis_local=(0., 0., 1.), color="red"))
-        self.feedback = NS(arms={"left": NS(positions_rad=[0.] * 5 + [radians(10)])},
-                           grippers={"left": NS(opening_rad=.4)})
+        stationary = dict(is_moving=False, health="OK")
+        self.feedback = NS(arms={"left": NS(positions_rad=[0.] * 5 + [radians(10)], **stationary)},
+                           grippers={"left": NS(opening_rad=.4, contact="UNKNOWN", **stationary)},
+                           session_id="s", health="OK", lift=NS(**stationary), head=NS(**stationary),
+                           base=NS(is_navigating=False, **stationary))
         self.devices.get_state.return_value = self.feedback
         self.wrist = Mock(ready_deg=10.)
         self.wrist.rotate_j6_to.side_effect = self.move
@@ -128,6 +131,7 @@ class J6ExecutorTests(TestCase):
         with self.assertRaises(PourStopError) as caught:
             policy.run(Task("red", 40.), self.ready, executor, reader)
         self.assertEqual(caught.exception.result.error, "receipt lost")
+        self.assertEqual(caught.exception.result.last_known_ml, 0.)
         self.assertEqual(str(caught.exception.stop_error), "inactive_grant")
         self.wrist.rotate_j6_to.assert_called_once()
         self.wrist.return_to_ready.assert_not_called()
@@ -345,7 +349,10 @@ class J6ExecutorTests(TestCase):
         grip.contact = "CANDIDATE"
         self.assertTrue(executor.return_upright().success)
         grip.contact = "UNKNOWN"
-        self.assertFalse(executor.tilt_to(35., 10.).success)
+        failed = executor.tilt_to(35., 10.)
+        self.assertIn("hold_changed stage=before_tilt", failed.error)
+        self.assertIn("持物反馈丢失", failed.error)
+        self.assertIn("contact=UNKNOWN", failed.error)
         self.wrist.rotate_j6_to.assert_called_once()
 
     def test_paused_or_changed_hold_blocks_motion(self):
@@ -355,8 +362,35 @@ class J6ExecutorTests(TestCase):
         self.devices.phase = "pour"
         executor = self.bind()
         self.feedback.grippers["left"].opening_rad += .1
-        self.assertFalse(executor.tilt_to(35., 10.).success)
+        failure = executor.tilt_to(35., 10.)
+        self.assertIn("hold_changed stage=before_tilt", failure.error)
+        self.assertIn("baseline=0.4 drift=0.1 limit=0.04 rad", failure.error)
+        self.assertIn("opening_rad=0.5", failure.error)
         self.wrist.rotate_j6_to.assert_not_called()
+
+    def test_trip_reports_failing_base_sample_and_last_reading_before_return(self):
+        from controller.adapters.vision import physical_hold
+
+        executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
+
+        def settle(seconds):
+            if self.wrist.rotate_j6_to.call_count == 2:
+                self.feedback.base.is_moving = True
+                self.hold.side_effect = lambda state, ready: physical_hold(
+                    state, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
+
+        reader = Mock()
+        reader.read.side_effect = [VolumeReading("ok", v) for v in (0., 24., 24.)]
+        policy = VolumePlan.round_trip().build(Mock(), sleep_fn=settle)
+        result = policy.run(Task("red", 30.), self.ready, executor, reader)
+        self.assertIn("hold_changed stage=before_return", result.error)
+        self.assertIn("failed=idle", result.error)
+        self.assertIn("J6=31.0000°", result.error)
+        self.assertIn("base_moving=True navigating=False", result.error)
+        self.assertEqual(result.last_known_ml, 24.)
+        self.assertIsNone(result.measured_ml)
+        self.wrist.return_to_ready.assert_called_once()
+        self.devices.stop.assert_called_once()
 
     def test_unknown_future_result_does_not_retry_or_return(self):
         future = Future()

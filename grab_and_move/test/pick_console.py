@@ -18,7 +18,7 @@ from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPl
 from grab_and_move.pick_motion import pose_error
 from grab_and_move.prepare_pour import joint_degrees
 from grab_and_move.pour_console import ConsoleHTTPError, PourConsole
-from robot.errors import RobotError, RobotTimeout, TransientReadError
+from robot.errors import ConsolePose502, RobotError, RobotTimeout, TransientReadError
 from robot.feedback import (ArmState, BaseState, GripperState, HeadState, LiftState,
                             Observation, RobotFeedback, SensorFrame)
 from robot.types import Pose
@@ -162,6 +162,16 @@ def pose_command(arm, target):
     return dict(side=arm, frame=arm+"_arm_neutral", execution="single_arm_ik",
                 xyz=list(target.position_m), rpy=list(map(radians, target.rpy_deg)),
                 speed=.025, angular_speed=radians(10.))
+
+
+def submit_pose(http, arm, target):
+    """One POST. Normalize only the standalone console's pose 502."""
+    try:
+        return http._submit_job("pose", pose_command(arm, target))
+    except ConsoleHTTPError as exc:
+        if exc.operation != "pose" or exc.status != 502:
+            raise
+        raise ConsolePose502() from exc
 
 
 def report_pose_error(actual, target, offset):
@@ -355,6 +365,111 @@ def unchanged(a, b, cal, *, warnings=frozenset(), held=()):
             grip = "" if delta is None else f"，空爪开度变化 {delta:.4f} rad"
             raise ArmDrift(f"观测后机械臂或夹爪发生变化，{arm} 指垫位移 {d*1000:.2f} mm，"
                            f"转角 {angle:.2f}°{grip}")
+
+
+def _match_pose_job(status, before, command, bound_id):
+    job = status["job"]
+    arm = command["side"]
+    job_id = job.get("id")
+    require(type(job_id) in (int, str) and job_id and str(job_id).strip()
+            and job_id != (before.get("job") or {}).get("id")
+            and (bound_id is None or job_id == bound_id) and job.get("kind") == "pose-"+arm
+            and job.get("side", arm) == arm, "pose 502 任务被替换或机械臂侧不符")
+    now, started = status.get("time"), job.get("started")
+    require(finite_number(now) and now >= before["time"] and
+            (started is None or finite_number(started) and before["time"] <= started <= now),
+            "pose 502 任务时间不符")
+    # Some consoles only publish kind and ID. Never ignore a conflicting target echo.
+    for echo in (job, job.get("target", {})):
+        require(isinstance(echo, dict) and all(echo.get(k, command[k]) == command[k]
+                for k in ("side", "xyz", "rpy", "frame")), "pose 502 任务目标不符或无法识别")
+    if job.get("state") in ("succeeded", "failed"):
+        finished = job.get("finished")
+        require(finite_number(finished) and before["time"] < finished <= now
+                and (started is None or started <= finished), "pose 502 无法核实任务结束时间")
+    return job_id
+
+
+def _verify_recovered_pose(before, status, arm, target, cal, warnings, rejected):
+    job = status["job"]
+    unchanged_base_and_head(before, status)
+    if rejected:
+        unchanged(before, status, cal, warnings=warnings)
+        raise PosePlanRejected(f"pose HTTP 502，已核实任务 {job['id']} 未执行，{job['error']}")
+    actual = endpoint(status, arm)
+    offset = cal["tcp_offset_m"][arm]
+    distance, angle = pose_error(actual.pinch(offset), target.pinch(offset))
+    end_error = dist(actual.position_m, target.position_m)
+    require(max(distance, end_error) <= .005 and angle <= 1.,
+            f"pose 502 任务 {job['id']} 未确认到位，末端偏差 {end_error*1000:.2f} mm，"
+            f"指垫偏差 {distance*1000:.2f} mm，转角 {angle:.2f}°")
+
+
+def recover_pose_502(http, before, arm, target, cal, warnings, active, check_held, deadline, *, recover_mode=None):
+    """Resolve one lost acknowledgement on the original exclusive lease, without replay."""
+    print(f"控制台 pose HTTP 502，核对 {arm} 臂任务，不重发运动", flush=True)
+    previous_id = (before.get("job") or {}).get("id")
+    require(before.get("mine") is True and finite_number(before.get("time")), "pose 502 前缺少控制权或时间")
+    require(not before.get("job") or previous_id, "pose 502 前序任务标识不明")
+    command = pose_command(arm, target)
+    job_id = terminal = None
+    unsent_possible = True
+    missing = 0
+    while monotonic() < deadline:
+        active()
+        status = http.ready(required=REQUIRED) if terminal else http.status()
+        active()
+        require(monotonic() < deadline and status.get("mine") is True, "pose 502 复核超时或控制权丢失")
+        job = status.get("job") or {}
+        conflict = recover_mode is not None and mode_read_conflict(job, arm)
+        healthy(status, warnings=warnings, before_control=conflict)
+        try:
+            check_held(status)
+        except LiftGripLost as exc:
+            # An unresolved POST must not activate automatic re-grasp.
+            raise RobotError(f"pose 502 复核期间夹持丢失，{exc}") from exc
+        if job_id is None and (not job or job.get("id") == previous_id):
+            require(not job or (previous_id and job.get("state") not in ("pending", "running")),
+                    "pose 502 任务标识异常")
+            require(missing < len(RETRY_DELAYS), "pose 502 未确认新任务，执行情况未知，禁止重发")
+            sleep(RETRY_DELAYS[missing])
+            missing += 1
+            continue
+        require(job, "pose 502 复核期间任务消失")
+        job_id = _match_pose_job(status, before, command, job_id)
+        progress = job.get("progress")
+        require(progress is None or finite_number(progress) and 0 <= progress <= 1, "pose 502 进度无效")
+        if (job.get("phase") == "command_sent" or job.get("motion_sent") is True
+                or (finite_number(progress) and progress > 0)):
+            unsent_possible = False
+        if conflict and unsent_possible and terminal is None:
+            recover_mode(before, job, arm, deadline)  # raises ModeReadConflict only after verification
+        rejected = unsent_possible and rejected_before_motion(job)
+        if not rejected:
+            check_pose_job(job, job_id, arm)
+        if job["state"] in ("pending", "running"):
+            require(terminal is None, "pose 502 任务状态回退")
+            sleep(.1)
+            continue
+        require(rejected or (finite_number(progress) and progress == 1.), "pose 502 成功任务缺少完成进度")
+        finished = job["finished"]
+        result = (job["state"], finished, job.get("error"))
+        if terminal is None:
+            terminal = result
+            deadline = min(deadline, monotonic()+POSE_SETTLE_S)
+            continue
+        require(terminal == result, "pose 502 复核时任务结果变化")
+        if all(fresh_stamp(status, key) > finished for key in ("health", arm+"_pose", arm+"_joints", arm+"_grip")):
+            try:
+                stationary(status, cal, warnings=warnings)
+            except JointSpeedHigh:
+                sleep(.1)
+                continue
+            _verify_recovered_pose(before, status, arm, target, cal, warnings, rejected)
+            print(f"pose HTTP 502 已恢复，任务 {job_id} 成功，已复核停稳和实测位姿", flush=True)
+            return job_id
+        sleep(.1)
+    raise RobotTimeout("pose 502 核对原任务超时，禁止重发")
 
 
 def in_grip_range(status, cal, arm, pos):
@@ -901,8 +1016,15 @@ class LivePick:
             check_resume(before, self.resume, self.cal)
             self.resume = None
         self.mode_retry = None
-        job_id = self.http._submit_job("pose", pose_command(arm, target))
         deadline = monotonic()+POSE_TIMEOUT_S
+        try:
+            job_id = submit_pose(self.http, arm, target)
+        except ConsolePose502:
+            job_id = recover_pose_502(self.http, before, arm, target, self.cal, self.warnings,
+                                      self._active, self._check_held, deadline,
+                                      recover_mode=self._recover_mode)
+            self.last_move = arm, target, job_id
+            return
         progress = None
         allow_replan = True
         while monotonic() < deadline:

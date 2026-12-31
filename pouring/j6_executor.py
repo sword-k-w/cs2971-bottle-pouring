@@ -15,9 +15,12 @@ from controller.validation import validate_binding
 from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.pivot import J6_POUR_TILT_DEG, rotation
 from pouring_api import J6Controller
+from robot.errors import RobotError
+from robot.feedback import hold_feedback
 from robot.interfaces import ArmRobot
 from robot.j6_limits import within_j6_return
 
+from .integration import HoldChanged
 from .robot import pour_direction
 from .pulse import PulseExecutor, VolumePulse
 
@@ -108,18 +111,31 @@ class J6PourExecutor(PulseExecutor):
         lo, hi = sorted((self._start, self._end))
         return brentq(lambda j: self._tilt(j) - min(angle_deg, self._maximum), lo, hi)
 
-    def _sample(self) -> tuple[PourState, float]:
+    def _sample(self, stage: str = "hold_check") -> tuple[PourState, float]:
         self._validate()
         feedback = self.devices.get_state(timeout_s=1)
         self._validate()
-        hold = _physical_hold(feedback, self.ready)
+        arm = self.ready.arm
+        prefix = f"hold_changed stage={stage}"
+        try:
+            hold = _physical_hold(feedback, self.ready)
+        except RobotError as exc:
+            raise HoldChanged(f"{prefix} {exc}") from exc
         if not hold.grip_verified or not hold.base_stopped:
-            raise RuntimeError("hold_changed")
+            raise HoldChanged(f"{prefix} grip_verified={hold.grip_verified} base_stopped={hold.base_stopped} "
+                              f"{hold_feedback(feedback, arm)}")
         monitor = self.wrist.carry_monitor
         if isinstance(monitor, CarryMonitor):
-            monitor.feedback(feedback)
-        elif not abs(feedback.grippers[self.ready.arm].opening_rad - self.ready.preparation.opening_rad) <= .04:
-            raise RuntimeError("hold_changed")
+            try:
+                monitor.feedback(feedback)
+            except RobotError as exc:
+                raise HoldChanged(f"{prefix} {exc} {hold_feedback(feedback, arm)}") from exc
+        else:
+            baseline = self.ready.preparation.opening_rad
+            drift = abs(feedback.grippers[arm].opening_rad - baseline)
+            if not drift <= .04:
+                raise HoldChanged(f"{prefix} gripper=FAILED baseline={baseline:.8g} drift={drift:.8g} "
+                                  f"limit=0.04 rad {hold_feedback(feedback, arm)}")
         q = tuple(map(degrees, feedback.arms[self.ready.arm].positions_rad))
         if (len(q) != 6 or not all(map(isfinite, q))
                 or any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5]))):
@@ -163,7 +179,7 @@ class J6PourExecutor(PulseExecutor):
                 raise RuntimeError("j6_executor_inactive")
             if not isfinite(angle) or not isfinite(speed) or not 5 <= speed <= 20:
                 raise ValueError("invalid_tilt_or_speed")
-            before, current = self._sample()
+            before, current = self._sample("before_return" if angle == 0 else "before_tilt")
             target = self._start if angle == 0 else self._target(angle)
             if angle and (not before.upright or abs(target - self._start) <= _TOL):
                 raise ValueError("invalid_pulse_start_or_displacement")
@@ -191,7 +207,7 @@ class J6PourExecutor(PulseExecutor):
             verified = within_j6_return(error) if self._pulse_returned else abs(error) <= _TOL
             if not deferred and not verified:
                 raise RuntimeError("unverified_j6_receipt")
-            after, actual = self._sample()
+            after, actual = self._sample("after_return" if angle == 0 else "after_tilt")
             if pulse is not None:
                 if not abs(actual - receipt.actual_deg) <= _TOL:
                     raise RuntimeError("inconsistent_j6_receipt")
@@ -207,7 +223,10 @@ class J6PourExecutor(PulseExecutor):
         except (Exception, KeyboardInterrupt) as exc:
             # The pulse controller owns the stop. Never retry an ambiguous move.
             self._failed = True
-            return MotionResult(False, error=str(exc) or type(exc).__name__)
+            message = str(exc) or type(exc).__name__
+            if isinstance(exc, RobotError):
+                message += " action=return" if angle == 0 else " action=tilt"
+            return MotionResult(False, error=message)
 
     def stop(self) -> None:
         if not self._stopped:

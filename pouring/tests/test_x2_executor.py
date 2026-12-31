@@ -23,6 +23,7 @@ from pouring.integration import (
     AdaptivePourConfig,
     AdaptivePourController,
     ExecutorFlowAligner,
+    X2HoldSample,
     X2PourExecutor,
 )
 from pouring.robot import X2JointConfig, X2JointPourer
@@ -282,8 +283,27 @@ class X2ExecutorTests(unittest.TestCase):
 
     def test_lost_grip_still_blocks_return(self):
         self.executor.hold_probe = lambda: (False, True)
-        self.assertEqual(self.executor.return_upright().error, "hold_changed")
+        self.assertEqual(self.executor.return_upright().error,
+                         "hold_changed stage=before_return grip_verified=False base_stopped=True")
         self.arm.set_joint_positions.assert_not_called()
+
+    def test_grip_diagnostics_use_existing_samples_at_each_stage(self):
+        ok = X2HoldSample(0., .1, .1, (-.001, 0., .001))
+        bad = X2HoldSample(.5, .601, .1, (0., 0., 0.))
+        for index, stage in enumerate(("before_tilt", "after_tilt", "before_return", "after_return")):
+            with self.subTest(stage=stage):
+                executor = self.bind()
+                executor.hold_probe = Mock(side_effect=[ok] * index + [bad])
+                with patch.object(self.pourer, "pour_pulse", return_value=(0.,) * 5 + (math.radians(19.),)), \
+                        patch.object(self.pourer, "return_upright", return_value=(0.,) * 6) as back:
+                    result = VolumePulse(PourProfile(20., 0., 3.)).run(executor, lambda _: None)
+                self.assertIn(f"hold_changed stage={stage}", result.error)
+                self.assertIn("gripper=FAILED baseline=0.5 current=0.601 drift=0.101 limit=0.1", result.error)
+                self.assertIn("chassis=OK", result.error)
+                if stage == "before_return":
+                    self.assertIn("last_J6=19.0000°", result.error)
+                self.assertEqual(executor.hold_probe.call_count, index + 1)
+                self.assertEqual(back.call_count, int(stage == "after_return"))
 
     def test_standalone_partial_tilt_holds_actual_angle_and_exits(self):
         def move(command, *, timeout):

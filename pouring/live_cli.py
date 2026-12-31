@@ -28,6 +28,7 @@ from .integration import (
     AlignmentRequest,
     ExecutorFlowAligner,
     VlaAlignmentCorrector,
+    X2HoldSample,
     X2PourExecutor,
 )
 from .robot import (
@@ -222,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             return_motion_s=args.motion_time,
         )
 
-        def hold_probe() -> tuple[bool, bool]:
+        def hold_probe() -> X2HoldSample:
             current = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
             odometry = robot.chassis.get_odometry(timeout=X2_RPC_TIMEOUT_S)
             twist = getattr(getattr(odometry, "twist", None), "twist", None)
@@ -231,8 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             if linear is None or angular is None:
                 raise RuntimeError("missing chassis velocity feedback")
             velocity = (float(linear.x), float(linear.y), float(angular.z))
-            base_stopped = all(abs(value) <= 1e-3 for value in velocity)
-            return abs(current - baseline) <= args.gripper_drift, base_stopped
+            return X2HoldSample(baseline, current, args.gripper_drift, velocity)
 
         executor = X2PourExecutor(session, ready, pourer, hold_probe=hold_probe)
         if args.onset_mode == "flow":
@@ -294,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             report["stop_status"] = "unconfirmed" if stop_error else "hold_requested"
             report["stop_error"] = stop_error
             print(f"pour failed: {report.get('handoff_error') or report['error']}")
+            if report.get("last_known_ml") is not None:
+                print(f"last_known_ml={report['last_known_ml']:g} (最后有效读数，非最终液量)")
             print(f"stop unconfirmed: {stop_error}" if stop_error else "hold requested")
         report["exit_code"] = exit_code
         if args.manual_volume:
