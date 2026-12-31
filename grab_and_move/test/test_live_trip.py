@@ -1549,6 +1549,20 @@ class TripTests(TestCase):
         self.pick.grips["left"] = .517
         return path
 
+    def test_legacy_stage_timeout_requires_acknowledged_motion(self):
+        path = self.drive_checkpoint()
+        data = json.loads(path.read_text())
+        step = data["steps"][-1]
+        data["error"] = step["trial_error"] = "RobotError 阶段超时"
+        path.write_text(json.dumps(data))
+        args = ("carry", "--resume-drive", str(path), "--check")
+        self.assertEqual(self.cli(*args), 0, self.output.getvalue())
+        step["samples"][-1].pop("write_ms")
+        path.write_text(json.dumps(data))
+        self.assertNotEqual(self.cli(*args), 0)
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.commands)
+
     def test_manual_drive_confirmed_only_after_read_only_check(self):
         path = self.drive_checkpoint()
         args = ("carry", "--resume-drive", str(path))
@@ -2033,6 +2047,13 @@ class TripTests(TestCase):
         self.assertEqual([j["target"] for j in r.jobs], [.40])
 
         r.calls.clear()
+        # A legacy timer could also expire during a resumed run after the 502.
+        latest = json.loads(fifth.read_text())
+        drive = latest["steps"][0]
+        latest["error"] = drive["trial_error"] = "RobotError 阶段超时"
+        drive.pop("feedback_errors")
+        fifth.write_text(json.dumps(latest))
+        self.assertEqual(self.cli("return", "--arm", "right", "--resume-drive", str(fifth)), 0)
         for key, value in (("released", False), ("stopped", False), ("stop_probe_ok", False),
                            ("stages", []), ("resume_stage", 4), ("feedback_errors", [])):
             with self.subTest(field=key):

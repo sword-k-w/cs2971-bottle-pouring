@@ -279,6 +279,10 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
                 or row.get("sample_count") != len(row["drive"]["samples"])
                 or row.get("stopped") is not True or row.get("released") is not True):
             raise ValueError("缺少行驶断点，不能从旧摘要推断运动应答")
+        if end["error"] == "阶段超时" and (
+                row.get("trial_error") != row["drive"].get("trial_error")
+                or row.get("stop_error") or row.get("release_error") or row.get("recheck_error")):
+            raise ValueError("阶段超时的路线摘要与行驶或停车记录不符")
         held, seen_contact = _read_held(row, end, task, position, previous)
         prior = previous if previous and previous.route == route else None
         checkpoint, arrived = shared_drive_checkpoint(
