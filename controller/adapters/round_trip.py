@@ -78,7 +78,7 @@ class _Outbound:
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
         if self.trip.resume_held:
-            self.trip.progress("续跑持瓶去程，跳过抓瓶和移动准备")
+            self.trip.progress("续跑原持瓶任务，跳过抓瓶和移动准备")
             held = self.trip.resume_held(self.devices.session_id)
         else:
             self.trip.before_pick(self.devices)

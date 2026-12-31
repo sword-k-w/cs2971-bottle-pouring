@@ -36,6 +36,21 @@ def require_sdk():
     return grpc, sdk
 
 
+def read_manipulator_mode(server):
+    """One read-only SDK query. No robot initialization, lease or mode switch."""
+    grpc, sdk = require_sdk()
+    options = (("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0),
+               ("grpc.use_local_subchannel_pool", 1))
+    try:
+        with grpc.insecure_channel(server.removeprefix("x2://"), options=options) as channel:
+            mode = sdk.RobotControlStub(channel).get_manipulator_control_mode(timeout=1.).mode
+    except Exception as exc:
+        raise RobotError(f"SDK 只读复核机械臂模式失败，{type(exc).__name__}，未切换模式") from exc
+    if not isinstance(mode, int) or isinstance(mode, bool):
+        raise RobotError("SDK 机械臂模式读数无效")
+    return int(mode)
+
+
 class _RouteBase(SdkVelocityBase):
     """Only replace the chassis RPC stub. Preserve mode, lease and pose freshness checks."""
 
@@ -450,7 +465,7 @@ def execute(console, server, log, *, resume=None, auto_localize=False, manual_re
                        f"恢复 {event['attempt']}/{MAX_RECOVERY_ATTEMPTS}，复核通过后继续。")
 
 
-def _verify_stop_channel(console, log):
+def verify_stop_channel(console, log):
     """在新租约下验证独立停车应答，再独立核实里程计和运动标志。"""
     log["stop_probe_ok"] = False
     console.stationary()
@@ -505,7 +520,7 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
         with trial_control(console, log):
             try:
                 if manual_resume:
-                    _verify_stop_channel(console, log)
+                    verify_stop_channel(console, log)
                 with guard:
                     try:
                         with console.drive_feedback(guard) if auto_localize else nullcontext():

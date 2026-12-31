@@ -224,6 +224,12 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, sce
                 if (current.seen_contact and not resume.seen_contact
                         or replace(current, seen_contact=resume.seen_contact) != resume):
                     raise ValueError("确认期间断点已变化，未接管")
+                # Only recover localization under the log lock, before consuming the checkpoint.
+                try:
+                    resume = resume.preview(config, phase="confirmed")
+                except OSError as exc:
+                    # A device timeout is not a failure to write the log.
+                    raise RuntimeError(f"续跑现场复核失败，{type(exc).__name__} {exc}") from exc
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
                         server=config.server, console_port=config.console_port,
                         resume_run_id=resume.run_id if resume else None,

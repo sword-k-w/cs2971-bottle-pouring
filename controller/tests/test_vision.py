@@ -397,6 +397,9 @@ class VisionTests(unittest.TestCase):
     def test_resumed_outbound_runs_alignment_pour_return_and_place_without_pick(self):
         self.visual_route(flow_ok=None, resume_route="to_tray_2")
 
+    def test_resumed_approach_recaptures_grip_pours_and_places_at_original_slot(self):
+        self.visual_route(flow_ok=None, scenario="test", resume_route="approach")
+
     def test_resumed_return_places_without_repeating_pick_alignment_or_pour(self):
         self.visual_route(flow_ok=None, resume_route="return_home")
 
@@ -665,9 +668,13 @@ class VisionTests(unittest.TestCase):
 
             held = HeldBottle("old", "red", "right", None, .49,
                               BottleDetection(1, "red", "right", (1, 2), (1, 0), (1, 3), "right_near"))
-            checkpoint = Checkpoint(1, load_standard_route(resume_route).start, 0.)
+            approach = resume_route == "approach"
+            route = "to_tray_2" if approach else resume_route
+            standard = load_standard_route(route)
+            checkpoint = (Checkpoint(len(standard.stages), standard.goal, 0., settle_only=True)
+                          if approach else Checkpoint(1, standard.start, 0.))
             prior = PourResult(True, 40., 40., 3) if resume_route == "return_home" else None
-            resume = DriveResume("old_run", resume_route, checkpoint, held, False, prior)
+            resume = DriveResume("old_run", route, checkpoint, held, False, prior, arrived=approach, approach=approach)
             self.fake.set_gripper("right", .49, 1)
             self.fake.set_gripper("left", 0., 1)
             self.enterContext(patch.object(Vision, "pick", side_effect=AssertionError("repeated pick")))

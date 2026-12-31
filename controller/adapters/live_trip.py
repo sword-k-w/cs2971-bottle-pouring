@@ -12,7 +12,7 @@ from grab_and_move.console_feedback import (
     TelemetryUnavailable,
     holding_opening,
 )
-from grab_and_move.test import live_pivot, live_trip
+from grab_and_move.test import live_compare, live_pivot, live_trip
 from grab_and_move.test import live_round_trip as trip
 from grab_and_move.test.pick_console import PickHTTP
 from robot.errors import ConsoleReadError, RobotError
@@ -150,7 +150,8 @@ class _RouteConsole(_CarryConsole):
 def _route_record(step, errors):
     keys = ("start", "ok", "feedback_errors", "recoveries", "map_interruptions",
             "read_interruptions", "precheck", "request_errors", "trial_error",
-            "stopped", "released", "stop_error", "release_error", "recheck_error")
+            "stopped", "released", "stop_error", "release_error", "recheck_error",
+            "arrival_recheck", "stop_probe_ok", "stop_probe_ms")
     record = {key: step[key] for key in keys if key in step}
     record.update(route=step["trial"], console_errors=errors, sample_count=len(step.get("samples", [])))
     return record
@@ -174,6 +175,7 @@ class VisualTravel:
         with X1Route(devices).reserve(timeout_s=900.) as route:
             console = _RouteConsole(route, self.server, held, self.carry, self.progress,
                                     errors if errors is not None else [])
+            console.port = self.console_port
             console.stationary(for_drive=False)
             console.release()
             yield console
@@ -209,7 +211,8 @@ class VisualTravel:
         def route_session(action):
             with self.checks(devices, held, errors=errors) as console:
                 if resume and action == route:
-                    resume.check_pose(console, self.carry)
+                    resume.check_pose(console, self.carry, self.server,
+                                      verified_warnings=self.vision.verified_warnings)
                 yield console
                 if action == "pour_pose":
                     warnings = live_pivot.precheck(
@@ -230,7 +233,30 @@ class VisualTravel:
                      drive_resume=checkpoint, progress=lambda action: progress(labels.get(action, action)))
 
         try:
-            if resume:
+            if resume and resume.arrived:
+                # The route has already passed final acceptance. Recheck under a
+                # fresh reservation without entering velocity mode or chasing the goal.
+                progress(route)
+                step = dict(trial=route, start=monotonic(), ok=False, arrival_recheck=True,
+                            server=self.server, backend="sdk", map_name=load_standard_route(route).map_name,
+                            resume_stage=resume.checkpoint.stage, resume_progress_m=resume.checkpoint.progress_m,
+                            samples=[], stages=[])
+                log["steps"].append(step)
+                with route_session(route) as console:
+                    with live_compare.trial_control(console, step):
+                        live_compare.verify_stop_channel(console, step)
+                    step["stopped"] = True
+                    probe = step["precheck"] = dict(start=step["start"], samples=[])
+                    resume.probe_position(console, self.server, probe, auto_localize=True)
+                    resume.check_pose(console, self.carry, self.server,
+                                      verified_warnings=self.vision.verified_warnings)
+                step["ok"] = True
+                if resume.approach:
+                    progress("倒液准备位复核通过，跳过去程和摆姿，重新采图进行视觉粗调")
+                    return
+                progress("终点复核通过，跳过底盘行驶，执行移动结束摆姿")
+                run(steps[2:])
+            elif resume:
                 run(steps[1:2] if outbound else steps[1:], resume.checkpoint)
                 if outbound:
                     run(steps[2:])  # Lower to 40 cm and prepare for visual alignment.
@@ -242,6 +268,8 @@ class VisualTravel:
                 for step in log["steps"]:
                     if step["trial"] == route:
                         record = _route_record(step, errors)
+                        if outbound or not step["ok"]:
+                            record.update(held=asdict(held), seen_contact=self.carry.seen_contact)
                         if not step["ok"]:
-                            record.update(drive=step, held=asdict(held), seen_contact=self.carry.seen_contact)
+                            record["drive"] = step
                         self.route_log(record)
