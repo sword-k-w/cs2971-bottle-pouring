@@ -13,6 +13,7 @@ from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WAR
                                             finite_number, fresh_stamp, healthy, holding_opening)
 from grab_and_move.pick import (MAX_OBSERVATION_RETRIES, LiftGripLost, ModeReadConflict, ObservationChanged,
                                 PosePlanRejected, _check_target)
+from grab_and_move.pick_check import check_regrasp_level
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
@@ -1081,6 +1082,9 @@ class LivePick:
             reason = sample.tray_height_error(arm, endpoint(before, arm))
             if reason:
                 raise RobotError(f"闭爪前实测{reason}，禁止闭爪")
+        elif action == "close" and not self.placing:
+            # 确认可能耗时，在提交重抓指令前用最新控制台反馈再次复核。
+            check_regrasp_level(endpoint(before, arm))
         if self.resume is not None:
             require(self.resume_release and releasing and action == "open",
                     "恢复时首个夹爪动作不符")

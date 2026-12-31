@@ -10,7 +10,7 @@ from robot.feedback import Observation
 from robot.interfaces import RobotView
 from robot.types import Arm, Vector3
 
-from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
+from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target, check_regrasp_level,
                          completed, descent_complete, lift_complete, planner_check)
 from .pick_gpt import VIEWS, BottleDetection, EndPose, GripFailure, PlannedMove, RejectedPlan, Snapshot, pick_tasks
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M, pose_error
@@ -113,8 +113,8 @@ def _in_place_regrasp(arm: Arm, start: Snapshot, current: Snapshot, plan: Planne
     target = plan.target
     xy = start.pose(arm).position_m[:2]
     z = target.position_m[2]
-    if any(abs(a-b) > .0005 for a, b in zip(target.position_m[:2], xy)) or any(target.rpy_deg):
-        raise PosePlanRejected("远排原地重抓必须保持起点 XY，Roll、Pitch、Yaw 均为 0°，未下发运动")
+    if any(abs(a-b) > .0005 for a, b in zip(target.position_m[:2], xy)):
+        raise PosePlanRejected("远排原地重抓必须保持起点 XY，未下发运动")
     ref = start.calibration.get(arm+"_table_in_place_reference")
     if ref:
         goal_z = ref["position_m"][2]
@@ -126,7 +126,7 @@ def _in_place_regrasp(arm: Arm, start: Snapshot, current: Snapshot, plan: Planne
             raise PosePlanRejected("远排重抓中间点须在到达参考高度之前，未下发运动")
     if z > current.pose(arm).position_m[2]:
         raise PosePlanRejected("远排原地重抓只能下降，未下发运动")
-    return PlannedMove(EndPose(target.frame, (*xy, z), (0., 0., 0.)), plan.is_final_step)
+    return PlannedMove(EndPose(target.frame, (*xy, z), target.rpy_deg), plan.is_final_step)
 
 
 def _reference_move(arm: Arm, start: Snapshot, current: Snapshot, plan: PlannedMove,
@@ -228,9 +228,12 @@ def run_motion_step(devices: RobotView, console: PickConsole, *, planner, checke
                 plan = _reference_move(arm, start, current, plan, reference_goal,
                                        upward=task.action in ("table_grasp", "lift"))
                 target = plan.target
-            elif task.action == "regrasp" and detection.position == arm+"_far":
-                plan = _in_place_regrasp(arm, start, current, plan)
-                target = plan.target
+            elif task.action == "regrasp":
+                if any(target.rpy_deg[:2]):
+                    raise PosePlanRejected("重抓每一步的目标 Roll、Pitch 必须均为 0°，Yaw 可调整，未下发运动")
+                if detection.position == arm+"_far":
+                    plan = _in_place_regrasp(arm, start, current, plan)
+                    target = plan.target
             _check_target(current.pose(arm), target, current.offset(arm), rejections=rejections)
             if task.action == "lift" and reference_goal is None:
                 check_lift_target(arm, start, current, target, vertical_m)
@@ -381,6 +384,8 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                 verify(current)
             elif task.action == "close":
                 verify(current)
+                if tasks[index-1].action == "regrasp":
+                    check_regrasp_level(current.pose(arm))
                 try:
                     console.grip_and_wait(arm, task.action, current)
                 except ObservationChanged as exc:
