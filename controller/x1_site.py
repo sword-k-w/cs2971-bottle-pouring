@@ -33,6 +33,7 @@ from .types import Color, PourReady, Scenario, Task
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
+    from .drive_resume import DriveResume
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                           build_pulses: Callable[[Task], Pulses], *,
                           scenario: Scenario = "experiment", expected_position: str | None = None,
                           manual_pour: bool = False,
+                          resume: DriveResume | None = None,
                           route_log: Callable[[dict], None] | None = None) -> LiveBindings:
     model = os.environ.get("OPENAI_MODEL", "").strip()
     if not model or not os.environ.get("OPENAI_API_KEY", "").strip():
@@ -103,6 +105,8 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         # Adapter exceptions alone never authorize a visual motion.
         verified = plan.verified_warnings.union(config.verified_warnings)
     carry = CarryMonitor(None, progress)
+    if resume:
+        carry.resume(resume.held.arm, seen_contact=resume.seen_contact)
     vision = Vision(None, model, verified_warnings=verified, confirmation_free=scenario == "test",
                     carry=carry, expected_position=expected_position, progress=progress,
                     max_j6_delta_deg=plan.planner.max_angle_deg if plan and plan.relative_j6 else None)
@@ -127,7 +131,7 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
 
     from .adapters.live_trip import VisualTravel
 
-    travel = VisualTravel(config.server, config.console_port, vision, carry, progress, route_log)
+    travel = VisualTravel(config.server, config.console_port, vision, carry, progress, route_log, resume)
     align = with_client(Vision.align_and_observe, timeout=40.)
 
     def align_for_handoff(devices, held):
@@ -135,17 +139,28 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
         return align(devices, held)
 
     trip = RoundTrip(with_client(Vision.pick), align_for_handoff,
-                     with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick)
+                     with_client(Vision.place), progress, transport=travel, before_pick=travel.before_pick,
+                     resume_held=resume.bind if resume and resume.route == "to_tray_2" else None)
     confirm = None
     if config.flow_url is not None:
         flow = FlowHttpClient(config.flow_url, timeout_s=config.read_timeout_s)
         confirm = partial(_confirm_no_flow, flow)
     progress("停流复核=" + ("相机" if confirm else "未启用"))
 
+    if resume and resume.route == "return_home":
+        def finish_return(devices):
+            held = resume.bind(devices.session_id)
+            trip.transport(devices, held, "return_home", progress)
+            progress(f"place position={held.initial_detection.position}")
+            trip.place(devices, held)
+    else:
+        finish_return = None
+
     if plan is None:
         transfer = trip.transfer()
         return LiveBindings(pinch_pose, _no_cartesian_trajectory, transfer.grasp_factory, PausedHold,
-                            transfer.reset_factory, confirm_no_flow=confirm, check_load=carry.supervise)
+                            transfer.reset_factory, confirm_no_flow=confirm, check_load=carry.supervise,
+                            resume_return=finish_return)
 
     setup = J6Setup(with_client(Vision.approach, timeout=40.), plan.bind, verified, carry=carry)
 
@@ -154,9 +169,10 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
     def make_pour(settings: AdaptivePourConfig, report: Progress) -> ApproachPour:
         return replace(plan.make_pour(settings, report, setup=setup), reference=reference)
 
-    return LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
-                                   trip=trip, hold_factory=partial(PausedHold, reference=reference),
-                                   pour_factory=make_pour, confirm_no_flow=confirm, check_load=carry.supervise)
+    hooks = LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
+                                    trip=trip, hold_factory=partial(PausedHold, reference=reference),
+                                    pour_factory=make_pour, confirm_no_flow=confirm, check_load=carry.supervise)
+    return replace(hooks, resume_return=finish_return)
 
 
 def _confirm_no_flow(flow: FlowHttpClient) -> bool:

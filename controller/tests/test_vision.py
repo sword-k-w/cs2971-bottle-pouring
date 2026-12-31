@@ -394,6 +394,12 @@ class VisionTests(unittest.TestCase):
     def test_visual_route_from_team_pose(self):
         self.visual_route(flow_ok=None)
 
+    def test_resumed_outbound_runs_alignment_pour_return_and_place_without_pick(self):
+        self.visual_route(flow_ok=None, resume_route="to_tray_2")
+
+    def test_resumed_return_places_without_repeating_pick_alignment_or_pour(self):
+        self.visual_route(flow_ok=None, resume_route="return_home")
+
     def test_visual_route_with_locally_verified_warnings(self):
         self.visual_route(flow_ok=True, warnings=("body", "left_gripper", "right_gripper"))
 
@@ -502,7 +508,7 @@ class VisionTests(unittest.TestCase):
     def test_manual_wrist_not_back_at_reference_blocks_return(self):
         self.visual_route(None, manual="drift", error="持瓶臂偏离粗调参考位")
 
-    def visual_route(self, flow_ok, warnings=(), scenario="experiment", *, operator=None,
+    def visual_route(self, flow_ok, warnings=(), scenario="experiment", *, operator=None, resume_route=None,
                      interrupt=False, early=False, error=None, top_up=False, manual=None, volume_reader=None):
         from contextlib import nullcontext
         from functools import partial
@@ -638,8 +644,8 @@ class VisionTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"))
         load = self.enterContext(patch("controller.x1_site.import_module"))
         load.return_value.OpenAI.return_value = nullcontext(self.client)
-        self.enterContext(patch("controller.x1_site.RoundTrip",
-                                side_effect=lambda *args, **kw: RoundTrip(*args, transport=transport)))
+        self.enterContext(patch("controller.x1_site.RoundTrip", side_effect=lambda *args, **kw:
+                                RoundTrip(*args, transport=transport, resume_held=kw["resume_held"])))
         from pouring.flow_alignment import FlowReading
 
         messages = []
@@ -649,8 +655,24 @@ class VisionTests(unittest.TestCase):
             site = replace(site, flow_url="http://127.0.0.1:8446/read")
             flow.return_value.read.return_value = FlowReading("ok", flow_detected=not flow_ok, confidence=1.)
         factory = Mock(return_value=plan)
+        resume = None
+        if resume_route:
+            from controller.drive_resume import DriveResume
+            from controller.types import PourResult
+            from grab_and_move import HeldBottle, load_standard_route
+            from grab_and_move.pick_gpt import BottleDetection
+            from grab_and_move.route_execution import Checkpoint
+
+            held = HeldBottle("old", "red", "right", None, .49,
+                              BottleDetection(1, "red", "right", (1, 2), (1, 0), (1, 3), "right_near"))
+            checkpoint = Checkpoint(1, load_standard_route(resume_route).start, 0.)
+            prior = PourResult(True, 40., 40., 3) if resume_route == "return_home" else None
+            resume = DriveResume("old_run", resume_route, checkpoint, held, False, prior)
+            self.fake.set_gripper("right", .49, 1)
+            self.fake.set_gripper("left", 0., 1)
+            self.enterContext(patch.object(Vision, "pick", side_effect=AssertionError("repeated pick")))
         hooks = build_visual_bindings(site, task, messages.append, factory, scenario=scenario,
-                                      manual_pour=manual is not None)
+                                      manual_pour=manual is not None, resume=resume)
         if manual:
             factory.assert_not_called()
             self.assertIsNone(hooks.pour_factory)
@@ -689,8 +711,24 @@ class VisionTests(unittest.TestCase):
             grasp_factory=hooks.grasp_factory, reset_factory=hooks.reset_factory,
             hold_factory=hooks.hold_factory, pour_factory=hooks.pour_factory,
             confirm_no_flow=hooks.confirm_no_flow,
-            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
+            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load,
+                                     check_initial_load=resume.check_feedback if resume else None),
         )
+        if resume_route == "return_home":
+            from controller.live_runner import _resume_return
+
+            with runtime:
+                result = _resume_return(runtime, hooks, controller.log, task, resume, scenario, False)
+            self.assertTrue(result.completed, result.error)
+            self.assertTrue(result.goal_reached)
+            self.assertEqual(result.pour, prior)
+            self.assertEqual([r for r, _ in routes], ["return_home"])
+            self.assertEqual(routes[0][1].session_id, runtime.session_id)
+            self.assertTrue(place.moves)
+            self.assertFalse(visual_stages)
+            pulse.tilt_to.assert_not_called()
+            self.assertEqual(runtime.phase, "finished")
+            return
         # The fixture console does not confirm a stop left behind by a failed
         # pour handoff, so the session exit reports it instead.
         exit_check = nullcontext() if flow_ok is not False and not error else self.assertRaises(StopUnconfirmed)
@@ -724,7 +762,8 @@ class VisionTests(unittest.TestCase):
                                 for m in messages))
             self.assertIn("bind_j6", [event.progress for event in result.events])
         self.assertEqual([call.kwargs["timeout"] for call in load.return_value.OpenAI.call_args_list],
-                         [35., 40.] + ([40.] if top_up else []) + ([35.] if flow_ok is not False else []))
+                         ([40.] if resume else [35., 40.]) + ([40.] if top_up else [])
+                         + ([35.] if flow_ok is not False else []))
         steps = [e.progress for e in result.events if e.progress]
         if flow_ok is None:
             flow.return_value.reset.assert_not_called()

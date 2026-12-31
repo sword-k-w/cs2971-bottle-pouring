@@ -11,10 +11,12 @@ from importlib import import_module
 from math import isfinite
 from pathlib import Path
 from threading import TIMEOUT_MAX
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 from urllib.parse import urlsplit
 
 from robot.feedback import RobotFeedback, hold_feedback
+from robot.interfaces import Robot
 from robot.supervision import SupervisionLimits, SupervisionPolicy
 from robot.x1_offline import AdapterLimits, PinchPose
 from robot.x1_runtime import InverseKinematics, X1Runtime, X1RuntimeConfig
@@ -34,8 +36,11 @@ from .interfaces import VolumeReader
 from .live_status import LiveOutput, ReportingReader
 from .monitor import monitor_progress
 from .records import result_record, stop_record
-from .state_machine import Operator, TaskLog, TaskResult, TaskState
-from .types import Scenario, Task
+from .state_machine import Operator, TaskLog, TaskResult, TaskState, _error_message, _stop_failure
+from .types import ResetResult, Scenario, Task
+
+if TYPE_CHECKING:
+    from .drive_resume import DriveResume
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class LiveBindings:
     pour_factory: PourFactory | None = None
     confirm_no_flow: Callable[[], bool] | None = None
     check_load: Callable[[RobotFeedback], None] | None = None
+    resume_return: Callable[[Robot], None] | None = None
 
     @classmethod
     def round_trip(cls, *, pinch_pose: PinchPose, ik: InverseKinematics, trip: RoundTrip,
@@ -65,7 +71,7 @@ class LiveBindings:
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if name in ("pour_factory", "confirm_no_flow", "check_load") and value is None:
+            if name in ("pour_factory", "confirm_no_flow", "check_load", "resume_return") and value is None:
                 continue
             if not callable(value):
                 raise TypeError(f"Missing callable {name}")
@@ -145,6 +151,7 @@ class LiveConfig:
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
               scenario: Scenario, expected_position: str | None = None,
               manual_pour: bool = False,
+              resume: DriveResume | None = None,
               route_log: Callable[[dict], None] | None = None) -> tuple[LiveBindings, AdapterLimits]:
     module = config.site_module
     if not module:
@@ -158,7 +165,7 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         from .x1_site import build_visual_bindings
         hooks = build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
                                       expected_position=expected_position, manual_pour=manual_pour,
-                                      route_log=route_log)
+                                      route_log=route_log, resume=resume)
         # The SDK polls several services in sequence. Match the visual driver's
         # per-reading freshness policy instead of requiring simultaneous replies.
         age = config.adapter.max_age_s
@@ -168,6 +175,8 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         progress(f"SDK 反馈逐项检查时效 ≤{max_age:g}s，采样跨度超限仅告警")
         progress("底盘行驶期间仅读状态与里程计，每 2 秒全量复核一次")
         return hooks, adapter
+    if resume:
+        raise ValueError("--resume-drive requires a visual site with build_pulses")
     if manual_pour:
         raise ValueError("--manual-pour requires a visual site with build_pulses")
     if expected_position is not None:
@@ -194,13 +203,30 @@ def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "expe
 
 def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, scenario: Scenario,
              operator: Operator | None, path: Path, warn_s: float, check_s: float,
-             expected_position: str | None = None, manual_pour: bool = False) -> int:
+             expected_position: str | None = None, manual_pour: bool = False,
+             resume: DriveResume | None = None) -> int:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as stream:
             source = "operator" if isinstance(reader, ManualVolumeReader) else "http"
             output = LiveOutput(stream, volume_source="manual" if manual_pour else source)
+            if sys.platform != "win32":
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif resume:
+                raise ValueError("续跑需要支持 flock 的日志文件系统")
+            if resume:
+                from .drive_resume import read_resume
+
+                current = read_resume(path, config, task, position=expected_position,
+                                      scenario=scenario, source=output.volume_source)
+                if (current.seen_contact and not resume.seen_contact
+                        or replace(current, seen_contact=resume.seen_contact) != resume):
+                    raise ValueError("确认期间断点已变化，未接管")
             output.emit("start", f"X1 真机任务 {task.color} {task.target_ml:g} mL  日志 {path}",
+                        server=config.server, console_port=config.console_port,
+                        resume_run_id=resume.run_id if resume else None,
                         volume_source=output.volume_source,
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
                         site_module=config.site_module, verified_warnings=config.verified_warnings,
@@ -211,15 +237,45 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, sce
                         runtime=asdict(config.runtime), adapter=asdict(config.adapter))
             if output.write_error:
                 return 1
-            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s, expected_position, manual_pour)
+            return _execute(config, task, reader, output, scenario, operator, warn_s, check_s,
+                            expected_position, manual_pour, resume)
     except OSError as exc:
         print(f"无法写入实验日志 {exc}", file=sys.stderr)
         return 1
 
 
+def _resume_return(runtime, hooks, log, task, resume, scenario, manual_pour):
+    """Create a fresh measured handoff. Never reuse a prior session's grants or run a pour."""
+    if hooks.resume_return is None:
+        raise ValueError("缺少回程续跑及放瓶入口")
+    log.transition(TaskState.INITIALIZING)
+    reset = failed = error = stop_error = None
+    try:
+        obs = runtime.grasp().get_observation(required=(), timeout_s=1.)
+        resume.check_feedback(obs.state)
+        runtime.handoff(arm=resume.held.arm, handoff_id=uuid4().hex, observation_id=obs.observation_id)
+        devices = runtime.reset()
+        log.transition(TaskState.RETURNING)
+        hooks.resume_return(devices)
+        runtime.finish()
+        reset = ResetResult(True)
+        log.transition(TaskState.COMPLETED)
+    except (Exception, KeyboardInterrupt) as exc:
+        failed = log.state
+        error = _error_message(exc)
+        log.transition(TaskState.ERROR)
+        try:
+            runtime.stop(reason=error)
+        except Exception as stop_exc:
+            stop_error = _stop_failure(stop_exc)
+    return TaskResult(task, runtime.session_id, log.events, None, None, None, resume.pour, reset,
+                      scenario=scenario, manual_pour=manual_pour, failed_at=failed, error=error,
+                      stop_error=stop_error)
+
+
 def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output: LiveOutput,
              scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float,
-             expected_position: str | None, manual_pour: bool) -> int:
+             expected_position: str | None, manual_pour: bool, resume: DriveResume | None = None) -> int:
     log = TaskLog(on_event=output.event)
     runtime: X1Runtime | None = None
     result: TaskResult | None = None
@@ -235,12 +291,13 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     try:
         hooks, adapter = _bindings(config, task, site_progress, scenario=scenario,
                                    expected_position=expected_position, manual_pour=manual_pour,
-                                   route_log=output.route_feedback)
+                                   route_log=output.route_feedback, resume=resume)
         runtime, controller = build_live_controller(
             X1SdkConnection(config.server, console_port=config.console_port),
             pinch_pose=hooks.pinch_pose, ik=hooks.ik, adapter_limits=adapter,
             supervision_limits=config.supervision,
-            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load),
+            policy=SupervisionPolicy(measured_only=True, check_load=hooks.check_load,
+                                     check_initial_load=resume.check_feedback if resume else None),
             config=config.runtime, manual_pour=manual_pour,
             reader=ReportingReader(reader, output, task.target_ml) if reader is not None else None,
             settle_s=config.settle_s, max_attempts=config.max_attempts,
@@ -252,7 +309,10 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
         with runtime, output.monitor(runtime, log, config.status_interval_s), monitor_progress(
             log, partial(output.idle, runtime), warn_s=warn_s, check_s=check_s,
         ):
-            result = controller.run(task, initial_volume_ml=0.0)
+            if resume and resume.route == "return_home":
+                result = _resume_return(runtime, hooks, log, task, resume, scenario, manual_pour)
+            else:
+                result = controller.run(task, initial_volume_ml=0.0)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - record third-party driver failures
         # Keep the task result when cleanup separately raises StopUnconfirmed.
         error = f"{type(exc).__name__}: {exc}"
@@ -277,7 +337,8 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
     if manual_pour:
         message = f"手动试倒 completed={record['completed']}  未测量液量"
     if result and result.pour:
-        message += f"  倾倒 {result.pour.attempts} 次"
+        previous = "上次" if resume and resume.route == "return_home" else ""
+        message += f"  {previous}倾倒 {result.pour.attempts} 次"
         if result.pour.measured_ml is not None:
             message += f"  读数 {result.pour.measured_ml} mL"
         elif result.pour.last_known_ml is not None:

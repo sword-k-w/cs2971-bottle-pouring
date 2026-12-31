@@ -54,9 +54,12 @@ class RoundTrip:
     progress: Progress
     transport: Travel = travel
     before_pick: Callable[[Robot], None] = lambda devices: None
+    resume_held: Callable[[str], HeldBottle] | None = None
 
     def __post_init__(self) -> None:
         for name, step in vars(self).items():
+            if name == "resume_held" and step is None:
+                continue
             if not callable(step):
                 raise TypeError(f"Missing round trip step: {name}")
 
@@ -74,9 +77,13 @@ class _Outbound:
     held: HeldBottle | None = None
 
     def grasp_and_transfer(self, color: Color, robot: RobotSession) -> HoldReport | GraspFailure:
-        self.trip.before_pick(self.devices)
-        self.trip.progress(f"pick color={color}")
-        held = self.trip.pick(self.devices, color)
+        if self.trip.resume_held:
+            self.trip.progress("续跑持瓶去程，跳过抓瓶和移动准备")
+            held = self.trip.resume_held(self.devices.session_id)
+        else:
+            self.trip.before_pick(self.devices)
+            self.trip.progress(f"pick color={color}")
+            held = self.trip.pick(self.devices, color)
         validate_grasp_session(robot, self.devices.session_id)
         position = validate_pick(held, robot.session_id, color)
         self.held = held

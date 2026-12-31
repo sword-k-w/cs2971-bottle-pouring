@@ -2,8 +2,9 @@
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from grab_and_move import ConfirmationFree, load_standard_route
 from grab_and_move.console_feedback import (
@@ -21,6 +22,9 @@ from .console import RuntimeConsoleAdapter
 from .round_trip import Progress
 from .vision import Vision
 
+if TYPE_CHECKING:
+    from ..drive_resume import DriveResume
+
 
 class _CarryConsole(live_trip.TripConsole):
     """Share contact history across SDK, route RPCs, lift pages and vision."""
@@ -36,6 +40,10 @@ class _CarryConsole(live_trip.TripConsole):
 
     def _check_carry(self, status):
         self.carry.console(status)
+        if self.resume_opening is not None:
+            value = status["readings"][self.arm + "_grip"]["position"]
+            if abs(value - self.resume_opening) > .04:
+                raise RobotError("持瓶开度偏离续跑断点")
 
     def _contact(self, value):
         self.carry.contact(value)
@@ -156,6 +164,7 @@ class VisualTravel:
     carry: CarryMonitor
     progress: Progress
     route_log: Callable[[dict], None] | None = None
+    resume: "DriveResume | None" = None
 
     @contextmanager
     def checks(self, devices, held=None, *, errors=None):
@@ -184,19 +193,23 @@ class VisualTravel:
         if (devices.phase, route) not in (("grasp", "to_tray_2"), ("reset", "return_home")):
             raise RobotError("wrong_route_stage")
         outbound = route == "to_tray_2"
+        resume = self.resume if self.resume and self.resume.route == route else None
         cal = self.vision._common()
-        with self.checks(devices, held) as console:
-            trip.check_pose(console, held=held.arm, height=cal["lift_m"] if outbound else None)
-            if not outbound:
-                progress("回程前检查地图起点")
-                trip.check_start(console, self.server, load_standard_route(route).start,
-                                 auto_localize=True)
+        if not resume:
+            with self.checks(devices, held) as console:
+                trip.check_pose(console, held=held.arm, height=cal["lift_m"] if outbound else None)
+                if not outbound:
+                    progress("回程前检查地图起点")
+                    trip.check_start(console, self.server, load_standard_route(route).start,
+                                     auto_localize=True)
 
         errors = []
 
         @contextmanager
         def route_session(action):
             with self.checks(devices, held, errors=errors) as console:
+                if resume and action == route:
+                    resume.check_pose(console, self.carry)
                 yield console
                 if action == "pour_pose":
                     warnings = live_pivot.precheck(
@@ -208,14 +221,27 @@ class VisualTravel:
 
         labels = {"prepare": "prepare_move", "finish": "finish_move", "pour_pose": "prepare_pour_pose"}
         log = {"steps": []}
-        try:
-            trip.run(_PoseConsole(devices, self.server, held, self.carry), self.server, log,
-                     steps=trip.OUTBOUND if outbound else trip.RETURN, held=held.arm, auto_localize=True,
+        jobs = _PoseConsole(devices, self.server, held, self.carry)
+        steps = trip.OUTBOUND if outbound else trip.RETURN
+
+        def run(actions, checkpoint=None):
+            trip.run(jobs, self.server, log, steps=actions, held=held.arm, auto_localize=True,
                      route_session=route_session, carry=self.carry, verified_warnings=self.vision.verified_warnings,
-                     progress=lambda action: progress(labels.get(action, action)))
+                     drive_resume=checkpoint, progress=lambda action: progress(labels.get(action, action)))
+
+        try:
+            if resume:
+                run(steps[1:2] if outbound else steps[1:], resume.checkpoint)
+                if outbound:
+                    run(steps[2:])  # Lower to 40 cm and prepare for visual alignment.
+            else:
+                run(steps)
         finally:
             # Serialize only after the route has left velocity mode, even on failure.
             if self.route_log:
                 for step in log["steps"]:
                     if step["trial"] == route:
-                        self.route_log(_route_record(step, errors))
+                        record = _route_record(step, errors)
+                        if not step["ok"]:
+                            record.update(drive=step, held=asdict(held), seen_contact=self.carry.seen_contact)
+                        self.route_log(record)

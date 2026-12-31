@@ -285,8 +285,8 @@ def _continued_checkpoint(data, route, server, arm, returning, previous, opening
     return _drive_checkpoint(drive, server, route.name, previous=previous)
 
 
-def _drive_checkpoint(drive, server, trial, *, previous=None):
-    checkpoint = _route_checkpoint(drive, server, trial, previous=previous)
+def _drive_checkpoint(drive, server, trial, *, previous=None, allow_settle=False):
+    checkpoint = _route_checkpoint(drive, server, trial, previous=previous, allow_settle=allow_settle)
     last = drive["samples"][-1]
     if (not all(finite_number(last[k]) for k in ("v", "w", "write_ms"))
             or not 0 <= last["v"] <= .05 or abs(last["w"]) > .12 + 1e-12 or last["write_ms"] < 0):
@@ -311,7 +311,7 @@ def resume_position(route, checkpoint, samples, *, at_start=False):
     return Checkpoint(checkpoint.stage, pose, progress, settle_only=checkpoint.settle_only)
 
 
-def _route_checkpoint(data, server, trial, *, previous=None):
+def _route_checkpoint(data, server, trial, *, previous=None, allow_settle=False):
     route = load_standard_route(trial)
     if (data["server"] != server or data["backend"] != "sdk" or data["trial"] != trial
             or data["ok"] is not False or data["stopped"] is not True or data["released"] is not True
@@ -340,7 +340,7 @@ def _route_checkpoint(data, server, trial, *, previous=None):
     stage = route.stages[index-1]
     if not (last["v"] or last["w"]):
         # 到点零速已应答，验收期间发生 502。仍从本阶段复核，不能直接跳到下一段。
-        if previous is None or not stage_command(stage, p, None)[0].reached:
+        if (previous is None and not allow_settle) or not stage_command(stage, p, None)[0].reached:
             raise ValueError("未确认阶段到点停车")
     progress = last["progress_m"]
     if type(progress) not in (int, float) or not 0. <= progress <= stage.length_m:
@@ -353,3 +353,38 @@ def _route_checkpoint(data, server, trial, *, previous=None):
     else:
         track_drive(p, stage, progress)
     return Checkpoint(index, p, progress, settle_only=not (last["v"] or last["w"]))
+
+
+def shared_drive_checkpoint(drive, server, trial, error, *, previous=None):
+    """共享总控只接受已停稳、已释放且能定位到最后已应答指令的读故障。"""
+    route = load_standard_route(trial)
+    if (drive.get("map_name") != route.map_name or drive.get("stop_error")
+            or not drive.get("samples") or drive.get("trial_error") not in (None, "RobotError " + error)):
+        raise ValueError("缺少可靠的行驶和停车记录")
+    if previous is not None:
+        ms = drive.get("stop_probe_ms")
+        if (drive.get("resume_stage") != previous.stage or drive.get("resume_progress_m") != previous.progress_m
+                or drive.get("stop_probe_ok") is not True or not finite_number(ms) or not 0 <= ms < 250):
+            raise ValueError("续跑阶段或独立停车验证不符")
+    elif "resume_stage" in drive:
+        raise ValueError("缺少上一次续跑记录")
+    exhausted = tuple(f"{label}连续 {MAX_RECOVERY_ATTEMPTS} 次恢复失败，保持停车。"
+                      for label in ("定位", "控制台反馈"))
+    precheck = tuple(f"行驶前定位检查失败。{label}连续 {MAX_RECOVERY_ATTEMPTS} 次复核失败，"
+                     for label in ("定位", "控制台反馈"))
+    if not drive.get("trial_error") and error.startswith(exhausted + precheck):
+        events = drive.get("map_interruptions", []) + drive.get("read_interruptions", [])
+        event = max(events, key=lambda e: e["t"]) if events else {}
+        pose = event.get("reference")
+    elif drive.get("trial_error") and (error == "只读重连超限，保持停车并退出" or error.startswith(exhausted)):
+        event = (drive.get("recoveries") or [{}])[-1]
+        if event.get("verified") is not False or event.get("watchdog"):
+            raise ValueError("无法确认只读恢复故障")
+        pose = event.get("pose")
+    else:
+        raise ValueError("仅允许已识别的地图或控制台读取中断续跑")
+    last = drive["samples"][-1]
+    if (event.get("stage") != last["stage"] or pose != last["pose"]
+            or event.get("progress_m") != last["progress_m"]):
+        raise ValueError("中断与最后的行驶记录不一致")
+    return _drive_checkpoint(drive, server, trial, previous=previous, allow_settle=True)
