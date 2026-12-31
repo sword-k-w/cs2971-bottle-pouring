@@ -75,9 +75,12 @@ class RoundTripPolicyTests(TestCase):
                     patch.object(live_cli, "VolumeHttpClient", return_value=reader), \
                     patch.object(live_cli, "_save") as save, redirect_stdout(StringIO()), \
                     patch.object(VolumePlan, "build", lambda plan, progress: build(plan, progress, sleep_fn=wait)):
-                live_cli.main(self.argv)
+                status = live_cli.main(self.argv)
             confirm.assert_called_once_with("MOVE")
-            report = save.call_args.args[1]
+            report = save.call_args.args[1].copy()
+            self.assertEqual(report.pop("exit_code"), status)
+            self.assertEqual(status, 0 if report["success"] else
+                             3 if report["issue"] == "goal_unreached" else 1)
         else:
             policy = self.shared()
             policy.sleep = policy.onset_searcher.sleep = wait
@@ -98,6 +101,11 @@ class RoundTripPolicyTests(TestCase):
         for angle in range(20, 28):
             expected.extend([("tilt", angle, angle / 3), ("wait", .5), ("return",), ("wait", 2), ("read",)])
         self.assertEqual(actions, expected)
+
+    def test_overshoot_preserves_shared_result_for_serial_handoff(self):
+        _, report = self.compare([0., 5., 41.])
+        self.assertEqual(report["issue"], "goal_unreached")
+        self.assertEqual(report["measured_ml"], 41.)
 
     def test_onset_levels_regression_and_retry(self):
         error = VolumeReading("error", reason="read_timeout")

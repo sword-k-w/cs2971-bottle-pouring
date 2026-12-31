@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from controller.adapters.volume import ManualVolumeReader
 from controller.interfaces import PourStopError
+from controller.validation import validate_hold
 from controller.models.wall_oss import EMBODIMENT, MODEL_VERSION, load_api_key
 from controller.types import (
     BottleState,
@@ -262,9 +263,15 @@ def main(argv: list[str] | None = None) -> int:
         task = Task(args.color, args.target_ml)
         reader = ManualVolumeReader(task.target_ml) if args.manual_volume else VolumeHttpClient(args.volume_url)
         stop_error = None
+        exit_code = 1
+        report = {}
         try:
             result = controller.run(task, ready, executor, reader)
             report = vars(result).copy()
+            if not executor.stopped and (result.success or result.issue == "goal_unreached"):
+                # A volume outcome alone cannot authorize a serial handoff.
+                validate_hold(executor.get_state())
+                exit_code = 0 if result.success else 3
         except PourStopError as exc:
             # The controller already requested a stop. Do not dispatch a second hold.
             report = vars(exc.result).copy()
@@ -276,17 +283,23 @@ def main(argv: list[str] | None = None) -> int:
                 executor.stop()
             except (Exception, KeyboardInterrupt) as stop_exc:  # noqa: BLE001 - preserve both errors
                 stop_error = describe_failure(stop_exc)
-            report = {"success": False, "target_ml": task.target_ml, "error": describe_failure(exc)}
+            if report:
+                report["handoff_error"] = describe_failure(exc)
+                report["success"] = False
+            else:
+                report = {"success": False, "target_ml": task.target_ml, "error": describe_failure(exc)}
 
         if executor.stopped or stop_error is not None:
+            exit_code = 1
             report["stop_status"] = "unconfirmed" if stop_error else "hold_requested"
             report["stop_error"] = stop_error
-            print(f"pour failed: {report['error']}")
+            print(f"pour failed: {report.get('handoff_error') or report['error']}")
             print(f"stop unconfirmed: {stop_error}" if stop_error else "hold requested")
+        report["exit_code"] = exit_code
         if args.manual_volume:
             report["volume_source"] = "operator"
         _save(args.output, report)
-        return 0 if report["success"] else 1
+        return exit_code
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - CLI reports SDK failures
         print(f"live pouring failed: {describe_failure(exc)}")
         return 2

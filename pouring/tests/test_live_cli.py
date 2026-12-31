@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from math import radians
 from pathlib import Path
 from unittest.mock import Mock, patch
+from controller.types import PourResult, PourState
 
 from pouring.controller import DEFAULT_PROFILES, PourLevel, PourProfile
 from pouring.live_cli import build_parser, main
@@ -94,6 +95,65 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(prompt.call_count, 4)
         pourer.pour_pulse.assert_called_once()
         pourer.return_upright.assert_called_once()
+
+    def run_result(self, result, *, feedback=PourState(0., True, True, True), stopped=False):
+        robot = Mock()
+        robot.left_gripper.get_position.return_value.position = .2
+        with tempfile.TemporaryDirectory() as folder, patch("pouring.live_cli._confirm"), \
+                patch("pouring.live_cli.connect_x2robot", return_value=robot), \
+                patch("pouring.live_cli.X2JointPourer"), \
+                patch("pouring.live_cli.X2PourExecutor") as factory, \
+                patch("pouring.live_cli.AdaptivePourController.run", return_value=result), \
+                redirect_stdout(io.StringIO()):
+            executor = factory.return_value
+            executor.stopped = stopped
+            executor.get_state.side_effect = [feedback]
+            output = Path(folder) / "result.json"
+            status = main([
+                "--arm", "left", "--output", str(output), "pour", "--target-ml", "40",
+                "--color", "blue", "--onset-mode", "volume", "--volume-url", "http://phone/read",
+            ])
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(report["exit_code"], status)
+            executor.return_upright.assert_not_called()
+            return status, report, executor
+
+    def test_serial_exit_preserves_volume_outcome(self):
+        for result, expected in [
+            (PourResult(True, 40., 40., 2), 0),
+            (PourResult(False, 40., 41., 2, "overshoot", "goal_unreached"), 3),
+            (PourResult(False, 40., 36., 20, "attempt_limit", "goal_unreached"), 3),
+            (PourResult(False, 40., None, 2, "above_range", "goal_unreached"), 3),
+            (PourResult(False, 40., None, 2, "occluded", "reading_unavailable"), 1),
+            (PourResult(False, 40., None, 2, "motion_failed"), 1),
+        ]:
+            with self.subTest(result=result):
+                status, report, executor = self.run_result(result)
+                self.assertEqual(status, expected)
+                self.assertEqual(report, {**vars(result), "exit_code": expected})
+                executor.stop.assert_not_called()
+                if expected in (0, 3):
+                    executor.get_state.assert_called_once_with()
+
+    def test_serial_handoff_requires_fresh_verified_hold(self):
+        for feedback in (PourState(5., False, True, True), PourState(0., True, False, True),
+                         PourState(0., True, True, False), OSError("feedback lost")):
+            for result in (PourResult(True, 40., 40., 2),
+                           PourResult(False, 40., 41., 2, "overshoot", "goal_unreached")):
+                with self.subTest(feedback=feedback, result=result):
+                    status, report, executor = self.run_result(result, feedback=feedback)
+                    self.assertEqual(status, 1)
+                    self.assertFalse(report["success"])
+                    self.assertEqual(report["measured_ml"], result.measured_ml)
+                    self.assertTrue(report["handoff_error"])
+                    executor.stop.assert_called_once_with()
+
+    def test_stop_overrides_recoverable_result(self):
+        result = PourResult(False, 40., 41., 2, "overshoot", "goal_unreached")
+        status, report, executor = self.run_result(result, stopped=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["stop_status"], "hold_requested")
+        executor.stop.assert_not_called()
 
     def run_interrupted_pour(self, *, stop_fails, arm="left", manual_input=None):
         robot, pourer = self.fake_hardware(arm)
