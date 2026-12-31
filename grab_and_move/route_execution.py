@@ -187,8 +187,6 @@ def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
     last = None
     while True:
         t = monotonic()
-        if t-start > 45:
-            raise RobotError("阶段超时")
         before = t
         source = "guard.health"
         try:

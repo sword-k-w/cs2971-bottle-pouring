@@ -1733,6 +1733,27 @@ class TripTests(TestCase):
         self.pick_connect.assert_not_called()
         self.openai.assert_not_called()
 
+    def test_carry_finishes_slow_stages_with_continuous_progress(self):
+        self.rig.height = .50
+        self.pick.grips["left"] = .517
+        # Half the normal displacement per tick, with timely feedback throughout.
+        with patch("grab_and_move.test.simulate_tracking.DT", .05):
+            self.assertEqual(self.cli("carry", "--execute"), 0, self.output.getvalue())
+        drive, = self.log()["steps"]
+        self.assertEqual([s["stage"] for s in drive["stages"]], [1, 2, 3, 4, 5])
+        self.assertGreater(drive["stages"][3]["duration_s"], 45.)
+        self.assertTrue(drive["stopped"] and drive["released"])
+
+    def test_carry_still_stops_after_two_seconds_without_progress(self):
+        r = self.rig
+        r.height = .50
+        self.pick.grips["left"] = .517
+        with patch("grab_and_move.test.test_live_compare.advance", side_effect=[r.p] * 35):
+            self.assertEqual(self.cli("carry", "--execute"), 1)
+        self.assertIn("连续 2 秒无进展", self.output.getvalue())
+        self.assertEqual(r.commands[-1], (0., 0.))
+        self.assertIsNone(r._token)
+
     def test_carry_preview_and_check_never_start_localization_or_drive(self):
         r = self.rig
         self.assertEqual(self.cli("carry"), 0)
