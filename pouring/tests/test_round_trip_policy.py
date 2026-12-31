@@ -103,17 +103,26 @@ class RoundTripPolicyTests(TestCase):
         self.assertEqual(actions, expected)
 
     def test_overshoot_preserves_shared_result_for_serial_handoff(self):
-        _, report = self.compare([0., 5., 41.])
+        _, report = self.compare([0., 5., 42.01])
         self.assertEqual(report["issue"], "goal_unreached")
-        self.assertEqual(report["measured_ml"], 41.)
+        self.assertEqual(report["measured_ml"], 42.01)
+
+    def test_baseline_at_or_above_threshold_never_tilts(self):
+        for baseline in (38., 43.):
+            with self.subTest(baseline=baseline):
+                actions, report = self.compare([baseline])
+                self.assertEqual(actions, [("read",)])
+                self.assertEqual(report["attempts"], 0)
+                self.assertEqual(report["error"], "baseline_at_stop_threshold")
 
     def test_onset_levels_regression_and_retry(self):
         error = VolumeReading("error", reason="read_timeout")
-        actions, report = self.compare([HIDDEN, EMPTY, 5, 5, 4.9, 5.05, 33, error, 39, 40])
+        actions, report = self.compare([HIDDEN, EMPTY, 5, 5, 4.9, 5.05, 33, error, 38, 40])
         self.assertTrue(report["success"])
-        self.assertEqual([a[1] for a in actions if a[0] == "tilt"], [20, 21, 23, 24, 25, 22, 21])
+        self.assertEqual(report["measured_ml"], 38.)
+        self.assertEqual([a[1] for a in actions if a[0] == "tilt"], [20, 21, 23, 24, 25, 22])
         self.assertEqual([a[1] for a in actions if a[0] == "wait" and a[1] < 2],
-                         [.5, .5, .8, .8, .8, .4, .2])
+                         [.5, .5, .8, .8, .8, .4])
 
     def test_unrelated_unreadable_never_becomes_empty(self):
         actions, report = self.compare([VolumeReading("unreadable", reason="blur")] * 3)

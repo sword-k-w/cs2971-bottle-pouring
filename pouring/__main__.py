@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", type=float, required=True, help="target volume in mL")
     parser.add_argument("--volume-url", default="http://127.0.0.1:8444/read")
     parser.add_argument("--settle", type=float, default=2.0)
-    parser.add_argument("--stop-margin", type=float, default=0.7)
+    parser.add_argument("--stop-margin", type=float, help="override the 95%% stop threshold with a margin in mL")
     parser.add_argument("--max-pulses", type=int, default=20)
     parser.add_argument(
         "--execute",

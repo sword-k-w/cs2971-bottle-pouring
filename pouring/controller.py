@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Protocol
 
+from controller.types import volume_status
+
 from .standalone_motion import failure_message, guard_motion, request_hold
 from .volume_client import VolumeReading
 
@@ -42,7 +44,7 @@ DEFAULT_PROFILES = {
 
 @dataclass(frozen=True)
 class PouringConfig:
-    stop_margin_ml: float = 0.7
+    stop_margin_ml: float | None = None
     fine_margin_ml: float = 2.0
     medium_margin_ml: float = 8.0
     settle_s: float = 2.0
@@ -54,10 +56,10 @@ class PouringConfig:
     )
 
     def __post_init__(self) -> None:
-        if self.stop_margin_ml < 0:
-            raise ValueError("stop_margin_ml must be non-negative")
-        if not self.stop_margin_ml < self.fine_margin_ml < self.medium_margin_ml:
-            raise ValueError("expected stop_margin < fine_margin < medium_margin")
+        if not 0 < self.fine_margin_ml < self.medium_margin_ml:
+            raise ValueError("expected 0 < fine_margin < medium_margin")
+        if self.stop_margin_ml is not None and not 0 <= self.stop_margin_ml < self.fine_margin_ml:
+            raise ValueError("expected 0 <= stop_margin < fine_margin")
         if self.settle_s < 0 or self.max_pulses <= 0:
             raise ValueError("invalid settle time or pulse limit")
         if self.max_unreadable_retries < 0 or self.monotonic_tolerance_ml < 0:
@@ -169,7 +171,12 @@ class PouringController:
                 raise self._failure(f"unsupported reading: {reading}")
 
             remaining = target_ml - current_volume
-            if remaining <= self.config.stop_margin_ml:
+            margin = self.config.stop_margin_ml
+            if margin is None:
+                stop = volume_status(target_ml, current_volume) != "under"
+            else:
+                stop = remaining <= margin
+            if stop:
                 self._return_upright()
                 return PouringResult(
                     target_ml=target_ml,

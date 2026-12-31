@@ -117,7 +117,7 @@ class J6ExecutorTests(TestCase):
         self.assertEqual(self.commands, [20.])
 
     def test_no_correction_after_reaching_volume(self):
-        result = self.run_tracking([18.7], [0., 40., 40.])
+        result = self.run_tracking([18.7], [0., 38., 38.])
         self.assertTrue(result.success, result.error)
         self.assertEqual(self.commands, [20.])
 

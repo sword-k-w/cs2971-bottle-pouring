@@ -22,9 +22,10 @@ _View = TypeVar("_View", bound=RobotView)
 class RuntimeSession:
     """Keep management with the controller. Give modules only the returned view and stage."""
 
-    def __init__(self, runtime: StagedRuntime, *, measured_only: bool = False) -> None:
+    def __init__(self, runtime: StagedRuntime, *, measured_only: bool = False,
+                 policy: SupervisionPolicy | None = None) -> None:
         self._runtime = runtime
-        self._policy = SupervisionPolicy(measured_only=measured_only)
+        self._policy = policy or SupervisionPolicy(measured_only=measured_only)
         self._session_id = runtime.session_id
         self._stage: StageSession | None = None
         self._task: Task | None = None
@@ -80,7 +81,9 @@ class RuntimeSession:
             raise ValueError("unverified_initial_feedback")
         if self._runtime.motion_state != "IDLE" or not self._policy.accepts_idle(state):
             raise ValueError("stationary_robot_required")
-        if not self._policy.accepts_empty(state):
+        if self._policy.check_initial_load is not None:
+            self._policy.verify_initial_load(state)
+        elif not self._policy.accepts_empty(state):
             raise ValueError("empty_grippers_required")
         self._previous_observation = stage.observation_id
         self._task = task

@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from math import ceil, degrees
+from math import ceil, degrees, radians
 from pathlib import Path
 
 import numpy as np
@@ -12,8 +12,8 @@ from grab_and_move.tools.preprocess import REFERENCE_STEP_M
 from grab_and_move.tools.preprocess_demo import COLORS, DEFAULT_DIR, INK, MUTED, load_demo, plot_style
 
 
-# tray_map_01 托盘 1 静止采集 15 帧的圆周平均，去程起点与回程终点共用。
-HOME_YAW_RAD = 0.04772083
+# tray_map_01 托盘 1 机身与桌沿平行时的实测航向，去程起点与回程终点共用。
+HOME_YAW_RAD = round(radians(6.658), 8)
 
 
 def mean_pose(poses):

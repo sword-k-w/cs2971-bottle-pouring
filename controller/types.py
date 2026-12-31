@@ -4,6 +4,7 @@ Geometry uses chassis_base_link unless explicitly local.
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 from math import hypot, isclose, isfinite
 from typing import Literal, get_args
 
@@ -16,6 +17,20 @@ Color = Literal["red", "green", "blue", "yellow"]
 Scenario = Literal["experiment", "test"]
 PourIssue = Literal["reading_unavailable", "goal_unreached"]
 ReadingStatus = Literal["ok", "below_range", "above_range", "unreadable", "error"]
+
+
+def volume_status(target_ml: float, measured_ml: float | None) -> Literal["under", "reached", "over"] | None:
+    """Stop at 95% and count both endpoints of the full-score band as reached."""
+    if measured_ml is None:
+        return None
+    # Preserve decimal mL boundaries for fractional targets and manual readings.
+    target = Decimal(str(target_ml))
+    measured = Decimal(str(measured_ml)) * 100
+    if measured < target * 95:
+        return "under"
+    if measured > target * 105:
+        return "over"
+    return "reached"
 
 
 def _number(value: float) -> bool:

@@ -22,6 +22,7 @@ from controller.types import (
     PourState,
     Task,
     VolumeReading,
+    volume_status,
 )
 
 from robot.j6_limits import within_j6_return
@@ -294,6 +295,10 @@ class AdaptivePourController:
                 return failure
             attempts += searched.attempts
             if isinstance(searched, VolumeAngleSearchResult):
+                if not attempts:
+                    # An already full cylinder cannot count as a completed pour.
+                    return PourResult(False, task.target_ml, searched.detected_ml, 0,
+                                      "baseline_at_stop_threshold")
                 # Do not restart pouring after a lower confirmation reading.
                 last_known = searched.detected_ml
                 last_reading = searched.detected_ml
@@ -395,9 +400,10 @@ class AdaptivePourController:
             if measured is None:
                 raise ValueError("missing_volume")
             last_reading = measured
-            if measured == task.target_ml:
+            status = volume_status(task.target_ml, measured)
+            if status == "reached":
                 return PourResult(True, task.target_ml, measured, attempts)
-            if measured > task.target_ml:
+            if status == "over":
                 return self._verified_failure(
                     executor,
                     target_ml=task.target_ml,
@@ -703,7 +709,7 @@ class VolumeAngleSearcher:
         self._require_hold(executor, attempts=0, last_known=None)
         baseline = self._read_valid(reader, attempts=0, last_known=None)
         initial_baseline = baseline
-        if target_ml is not None and baseline >= target_ml:
+        if target_ml is not None and volume_status(target_ml, baseline) != "under":
             return VolumeAngleSearchResult(0, self.probe_profile.angle_deg, baseline, baseline)
         retry = None
         for attempt in range(1, self.config.max_attempts + 1):
@@ -729,7 +735,7 @@ class VolumeAngleSearcher:
                     f"angle={profile.angle_deg:.1f} deg, baseline={initial_baseline:.1f} ml, "
                     f"reading={measured:.1f} ml, delta={delta:.1f} ml"
                 )
-            if target_ml is not None and measured >= target_ml:
+            if target_ml is not None and volume_status(target_ml, measured) != "under":
                 return VolumeAngleSearchResult(attempt, profile.angle_deg, initial_baseline, measured)
             if retry is not None:
                 if measured < baseline:
