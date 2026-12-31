@@ -49,7 +49,7 @@ def expected_steps(side, far):
     y = -.12 if side == left else .12
     table = .11 if side == left else -.11
     approach = [move(side, "above_bottle", x, y, .24)] if far else []
-    retreat = [] if far else [move(side, "retreat", x-.12, table, .175)]
+    retreat = [] if far else [move(side, "retreat", x-.12, table, .175, 0.)]
     return [
         Step(side, "open"), *approach, move(side, "grasp", x, y, .12), Step(side, "close"),
         move(side, "lift", x, y, .22), move(side, "stage", x, table, .22),

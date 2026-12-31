@@ -14,6 +14,18 @@ if TYPE_CHECKING:
     from .place_gpt import PlaceTarget
 
 
+REGRASP_LEVEL_TOL_DEG = 1.
+
+
+def check_regrasp_level(pose: EndPose) -> None:
+    """闭爪前按控制台末端实测角度逐轴复核，不限制偏航。"""
+    roll, pitch, yaw = pose.rpy_deg
+    if max(abs(roll), abs(pitch)) > REGRASP_LEVEL_TOL_DEG:
+        raise PlanError(
+            f"{pose.frame} 重抓闭爪前未调平，实测 Roll={roll:.3f}° Pitch={pitch:.3f}° Yaw={yaw:.3f}°，"
+            f"Roll、Pitch 须各在 0° ±{REGRASP_LEVEL_TOL_DEG:g}° 内，未下发闭爪指令")
+
+
 @dataclass(frozen=True)
 class CheckContext:
     detection: "BottleDetection | PlaceTarget"

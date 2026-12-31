@@ -50,8 +50,8 @@ TABLE_REGRASP_TASK = (
     Subtask("left", "stage", "保持瓶身竖直，优先移至托盘左侧靠远排的共用暂放区上方，瓶身外缘距托盘左外缘至少 7 cm，留出水平重抓空间"),
     Subtask("left", "lower", "保持选定暂放点的水平位置，竖直下降至瓶底受到桌面支撑"),
     Subtask("left", "open", "确认支撑后松开左爪"),
-    Subtask("left", "retreat", "沿原接近方向反向撤离，给水平侧抓留出空间"),
-    Subtask("left", "regrasp", "重新观察暂放的瓶子，左夹爪平行于桌面，指垫中心对齐实测瓶底上方约 6 cm，水平接近至可闭爪"),
+    Subtask("left", "retreat", "沿原接近方向反向撤离，给水平侧抓留出空间，在净空处逐步调平"),
+    Subtask("left", "regrasp", "重新观察暂放的瓶子，左夹爪 Roll、Pitch 均为 0°，Yaw 可调整，指垫中心对齐实测瓶底上方约 6 cm，水平接近至可闭爪"),
     Subtask("left", "close", "闭合左爪"),
     Subtask("left", "lift", "保持升降柱高度、左爪姿态和瓶身直立，由左臂从重抓闭爪位置竖直累计抬升 10 cm"),
 )
@@ -71,7 +71,7 @@ FAR_TASKS = {
         Subtask(arm, "above_bottle", f"{label}爪保持张开，避开前排瓶子，到达{label}远目标瓶上方，夹爪与桌面平行"),
         Subtask(arm, "grasp", f"{label}爪保持张开且与桌面平行，从瓶子上方下降，使两指包围瓶身，准备闭爪"),
         *TASKS[arm][2:7],  # 闭爪、抬升、移瓶、落桌、松爪
-        Subtask(arm, "regrasp", f"{label}爪保持张开，固定末端 X、Y，原地下降到重抓高度，Roll、Pitch、Yaw 均为 0°"),
+        Subtask(arm, "regrasp", f"{label}爪保持张开，固定末端 X、Y，原地下降到重抓高度，Roll、Pitch 均为 0°，Yaw 可调整"),
         *TASKS[arm][-2:],  # 闭爪、抬升
     )
     for arm, label in (("left", "左"), ("right", "右"))
@@ -468,6 +468,10 @@ tray_closed.reference_endpoint 是同侧远排初抓闭爪后、抬升前的实�
         instruction += """
 right_table_place 是当前右侧瓶位下降后、松爪前的观测。保持本次暂放点 XY 和姿态，依据最新四图判断桌面支撑，
 不要为达到参考高度继续下压。"""
+    if task.action == "retreat":
+        instruction += """
+先保持张爪撤离瓶身，确认指尖有净空后再分步调平。每步整体转角不超过 20°，必要时分多步完成。
+撤离末步目标 Roll、Pitch 均为 0°，Yaw 可调整。给下一步水平接近留出净空后才可返回 is_final_step=true。"""
     if task.action == "retreat" and (release_ref or retreat_ref):
         refs = data[arm+"_table_retreat"] = dict(reference_lift_m=calibration["lift_m"])
         if release_ref:
@@ -585,26 +589,30 @@ previous_target 仅记录上次执行成功的目标。根据最新四图、实�
 不要逐轮用当前高度替换下限，也不要把参考位姿当作目标。
 为执行误差留出向上的余量。到达临界高度时不要再下降，优先保持或提高高度进行水平对齐。
 改变姿态会改变指尖最低点，结合最新画面为两指整个闭合过程留出盘沿净空。"""
+    if task.action == "regrasp":
+        instruction += """
+重抓每一步的目标 Roll、Pitch 必须均为 0°，包括中间路点。Yaw 可按瓶位和净空调整。
+用调平后的姿态旋转 tcp_offset_m，重新计算指垫中心和指尖净空。不要照搬示范的 Roll、Pitch。"""
     if task.action == "regrasp" and far:
-        refs = data[arm+"_table_regrasp"] = dict(fixed_xy_m=start.position_m[:2], target_rpy_deg=(0., 0., 0.))
+        refs = data[arm+"_table_regrasp"] = dict(fixed_xy_m=start.position_m[:2])
         in_place = sample.calibration.get(arm+"_table_in_place_reference")
         if in_place:
             refs["reference_endpoint"] = asdict(EndPose(frame, (*start.position_m[:2], in_place["position_m"][2]),
-                                                        refs["target_rpy_deg"]))
+                                                        (0., 0., 0.)))
         if release_ref:
             refs["released_reference"] = release_ref
         instruction += f"""
 {arm}_table_regrasp 是远排原地重抓。保持张爪，不撤离、不前伸、不横移。released_reference 如有提供，仅为松爪后示范。
-每一步都使用 fixed_xy_m 和 target_rpy_deg=[0,0,0]，只改变末端 Z。reference_endpoint 是以本次起点 XY 和示范高度
-构成的闭爪前目标。按最新四图检查瓶身、桌面、盘沿和调平时的指尖净空。路径可行时直接下降到目标，
+每一步都使用 fixed_xy_m，允许改变末端 Z 和 Yaw。reference_endpoint 的 XY 和高度为闭爪前目标，Yaw 仅作示例。
+按最新四图检查瓶身、桌面、盘沿和调平时的指尖净空。路径可行时直接下降到目标，
 分步时只规划剩余下降量，不低于目标 Z。未提供目标高度时根据图像对齐瓶底上方约 6 cm 的瓶身。
 仅当预计已到重抓高度、两指包围瓶身且闭合路径有净空时，才返回 is_final_step=true。"""
     elif task.action == "regrasp":
         instruction += f"""
 水平重抓时，先依据最新四图判断指垫到瓶身的水平距离和高度差。若瓶子仍在前方且前伸路径有净空，
-优先保持指垫与桌面、盘沿的间隙，向前（+X）分步接近，留出调姿空间，再逐步调整高度和俯仰，最后水平接近。
-若下降并减小俯仰时路径被拒绝，结合 arms.{arm}.joints_rad 和拒绝记录改变接近方向，避免在同一处反复下探。
-以夹爪相对桌面的实际方向判断平行，不强求 Pitch 为 0°。仅当预计两指已包围瓶底上方约 6 cm 的瓶身、
+优先保持指垫与桌面、盘沿的间隙，向前（+X）分步接近，调整高度和偏航，最后水平接近。
+若路径被拒绝，结合 arms.{arm}.joints_rad 和拒绝记录改变接近方向，避免在同一处反复下探。
+仅当预计两指已包围瓶底上方约 6 cm 的瓶身、
 夹爪平行于桌面且闭合路径有净空时才返回 is_final_step=true。"""
     if task.action == "regrasp" and not far and (table_ref or closed_ref):
         refs = data[arm+"_table_regrasp"] = dict(reference_lift_m=calibration["lift_m"])
@@ -617,7 +625,7 @@ previous_target 仅记录上次执行成功的目标。根据最新四图、实�
 reference_endpoint 对应张开时的接近位姿，closed_reference 对应闭合后的实测位姿。仅使用本轮提供的参考。
 闭合后位姿用于参考两指与瓶身的相对位置，不要将张开与闭合的位姿差当作额外移动指令。
 opening_rad 是示范时的开度读数，不作为闭合目标或夹稳判据。仍只规划{label}爪张开时的下一步末端位姿。
-{label}近和{label}远瓶可共用同一暂放区的示范。优先参考张爪示范的接近方向、姿态和高度。
+优先参考张爪示范的接近方向、偏航和高度。
 用各自姿态旋转 tcp_offset_m，比较当前与示范指垫中心的水平位置和高度。若高度已接近但前伸不足，
 优先缩小水平偏差，避免继续下降。依据最新四图和实测位姿重新定位瓶身，按实际瓶位调整目标，避免照搬参考坐标。
 参考位姿只用于引导规划，不设定高度下限。仍须遵守单步限制并避开已被拒绝的路径。"""

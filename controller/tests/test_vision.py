@@ -85,6 +85,24 @@ class VisionTests(unittest.TestCase):
     def test_pick_place_with_original_slot_and_one_lease(self):
         self.pick_and_place()
 
+    def test_free_pick_blocks_regrasp_close_on_measured_tilt(self):
+        from grab_and_move.pick_plan import PlanError
+
+        self.configure_pick()
+        vision = replace(self.vision, confirmation_free=True)
+        request = self.http._call
+
+        def drift(path, body=None, **kwargs):
+            result = request(path, body, **kwargs)
+            # The last approach follows the table release and retreat.
+            if path == "pose" and self.http.pose_count == 7:
+                self.http.positions["right"] = replace(self.http.positions["right"], rpy_deg=(0., 5.483, -10.))
+            return result
+
+        with patch.object(self.http, "_call", drift), self.assertRaisesRegex(PlanError, "Pitch=5.483°"), self.runtime:
+            vision.pick(self.runtime.grasp(), "red")
+        self.assertEqual([b["target"] for k, b in self.http.calls if k == "gripper"], [1.526, 0., 1.526])
+
     def pick_and_place(self):
         from grab_and_move.test import test_live_place
 

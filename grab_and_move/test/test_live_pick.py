@@ -143,7 +143,10 @@ class LivePickTest(TestCase):
             p["position_m"][0] -= .08
         else:
             p["position_m"][0] += .03
-            p["rpy_deg"][1] = 12. if data["subtask"]["action"] != "regrasp" else 0.
+            if data["subtask"]["action"] == "regrasp":
+                p["rpy_deg"][:2] = [0., 0.]
+            else:
+                p["rpy_deg"][1] = 12.
         return answer(dict(capture_seq=data["capture_seq"], is_final_step=True, **p))
 
     def run_trial(self, checker=planner_check, *, cal=CAL, max_rounds=12, resume=None):
@@ -502,7 +505,8 @@ class LivePickTest(TestCase):
                     self.assertIn("不作为闭合目标或夹稳判据", prompt)
                     self.assertIn("避免照搬参考坐标", prompt)
                     self.assertIn("若高度已接近但前伸不足", prompt)
-                    self.assertIn("不强求 Pitch 为 0°", prompt)
+                    self.assertIn("Roll、Pitch 必须均为 0°", prompt)
+                    self.assertIn("Yaw 可", prompt)
                 else:
                     self.assertNotIn("left_table_regrasp", data)
                     self.assertNotIn("左爪桌面水平重抓参考位姿", prompt)
@@ -688,7 +692,7 @@ class LivePickTest(TestCase):
                         self.assertNotIn(arm+"_table_lower_reference", data["calibration"])
                         self.assertNotEqual(tuple(endpoint["position_m"]), cal[arm+"_table_place_reference"]["position_m"])
 
-    def test_far_regrasp_uses_release_xy_measured_z_and_zero_angles(self):
+    def test_far_regrasp_uses_release_xy_measured_z_and_free_yaw(self):
         directory = DEFAULT_CALIBRATION_DIR
         common = load_calibration(directory / "common.json")
         obs = replace(observation(1), calibration_id=common["id"])
@@ -718,7 +722,7 @@ class LivePickTest(TestCase):
                     z = raw["table_in_place_reference"]["position_m"][2]
                     self.assertEqual(refs["reference_endpoint"], dict(frame=current.frame,
                                      position_m=[.26, .08, z], rpy_deg=[0., 0., 0.]))
-                    self.assertNotIn("不强求 Pitch", request["messages"][0]["content"])
+                    self.assertIn("允许改变末端 Z 和 Yaw", request["messages"][0]["content"])
                 else:
                     self.assertNotIn(arm+"_table_regrasp", data)
 
@@ -894,6 +898,63 @@ class LivePickTest(TestCase):
                 for measured, expected in zip(second["subtask_start"]["rpy_deg"], above.rpy_deg, strict=True):
                     self.assertAlmostEqual(measured, expected, places=10)
 
+    def test_near_regrasp_rejects_tilted_waypoints_and_preserves_yaw(self):
+        requests = []
+
+        def plan(**request):
+            data = unpack(request)
+            if data.get("subtask_number") != 9:
+                return self.model(**request)
+            requests.append(data)
+            pose = data["arms"][self.side]["endpoint"]
+            pose["position_m"][0] += .03
+            pose["rpy_deg"] = [[0., 5.483, -8.], [.1, 0., -8.], [0., 0., -8.]][len(requests)-1]
+            return answer(dict(capture_seq=data["capture_seq"], **pose, is_final_step=len(requests) > 1))
+
+        self.api.chat.completions.create.side_effect = plan
+        self.run_trial()
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([r["motion_sent"] for r in requests[-1]["rejected_plans"]], [False, False])
+        calls = [(k, b) for k, b in self.http.calls if k in ("pose", "gripper")]
+        release = max(i for i, (k, b) in enumerate(calls) if k == "gripper" and b["target"] > 0.)
+        self.assertEqual([k for k, _ in calls[release:release+4]], ["gripper", "pose", "pose", "gripper"])
+        self.assertEqual(calls[release+2][1]["rpy"], [0., 0., radians(-8.)])
+
+    def test_regrasp_rechecks_fresh_feedback_after_confirmation(self):
+        for row, axis in (("near", 1), ("far", 0)):
+            with self.subTest(row=row):
+                self.row = row
+                self.http = Console()
+                original = self.http._submit_job
+                regrasp = False
+
+                def plan(**request):
+                    nonlocal regrasp
+                    regrasp = unpack(request).get("subtask_number") == 9
+                    return self.model(**request)
+
+                def send(path, body):
+                    reply = original(path, body)
+                    if path == "pose" and regrasp:
+                        self.http.positions[self.side] = replace(
+                            self.http.positions[self.side], rpy_deg=(.8, .8, 0.))
+                    return reply
+
+                def confirm_close(text):
+                    if "允许闭爪" in text and regrasp:
+                        pose = self.http.positions[self.side]
+                        angles = list(pose.rpy_deg)
+                        angles[axis] = 1.2
+                        self.http.positions[self.side] = replace(pose, rpy_deg=tuple(angles))
+                    return self.respond(text)
+
+                self.http._submit_job = send
+                self.api.chat.completions.create.side_effect = plan
+                self.inputs.side_effect = confirm_close
+                with self.assertRaisesRegex(PlanError, "重抓闭爪前未调平.*1.200°"):
+                    self.run_trial()
+                self.assertEqual([b["target"] for k, b in self.http.calls if k == "gripper"], [1.526, 0., 1.526])
+
     def test_far_regrasp_replans_lateral_motion_tilt_and_wrong_height(self):
         self.row = "far"
         ref = dict(frame="right_zero", position_m=[.26, -.08, .09], rpy_deg=[.4, 1., .6])
@@ -909,9 +970,11 @@ class LivePickTest(TestCase):
             if len(requests) == 1:
                 target["position_m"][0] += .02
             elif len(requests) == 2:
-                target["rpy_deg"][2] = 1.
+                target["rpy_deg"][0] = 1.
             elif len(requests) == 3:
                 target["position_m"][2] -= .01
+            else:
+                target["rpy_deg"][2] = 7.
             return answer(dict(capture_seq=data["capture_seq"], **target, is_final_step=True))
 
         self.api.chat.completions.create.side_effect = plan
@@ -921,7 +984,7 @@ class LivePickTest(TestCase):
         calls = [(k, b) for k, b in self.http.calls if k in ("pose", "gripper")]
         release = max(i for i, (k, b) in enumerate(calls) if k == "gripper" and b["target"] > 0.)
         self.assertEqual([k for k, _ in calls[release:release+3]], ["gripper", "pose", "gripper"])
-        self.assertEqual(calls[release+1][1]["rpy"], [0., 0., 0.])
+        self.assertEqual(calls[release+1][1]["rpy"], [0., 0., radians(7.)])
 
     def test_far_lift_loss_retries_from_above_bottle(self):
         self.row = "far"
