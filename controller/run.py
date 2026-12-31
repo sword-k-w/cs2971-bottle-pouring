@@ -127,7 +127,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Hand the console to the operator after alignment. DONE resumes the return trip.")
     serial = parser.add_argument_group("serial mode")
     serial.add_argument("--robot-ip", help="Override the launcher's ROBOT_IP (host without port)")
-    serial.add_argument("--execute", action="store_true", help="Execute the five real robot steps")
+    parser.add_argument("--resume-drive", type=Path, help="检查共享总控最新持瓶行驶或视觉粗调断点，传入原 JSONL 日志")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="只读核实续跑持瓶姿态、停稳和地图定位")
+    action.add_argument("--execute", action="store_true", help="执行串行任务，或确认后续跑共享总控至放瓶结束")
     parser.add_argument("--config", type=Path, help="Local X1 site JSON for --mode live")
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--check-bindings", action="store_true",
@@ -164,8 +167,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--manual-volume requires live or serial mode without --manual-pour or --read-timeout-s")
     if args.round_trip and (args.mode != "mock" or args.gpt):
         parser.error("--round-trip requires mock mode without --gpt")
-    if args.mode != "serial" and (args.execute or args.robot_ip is not None):
-        parser.error("--execute and --robot-ip require --mode serial")
+    if args.resume_drive:
+        if (args.mode != "live" or not args.position or args.check_config or args.check_bindings
+                or (args.log and args.log.resolve() != args.resume_drive.resolve())):
+            parser.error("--resume-drive 需要 --mode live、原 --position 和同一日志，不能混用配置检查")
+    elif args.check or (args.execute and args.mode != "serial"):
+        parser.error("--check 和共享总控的 --execute 仅适用于 --resume-drive")
+    if args.mode != "serial" and args.robot_ip is not None:
+        parser.error("--robot-ip requires --mode serial")
     if args.mode == "mock" and args.position:
         parser.error("--position requires --mode live or serial")
     if args.mode == "mock" and args.volume_url is None and args.read_timeout_s is not None:
@@ -198,7 +207,8 @@ def main(argv: list[str] | None = None) -> int:
             config = LiveConfig.load(args.config)
             if args.manual_volume:
                 reader = ManualVolumeReader(task.target_ml)
-                print("自动倾倒，按提示输入量筒当前总量（mL），不连接手机液量服务。")
+                if not args.resume_drive:
+                    print("自动倾倒，按提示输入量筒当前总量（mL），不连接手机液量服务。")
             elif not args.manual_pour:
                 reader = HttpVolumeReader(
                     config.volume_url if args.volume_url is None else args.volume_url,
@@ -219,6 +229,46 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
             print("现场模块装配通过，未启动机器人会话。")
             return 0
+        if args.resume_drive:
+            from .drive_resume import read_resume
+            try:
+                source = "manual" if args.manual_pour else "operator" if args.manual_volume else "http"
+                resume = read_resume(args.resume_drive, config, task, position=args.position,
+                                     scenario=args.scenario, source=source)
+                stage = "视觉粗调 (approach)" if resume.approach else f"{resume.route} 阶段 {resume.checkpoint.stage}"
+                print(f"断点 {resume.run_id}  {stage}  "
+                      f"{task.color} {args.position}  目标 {task.target_ml:g} mL")
+                if resume.approach:
+                    print("复核 40 cm 倒液准备姿态，跳过抓瓶、去程和摆姿，重新采图粗调、倒液、返程并放瓶。")
+                elif resume.arrived:
+                    print("终点已验收，复核后跳过本段底盘行驶，" + (
+                        "降至 40 cm、准备倒液、粗调、倒液、返程并放瓶。"
+                        if resume.route == "to_tray_2" else "降至 40 cm 并原位放瓶，不再倒液。"))
+                else:
+                    print("跳过抓瓶和移动准备，" + ("完成剩余去程、倒液、返程和放瓶。"
+                          if resume.route == "to_tray_2" else "继续回程和原位放瓶，不再倒液。"))
+                if not (args.check or args.execute):
+                    print("离线检查通过，未连接设备。")
+                    return 0
+                resume = resume.preview(config, phase="check" if args.check else "before_confirm")
+                if args.check:
+                    return 0
+                pose = "仍在倒液准备位、尚未倒液" if resume.approach else "瓶身直立"
+                print(f"请现场核实整机已停稳、故障已排除、未移车、原爪持原瓶、{pose}、原瓶位空闲、"
+                      "地图为 tray_map_01、导航关闭、全程净空和急停值守。")
+                print("确认后若连续两轮均未收到有效地图位姿，将临时接管并启动 tray_map_01 定位，"
+                      "释放控制权后重新核对断点和持瓶姿态。")
+                if resume.route == "to_tray_2":
+                    print("本次还将按原目标倒液，请确认量筒仍为空。")
+                if input("接管后验证独立停车，随后续跑至放瓶结束。输入 RESUME 确认 > ").strip() != "RESUME":
+                    print("已取消续跑，未接管。")
+                    return 1
+                return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
+                                manual_pour=args.manual_pour, operator=_prompt if args.interactive else None,
+                                path=args.resume_drive, warn_s=args.warn_s, check_s=args.check_s, resume=resume)
+            except (Exception, KeyboardInterrupt) as exc:
+                print(f"续跑中止，{type(exc).__name__} {exc}", file=sys.stderr)
+                return 1
         return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
                         manual_pour=args.manual_pour,
                         operator=_prompt if args.interactive else None,
