@@ -135,7 +135,7 @@ python -m unittest controller.tests.test_round_trip
 | `volume_url`、`read_timeout_s` | 相机桥的 HTTP `/read` 地址与超时。命令行 `--volume-url`、`--read-timeout-s` 可分别覆盖 |
 | `flow_url` | 可选的头部相机液流服务。省略或填 `null` 时不检查停流。填 `http://127.0.0.1:8446/read` 等地址后启用返程前复核。手机液量服务仍使用 `volume_url` |
 | `status_interval_s` | 终端与日志的状态采样间隔，示例为 1 秒。读取后台缓存，不增加 SDK 请求 |
-| `settle_s`、`max_attempts` | 正式脉冲返回后等待读数的秒数和总次数预算（含试流）。示例为 2 秒、40 次。已有本地配置中的较低预算仍生效 |
+| `settle_s`、`max_attempts` | 正式脉冲返回后等待读数的秒数和总次数预算（含试流）。示例为 2 秒、100 次。已有本地配置中的较低预算仍生效 |
 | `runtime` | 标定编号、关节到达容差、闭爪目标、底盘位置和朝向容差，见 [X1RuntimeConfig](../robot/x1_runtime.py) |
 | `supervision` | 心跳、租约、后台采样和通信时限，见 [SupervisionLimits](../robot/supervision.py) |
 | `adapter` | 关节和夹爪范围、测量容差与已知良性告警，见 [AdapterLimits](../robot/x1_offline.py) |
@@ -192,8 +192,8 @@ python -m unittest -v controller.tests.test_vision pouring.tests.test_round_trip
 **液量策略**　现场配置中的 `site_module` 可填写 `controller.examples.site_pour` 或 `pouring.site_pour`。默认视觉装配和五步脚本第三步共用 [倾倒参数](../pouring/round_trip.args) 与 [策略构造函数](../pouring/volume_policy.py)。参数文件只写以空白分隔的选项和值。单独调用 `pouring.live_cli` 时仍可自行指定参数。
 
 - 现场先确认量筒已清空。试流基线未知或仍为零时，`below_range` 和 `unreadable` 且原因为 `meniscus_not_visible` 的读数按 0 mL 处理。断连、超时和其他不可读原因不会转成零。
-- 持瓶臂从粗调后的 J6 角出发，左臂正转、右臂负转。试流从相对 20° 开始，每次加 1°，最多 8 次。每次保持 0.5 秒，返回后静置 2 秒。相对初始读数增加至少 0.5 mL 即判定起流。
-- 正式倾倒按剩余液量选择档位。脉冲后允许读数回退，按历史较高值估算剩余量。增量不超过 0.1 mL 时下一次增加 1°。试流、正式倾倒和 J6 角度补偿共用总次数预算，默认 40 次，补读不计次数。`--check-bindings` 输出生效的策略参数，现场配置可缩短总次数或调整正式倾倒后的静置时间。
+- 持瓶臂从粗调后的 J6 角出发，左臂正转、右臂负转。试流从相对 20° 开始，每次加 1°，最多 100 次，角度补偿也计入试流次数。每次保持 0.5 秒，返回后静置 2 秒。相对初始读数增加至少 0.5 mL 即判定起流。
+- 正式倾倒按剩余液量选择档位。脉冲后允许读数回退，按历史较高值估算剩余量。增量不超过 0.1 mL 时下一次增加 1°。试流、正式倾倒和 J6 角度补偿共用总次数预算，默认 100 次，补读不计次数。`--check-bindings` 输出生效的策略参数，现场配置可缩短总次数或调整正式倾倒后的静置时间。
 - 量筒读数达到目标的 95% 后停止加液，包括试流和补读。目标 35 mL 时，33.25～36.75 mL（含边界）记为达标，超过 36.75 mL 记为超量。初始读数已达到停止线时不发起倾倒，报告 `baseline_at_stop_threshold`。次数用尽仍未达标时报告 `attempt_limit`，不再加液。
 
 **对准点与运动范围**　`preview.pour_tilt_deg` 是对准瓶口时使用的瓶身绝对倾角 70°。`preview.end_j6_deg` 表示该预测点对应的关节角。默认共享倾倒还会单独计算 `sweep.end_j6_deg`，即从本次实测粗调位沿倾倒方向可连续到达的最远关节角。策略上限为 J6 相对转角 55°。
