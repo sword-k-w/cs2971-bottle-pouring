@@ -18,7 +18,7 @@ from pouring_api import J6Controller
 from robot.errors import RobotError
 from robot.feedback import hold_feedback
 from robot.interfaces import ArmRobot
-from robot.j6_limits import within_j6_return
+from robot.j6_limits import warn_pulse_drift, within_j6_return
 
 from .integration import HoldChanged
 from .robot import pour_direction
@@ -53,6 +53,7 @@ class J6PourExecutor(PulseExecutor):
         self._direction = pour_direction(ready.arm, 5, None) if relative_j6 else None
         self._return_speed = 10.0
         self._pulse_returned = False
+        self._pulse_started = False
         self._stopped = False
         self._failed = False
         if result.pose.frame != ready.arm+"_zero" or devices.mode != "live" or ready.preparation is None:
@@ -137,8 +138,11 @@ class J6PourExecutor(PulseExecutor):
                 raise HoldChanged(f"{prefix} gripper=FAILED baseline={baseline:.8g} drift={drift:.8g} "
                                   f"limit=0.04 rad {hold_feedback(feedback, arm)}")
         q = tuple(map(degrees, feedback.arms[self.ready.arm].positions_rad))
-        if (len(q) != 6 or not all(map(isfinite, q))
-                or any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5]))):
+        if len(q) != 6 or not all(map(isfinite, q)):
+            raise RuntimeError("arm_reference_changed")
+        if self._pulse_started:
+            warn_pulse_drift(q, self._reference, stage=stage)
+        elif any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5])):
             raise RuntimeError("arm_reference_changed")
         lo, hi = sorted((self._start, self._end))
         returned = self._pulse_returned and within_j6_return(q[5] - self._start)
@@ -179,6 +183,7 @@ class J6PourExecutor(PulseExecutor):
                 raise RuntimeError("j6_executor_inactive")
             if not isfinite(angle) or not isfinite(speed) or not 5 <= speed <= 20:
                 raise ValueError("invalid_tilt_or_speed")
+            self._pulse_started = pulse is not None
             before, current = self._sample("before_return" if angle == 0 else "before_tilt")
             target = self._start if angle == 0 else self._target(angle)
             if angle and (not before.upright or abs(target - self._start) <= _TOL):

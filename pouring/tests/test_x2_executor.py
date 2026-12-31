@@ -112,27 +112,34 @@ class X2ExecutorTests(unittest.TestCase):
         self.assertAlmostEqual(pulse.peak_deg, 19.7)
         self.assertIsNone(pulse.after_return(35., None))
 
-    def test_volume_j6_does_not_ignore_other_joint_errors_or_failed_home(self):
-        for joint in (0, 5):
-            self.reading.position = [0.] * 6
+    def test_pulse_drift_warns_through_reversal_and_next_pulse(self):
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+            self.reading.position[0] = math.radians(1.)
+            self.reading.position[3] = math.radians(.6776)
 
-            def follow(command, *, timeout):
-                self.reading.position = list(command.positions)
-                if joint == 0 or abs(command.positions[5]) < 1e-8:
-                    self.reading.position[joint] += math.radians(1. if joint == 0 else 2.001)
+        self.arm.set_joint_positions.side_effect = follow
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            for _ in range(2):
+                result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
+                self.assertTrue(result.success, result.error)
+                self.assertTrue(result.state.upright)
+        self.assertEqual(self.pourer.upright, (0.,) * 6)
+        for stage in ("before_tilt", "after_tilt", "before_return", "after_return"):
+            self.assertTrue(any(f"stage={stage} J1" in line and "J4" in line and
+                                "error=+0.6776°" in line for line in log.output))
 
-            self.arm.set_joint_positions.side_effect = follow
-            result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
-            self.assertFalse(result.success)
-            self.assertIn("joint_target_unverified", result.error)
-            if joint == 0:
-                self.assertIn("stage=after_tilt", result.error)
-                self.assertIn("J1 target=0.0000° actual=1.0000° error=+1.0000°", result.error)
-                self.assertNotIn("J6 ", result.error)
-                self.assertAlmostEqual(math.degrees(self.reading.position[5]), 20.)
-            else:
-                self.assertIn("stage=after_return", result.error)
-                self.assertIn("J6 target=0.0000° actual=2.0010° error=+2.0010° tolerance=2°", result.error)
+    def test_volume_j6_still_rejects_failed_home(self):
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+            if abs(command.positions[5]) < 1e-8:
+                self.reading.position[5] += math.radians(2.001)
+
+        self.arm.set_joint_positions.side_effect = follow
+        result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
+        self.assertFalse(result.success)
+        self.assertIn("joint_target_unverified stage=after_return", result.error)
+        self.assertIn("J6 target=0.0000° actual=2.0010° error=+2.0010° tolerance=2°", result.error)
 
     def test_return_uses_first_sample_without_waiting_or_resending(self):
         home = math.radians(52.7954)
@@ -194,12 +201,14 @@ class X2ExecutorTests(unittest.TestCase):
 
         self.reading.position[5] = 0.
         self.arm.set_joint_positions.side_effect = follow
-        result = VolumePulse(profile).run(self.executor, drift)
-        self.assertIn("stage=before_return", result.error)
-        self.assertIn("J1 target=", result.error)
-        self.assertIn("J4 target=", result.error)
-        self.assertNotIn("J6 ", result.error)
-        self.assertAlmostEqual(math.degrees(self.reading.position[5]), 20.)
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            result = VolumePulse(profile).run(self.executor, drift)
+        self.assertTrue(result.success, result.error)
+        self.assertIn("stage=before_return", log.output[0])
+        self.assertIn("J1 target=", log.output[0])
+        self.assertIn("J4 target=", log.output[0])
+        self.assertNotIn("J6 ", log.output[0])
+        self.assertAlmostEqual(math.degrees(self.reading.position[5]), 0.)
 
     def test_malformed_feedback_and_out_of_range_targets_do_not_dispatch(self):
         self.assertFalse(self.executor.tilt_to(110, 10).success)

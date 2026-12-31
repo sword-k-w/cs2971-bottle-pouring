@@ -35,7 +35,7 @@ from pouring.arm_executor import ArmRobotPourExecutor
 from robot.errors import RobotError, StopUnconfirmed
 from robot.feedback import hold_feedback
 from robot.interfaces import ArmRobot, Robot, RobotView
-from robot.j6_limits import within_j6_return
+from robot.j6_limits import warn_pulse_drift, within_j6_return
 from robot.supervision import SupervisionPolicy
 from robot.x1_console import X1VisionConsole
 
@@ -309,10 +309,11 @@ class J6Reference:
         if ready.preparation is not None:
             expected = self.joints_rad or ready.preparation.joints_rad
             actual = feedback.arms[ready.arm].positions_rad
-            for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
-                if i == 5 and self.pulse_returned:
-                    require(within_j6_return(degrees(a-b)), "持瓶臂偏离粗调参考位")
-                else:
+            if self.pulse_returned:
+                warn_pulse_drift(tuple(map(degrees, actual)), tuple(map(degrees, expected)), stage="handoff")
+                require(within_j6_return(degrees(actual[5] - expected[5])), "持瓶臂偏离粗调参考位")
+            else:
+                for a, b in zip(actual, expected, strict=True):
                     require(abs(a-b) <= radians(.5), "持瓶臂偏离粗调参考位")
         return state
 

@@ -101,6 +101,28 @@ class WristTests(ConsoleCase):
         self.assertAlmostEqual(second.start_deg, 34.)
         self.assertAlmostEqual(second.target_deg, 52.)
 
+    def test_pulse_reference_drift_warns_and_next_pulse_keeps_original_reference(self):
+        self.positions["left"][3] = radians(-28.5124)
+        wrist = J6Controller("offline")
+
+        def drift(status):
+            holding_status(status)
+            if self.polls == 7:
+                self.positions["left"][3] = radians(-28.0124 if len(self.jobs) == 1 else -27.8348)
+
+        self.hook = drift
+        with self.assertNoLogs("robot.j6_limits", "WARNING"):
+            wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            wrist.return_to_ready(10.).result(timeout=2)
+            wrist.rotate_j6_to(53., 10., pulse_outbound=True).result(timeout=2)
+            wrist.return_to_ready(10.).result(timeout=2)
+        for stage in ("after_return", "before_tilt"):
+            self.assertTrue(any(f"stage={stage} J4 target=-28.5124° actual=-27.8348° error=+0.6776°"
+                                in line for line in log.output))
+        self.assertEqual(len(self.jobs), 4)
+        self.assertNotIn("/api/stop", self.posts)
+
     def test_return_beyond_two_degrees_fails_without_resend(self):
         wrist = J6Controller("offline")
         wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)

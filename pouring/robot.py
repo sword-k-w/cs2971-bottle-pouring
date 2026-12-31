@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from robot.j6_limits import J6_RETURN_TOL_DEG, within_j6_return
+from robot.j6_limits import J6_RETURN_TOL_DEG, warn_pulse_drift, within_j6_return
 
 from .controller import PourProfile
 
@@ -188,7 +188,7 @@ class X2JointPourer:
             if self.config.joint_index != 5:
                 raise ValueError("expected_j6_pulse")
             start = self._measured_joints()
-            self._verify_joints(self.upright, start, defer_j6=not outbound,
+            self._verify_joints(self.upright, start, defer_j6=not outbound, pulse=True,
                                 stage="before_tilt" if outbound else "before_return",
                                 pulse_home=previously_returned and outbound)
             # Read at reversal as well as at the end of each trajectory.
@@ -202,7 +202,7 @@ class X2JointPourer:
         deadline = self._clock() + hold_s
         measured = self._measured_joints()
         stage = "after_tilt" if outbound else "after_return" if pulse is not None else "after_move"
-        self._verify_joints(target, measured, defer_j6=outbound, stage=stage,
+        self._verify_joints(target, measured, defer_j6=outbound, stage=stage, pulse=pulse is not None,
                             pulse_home=stage == "after_return")
         if pulse is not None:
             pulse.observe(self.config.direction * math.degrees(measured[5] - self.upright[5]))
@@ -214,10 +214,13 @@ class X2JointPourer:
         return measured
 
     @staticmethod
-    def _verify_joints(target, measured, *, defer_j6: bool, stage: str, pulse_home: bool = False) -> None:
+    def _verify_joints(target, measured, *, defer_j6: bool, stage: str, pulse_home: bool = False,
+                       pulse: bool = False) -> None:
+        if pulse:
+            warn_pulse_drift(tuple(map(math.degrees, measured)), tuple(map(math.degrees, target)), stage=stage)
         count = 5 if defer_j6 else 6
         failures = []
-        for i in range(count):
+        for i in range(5 if pulse else 0, count):
             error = math.degrees(measured[i] - target[i])
             returning = i == 5 and pulse_home
             allowed = within_j6_return(error) if returning else abs(error) <= .5

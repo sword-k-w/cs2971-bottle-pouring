@@ -836,6 +836,13 @@ class VisionTests(unittest.TestCase):
             arm.positions_rad = prep.joints_rad
             with self.assertRaisesRegex(RobotError, "持瓶臂偏离粗调参考位"):
                 monitor.get_state()
+            reference.pulse_returned = True
+            with self.assertLogs("robot.j6_limits", "WARNING") as log:
+                self.assertEqual(monitor.get_state(), state)
+            self.assertIn("stage=handoff J1", log.output[0])
+            arm.positions_rad = (*latest[:5], .04)
+            with self.assertRaisesRegex(RobotError, "持瓶臂偏离粗调参考位"):
+                monitor.get_state()
 
     def test_ordinary_hold_requires_upright_and_visual_start_checks_tilt(self):
         from controller.types import J6Preparation, PourState

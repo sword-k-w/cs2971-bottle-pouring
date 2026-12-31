@@ -180,6 +180,19 @@ class J6ExecutorTests(TestCase):
         result = self.run_tracking([20.], [0.])
         self.assertIn("unverified_j6_receipt", result.error)
 
+    def test_pulse_drift_does_not_abort_feedback_or_next_pulse(self):
+        def back(speed):
+            self.feedback.arms["left"].positions_rad[3] = radians(.6776)
+            return self.move(10., speed)
+
+        self.wrist.return_to_ready.side_effect = back
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            result = self.run_tracking([19.5, 20.1], [0., 0., 40., 40.])
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(self.commands, [20., 20.5])
+        self.assertTrue(any("stage=after_return J4" in line for line in log.output))
+        self.devices.stop.assert_not_called()
+
     def test_return_offset_alone_does_not_prove_next_tilt(self):
         self.return_with_offset(1.5)
         result = self.run_tracking([19., 1.5], [0., 0.])
