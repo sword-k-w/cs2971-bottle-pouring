@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from math import radians
+from math import degrees, radians
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -34,6 +34,7 @@ from grab_and_move.test.pick_console import (
 from pouring.arm_executor import ArmRobotPourExecutor
 from robot.errors import RobotError, StopUnconfirmed
 from robot.interfaces import ArmRobot, Robot, RobotView
+from robot.j6_limits import within_j6_return
 from robot.supervision import SupervisionPolicy
 from robot.x1_console import X1VisionConsole
 
@@ -296,6 +297,7 @@ class J6Reference:
     """Keep the latest alignment across stage changes, without retaining device grants."""
 
     joints_rad: tuple[float, ...] | None = None
+    pulse_returned: bool = False
 
     def measure(self, devices: RobotView, ready: PourReady) -> PourState:
         feedback = devices.get_state(timeout_s=1)
@@ -303,8 +305,11 @@ class J6Reference:
         if ready.preparation is not None:
             expected = self.joints_rad or ready.preparation.joints_rad
             actual = feedback.arms[ready.arm].positions_rad
-            require(all(abs(a-b) <= radians(.5) for a, b in zip(actual, expected, strict=True)),
-                    "持瓶臂偏离粗调参考位")
+            for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+                if i == 5 and self.pulse_returned:
+                    require(within_j6_return(degrees(a-b)), "持瓶臂偏离粗调参考位")
+                else:
+                    require(abs(a-b) <= radians(.5), "持瓶臂偏离粗调参考位")
         return state
 
 
@@ -326,6 +331,7 @@ class J6Hold:
         feedback = self.devices.get_state(timeout_s=1)
         physical_hold(feedback, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
         self.reference.joints_rad = tuple(feedback.arms[self.ready.arm].positions_rad)
+        self.reference.pulse_returned = False
 
     def relative_state(self) -> PourState:
         """The policy can reread at its verified zero before deciding to realign."""

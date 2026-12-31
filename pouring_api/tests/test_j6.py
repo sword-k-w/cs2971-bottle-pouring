@@ -58,6 +58,63 @@ class WristTests(ConsoleCase):
             self.assertFalse(self.owned)
         self.assertEqual(len(self.jobs), 3)
 
+    def test_paired_j6_shortfall_preserves_peak_and_can_return_from_actual(self):
+        def feedback(status):
+            holding_status(status)
+            if len(self.jobs) == 1 and self.polls >= 4:
+                actual = 51.8 if self.polls == 4 else 50.666
+                status["readings"]["left_joints"]["position"] = [
+                    *self.positions["left"][:5], radians(actual),
+                ]
+
+        self.hook = feedback
+        wrist = J6Controller("offline")
+        result = wrist.rotate_j6_to(52, 10, pulse_outbound=True).result(timeout=2)
+        self.assertAlmostEqual(result.peak_deg, 51.8)
+        self.assertAlmostEqual(result.actual_deg, 50.666)
+        returned = wrist.return_to_ready(10).result(timeout=2)
+        self.assertAlmostEqual(returned.start_deg, 50.666)
+        self.assertAlmostEqual(returned.actual_deg, 32.)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_return_decides_on_first_stationary_sample_without_repolling(self):
+        wrist = J6Controller("offline")
+        wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        samples = []
+
+        def feedback(status):
+            holding_status(status)
+            if len(self.jobs) == 2 and self.polls >= 7:
+                samples.append(self.t)
+                status["readings"]["left_joints"]["position"] = [
+                    *self.positions["left"][:5], radians(32.6994),
+                ]
+
+        self.hook = feedback
+        returned = wrist.return_to_ready(10.).result(timeout=2)
+        self.assertAlmostEqual(returned.actual_deg, 32.6994)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(len(self.jobs), 2)
+        self.hook = holding_status
+        self.positions["left"][5] = radians(34.)
+        second = wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        self.assertAlmostEqual(second.start_deg, 34.)
+        self.assertAlmostEqual(second.target_deg, 52.)
+
+    def test_return_beyond_two_degrees_fails_without_resend(self):
+        wrist = J6Controller("offline")
+        wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+
+        def offset(status):
+            holding_status(status)
+            if len(self.jobs) == 2 and self.polls >= 7:
+                status["readings"]["left_joints"]["position"][5] = radians(34.001)
+
+        self.hook = offset
+        with self.assertRaisesRegex(RobotError, "J6 实测.*容差 2.0"):
+            wrist.return_to_ready(10.).result(timeout=2)
+        self.assertEqual(len(self.jobs), 2)
+
     def test_refused_submission_rechecks_and_replays_fixed_absolute_angle(self):
         wrist = J6Controller("offline")
         submissions = []

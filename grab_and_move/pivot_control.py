@@ -82,7 +82,7 @@ class Step:
         return None
 
 
-def check_move(model, bottle, view, target, rim, limits, *, approach_only=False):
+def check_move(model, bottle, view, target, rim, limits, *, approach_only=False, tracking=None):
     start = view.pose
     check(start.frame == target.frame, "粗调坐标系与持瓶臂不符")
     step = Step.measure(start, target, model.tcp, bottle)
@@ -94,6 +94,12 @@ def check_move(model, bottle, view, target, rim, limits, *, approach_only=False)
     model.check_joints(q)
     check_pose(model.fk(q), start, model.tcp)
     interp = Slerp([0., 1.], Rotation.concatenate([rotation(start), rotation(target)]))
+    if tracking is not None:
+        # Test a second path in case the previous endpoint error repeats.
+        # The current measured start and the actual command stay unchanged.
+        goal, reached = tracking
+        offset = np.subtract(reached.position_m, goal.position_m)
+        drift = (rotation(reached) * rotation(goal).inv()).as_rotvec()
     samples = max(5, ceil(max(step.pinch_m, step.endpoint_m)/.002), ceil(step.rotation_deg/.4))
     for t in np.linspace(0., 1., samples+1):
         pose = make_pose((1-t)*np.array(start.position_m)+t*np.array(target.position_m), interp(t), start.frame)
@@ -108,6 +114,15 @@ def check_move(model, bottle, view, target, rim, limits, *, approach_only=False)
             if t == 0:
                 raise
             raise PosePlanRejected(f"候选路径 {t:.1%} 处{exc}") from exc
+        if tracking is not None and t > 0:
+            predicted = make_pose(pose.position_m + t*offset,
+                                  Rotation.from_rotvec(t*drift) * rotation(pose), start.frame)
+            try:
+                bottle.check_gap(*bottle.geometry(predicted, model.tcp), rim)
+            except BottleClearanceError as exc:
+                raise PosePlanRejected(
+                    f"若上一步跟踪偏差再次出现（末端高度偏差 {offset[2]*1000:+.2f} mm），"
+                    f"候选路径 {t:.1%} 处{exc}") from exc
         new = model.solve(pose, q)
         check(np.max(abs(new-q)) <= radians(4), "微调逆解不连续")
         q = new
@@ -205,6 +220,7 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
         moves = replans = refreshes = 0
         rejected = []
         last_move = None
+        tracking = clearance_review = None
         while True:
             seq += 1
             view = driver.capture(seq)
@@ -229,6 +245,16 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                 refreshes = _retry_observation(stage, refreshes, exc)
                 rejected.clear()
                 continue
+            if clearance_review is not None:
+                # A new GPT estimate alone cannot clear a known obstruction.
+                # Recheck the fresh pose against the original fit and rim first.
+                previous_bottle, previous_center = clearance_review
+                check_pose(view.pose, tracking[1], model.tcp, .001, .3,
+                           reason="净空复核时持瓶臂位姿不稳定")
+                try:
+                    previous_bottle.check_gap(*previous_bottle.geometry(view.pose, model.tcp), previous_center)
+                except BottleClearanceError as exc:
+                    raise BottleClearanceError(f"已执行，重新采图后当前姿态仍未通过，未下发新动作。{exc}") from exc
             observed = vector(reply["rim_m"])
             bottle = fit.observe(view.pose, model.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"],
                                  lip_m=reply["pivot_m"] if stage == "fine" else None,
@@ -248,6 +274,9 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                     break
             else:
                 check(reply["action"] == "move" and moves < limits.max_moves, "对准阶段动作无效或轮数超限")
+                if clearance_review is not None:
+                    d, a = pinch_error(target, tracking[0], model.tcp)
+                    check(d > 1e-9 or a > 1e-7, "GPT 重复了净空不足的已执行目标，未下发")
                 for failure in rejected:
                     d, a = pinch_error(target, failure.target, model.tcp)
                     check(d > 1e-9 or a > 1e-7, f"GPT 重复了被拒绝的目标，未下发。{failure.error}")
@@ -260,7 +289,8 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                         raise PosePlanRejected(f"J6 起点未通过，{result.problem}")
                     return ApproachResult(view.pose, bottle.angle(view.pose), moves, result,
                                           tuple(observed.tolist()), tuple(view.active_joints), bottle)
-                planned = check_move(model, bottle, view, target, observed, limits, approach_only=approach_only)
+                planned = check_move(model, bottle, view, target, observed, limits,
+                                     approach_only=approach_only, tracking=tracking)
                 if (distance+planned.pinch_m > limits.total_m+.00001
                         or rotation_deg+planned.rotation_deg > limits.total_deg+.001):
                     raise PosePlanRejected(f"累计行程超限，剩余指垫行程 {1000*(limits.total_m-distance):.3f} mm，"
@@ -279,7 +309,17 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
                 refreshes = _retry_observation(stage, refreshes, exc)
                 rejected.clear()
                 continue
-            measured = check_adjustment(model, bottle, view.pose, target, actual, joints, observed, stage)
+            clearance_review = None
+            try:
+                measured = check_adjustment(model, bottle, view.pose, target, actual, joints, observed, stage)
+            except BottleClearanceError as exc:
+                if stage != "approach" or replans >= MAX_REPLANS_PER_STAGE:
+                    raise
+                # The job succeeded. Charge its actual travel and keep the
+                # measurement separate from all unsent, rejected plans.
+                measured = Step.measure(view.pose, actual, model.tcp, bottle)
+                clearance_review = bottle, observed
+                clearance_error = str(exc)
             if approach_only:
                 check(measured.end_tilt_deg < J6_POUR_TILT_DEG, "粗调实测已达到预计出液角")
             moves += 1
@@ -292,6 +332,13 @@ def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachRes
             last_move = dict(capture_seq=seq, motion_sent=True, start=asdict(view.pose),
                              target=asdict(target), actual=asdict(actual), planned=asdict(planned),
                              measured=asdict(measured), tracking_note=measured.problem(limits))
+            if stage == "approach":
+                tracking = target, actual
+            if clearance_review is not None:
+                replans += 1
+                last_move["clearance_error"] = clearance_error
+                print(f"[{stage}] 第 {moves} 步已执行，{clearance_error}。保持不动，重新采图规划 "
+                      f"{replans}/{MAX_REPLANS_PER_STAGE}", flush=True)
 
     fresh = driver.capture(seq+1)
     check_pose(fresh.pose, view.pose, model.tcp, .001, .3)

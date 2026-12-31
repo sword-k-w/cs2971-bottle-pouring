@@ -13,17 +13,19 @@ from controller.adapters.stage import StageSession
 from controller.types import MotionResult, PourReady, PourState
 from controller.validation import validate_binding
 from grab_and_move.console_feedback import CarryMonitor
-from grab_and_move.pivot import rotation
+from grab_and_move.pivot import J6_POUR_TILT_DEG, rotation
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
+from robot.j6_limits import within_j6_return
 
 from .robot import pour_direction
+from .pulse import PulseExecutor, VolumePulse
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
 
 
-_TOL = 0.5  # degrees, same as the shared wrist and reset handoff
+_TOL = 0.5
 
 
 def _physical_hold(state, ready: PourReady) -> PourState:
@@ -33,7 +35,7 @@ def _physical_hold(state, ready: PourReady) -> PourState:
     return physical_hold(state, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
 
 
-class J6PourExecutor:
+class J6PourExecutor(PulseExecutor):
     """Use the CLI wrist displacement for the trip, or absolute tilt for legacy callers.
 
     The planner sees zero at the verified pulse reference. The physical hold
@@ -47,6 +49,7 @@ class J6PourExecutor:
         self.wrist = wrist
         self._direction = pour_direction(ready.arm, 5, None) if relative_j6 else None
         self._return_speed = 10.0
+        self._pulse_returned = False
         self._stopped = False
         self._failed = False
         if result.pose.frame != ready.arm+"_zero" or devices.mode != "live" or ready.preparation is None:
@@ -122,12 +125,18 @@ class J6PourExecutor:
                 or any(abs(a - b) > _TOL for a, b in zip(q[:5], self._reference[:5]))):
             raise RuntimeError("arm_reference_changed")
         lo, hi = sorted((self._start, self._end))
-        if (not lo - _TOL <= q[5] <= hi + _TOL
+        returned = self._pulse_returned and within_j6_return(q[5] - self._start)
+        if ((not returned and not lo - _TOL <= q[5] <= hi + _TOL)
                 or abs(self._tilt(q[5]) - hold.angle_deg) > _TOL):
             raise RuntimeError("inconsistent_j6_feedback")
-        home = abs(q[5] - self._start) <= _TOL and abs(hold.angle_deg - self._initial) <= _TOL
+        if self._pulse_returned:
+            home = (returned and within_j6_return(hold.angle_deg - self._initial)
+                    and hold.angle_deg < J6_POUR_TILT_DEG)
+        else:
+            home = abs(q[5] - self._start) <= _TOL and abs(hold.angle_deg - self._initial) <= _TOL
         angle = (q[5] - self._start) * self._direction if self._direction is not None else hold.angle_deg
-        return PourState(0.0 if home else angle, home, hold.grip_verified, hold.base_stopped), q[5]
+        state = PourState(0.0 if home else angle, home, hold.grip_verified, hold.base_stopped)
+        return state, q[5]
 
     def get_state(self) -> PourState:
         return self._sample()[0]
@@ -138,7 +147,17 @@ class J6PourExecutor:
     def return_upright(self) -> MotionResult:
         return self._move(0.0, self._return_speed)
 
-    def _move(self, angle: float, speed: float) -> MotionResult:
+    def volume_pulse(self, pulse: VolumePulse, sleep) -> MotionResult:
+        if self._direction is None:
+            return pulse.standard(self, sleep)
+        motion = self._move(pulse.command_deg, pulse.speed, pulse=pulse)
+        if not motion.success:
+            return motion
+        if pulse.profile.hold_s:
+            sleep(pulse.profile.hold_s)
+        return self._move(0., self._return_speed, pulse=pulse)
+
+    def _move(self, angle: float, speed: float, *, pulse: VolumePulse | None = None) -> MotionResult:
         try:
             if self._failed or self._stopped:
                 raise RuntimeError("j6_executor_inactive")
@@ -157,15 +176,32 @@ class J6PourExecutor:
                 ratio = abs(target - self._start) / (angle - self._initial)
                 speed = min(20., speed * max(1., ratio))
             self._validate()
-            future = (self.wrist.return_to_ready(speed) if angle == 0
-                      else self.wrist.rotate_j6_to(target, speed))
+            if angle == 0:
+                future = self.wrist.return_to_ready(speed)
+            elif pulse is not None:
+                future = self.wrist.rotate_j6_to(target, speed, pulse_outbound=True)
+            else:
+                future = self.wrist.rotate_j6_to(target, speed)
             receipt = future.result(timeout=abs(target - current) / speed + 15)
-            if (not abs(receipt.target_deg - target) <= 1e-6
-                    or not abs(receipt.actual_deg - target) <= _TOL):
+            if not abs(receipt.target_deg - target) <= 1e-6:
+                raise RuntimeError("unverified_j6_receipt")
+            deferred = pulse is not None and angle != 0
+            self._pulse_returned = pulse is not None and angle == 0
+            error = receipt.actual_deg - target
+            verified = within_j6_return(error) if self._pulse_returned else abs(error) <= _TOL
+            if not deferred and not verified:
                 raise RuntimeError("unverified_j6_receipt")
             after, actual = self._sample()
-            if (abs(actual - target) > _TOL or after.upright != (angle == 0)
-                    or abs(after.angle_deg - angle) > _TOL):
+            if pulse is not None:
+                if not abs(actual - receipt.actual_deg) <= _TOL:
+                    raise RuntimeError("inconsistent_j6_receipt")
+                if angle:
+                    pulse.start_deg = (receipt.start_deg - self._start) * self._direction
+                for q in (current, receipt.start_deg, receipt.peak_deg, receipt.actual_deg, actual):
+                    if q is not None:
+                        pulse.observe((q - self._start) * self._direction)
+            if not deferred and (after.upright != (angle == 0) or abs(after.angle_deg - angle) > _TOL
+                                 or (angle != 0 and abs(actual - target) > _TOL)):
                 raise RuntimeError("unverified_j6_motion")
             return MotionResult(True, after)
         except (Exception, KeyboardInterrupt) as exc:

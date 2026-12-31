@@ -43,7 +43,7 @@ def failed_step(stage: str | None, events: Sequence[Mapping[str, Any]]) -> str |
             step = "pre_return"
         elif message.startswith("place position="):
             step = "place"
-        elif message.startswith(("pour attempt=", "volume probe ", "flow correction ")):
+        elif message.startswith(("pour attempt=", "pour probe=", "pour returned ", "volume probe ", "flow correction ")):
             step = "pour"
         elif message.startswith(("reading status=", "reading_unavailable ")):
             step = "reading"

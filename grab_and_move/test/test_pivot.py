@@ -688,6 +688,75 @@ class SessionTests(TestCase):
             self.assertEqual(self.http.pose_count, count+1)
             self.assertEqual(pivot.bottle.upper_sections_m, ((.02, .011),))
 
+    def test_predicted_height_shortfall_replans_before_submitting(self):
+        view = SimpleNamespace(pose=POSE, active_joints=np.rad2deg(Q))
+        rim = LIP - [0., 0., .056]
+        goal = make_pose(np.array(POSE.position_m) - [0., 0., .003], rotation(POSE))
+        previous = make_pose(np.array(POSE.position_m) + [0., 0., .004], rotation(POSE))
+        check_move(ARM, BOTTLE, view, goal, rim, PLAN_LIMITS["approach"])
+        with self.assertRaisesRegex(PosePlanRejected, "上一步跟踪偏差.*-4.00 mm.*净空不足"):
+            check_move(ARM, BOTTLE, view, goal, rim, PLAN_LIMITS["approach"], tracking=(previous, POSE))
+
+    def test_executed_clearance_error_gets_fresh_review_but_no_unsafe_move(self):
+        with self.assertRaisesRegex(RobotError, "重新采图后当前姿态仍未通过"):
+            self.review_clearance(settled=False)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertEqual(self.api.chat.completions.create.call_count, 3)
+        self.assertEqual([p for p, _ in self.http.calls][-2:], ["stop", "control/release"])
+
+    def test_executed_clearance_review_can_continue_from_reverified_pose(self):
+        self.review_clearance(settled=True)
+        self.assertEqual(self.http.pose_count, 2)
+        self.assertNotIn("stop", [p for p, _ in self.http.calls])
+
+    def review_clearance(self, *, settled):
+        original, capture = self.http._call, self.http.capture
+        rim = LIP - [0., 0., .056]
+
+        def at_height(dz):
+            pose = make_pose(np.array(POSE.position_m) + [0., 0., dz], rotation(POSE))
+            self.http.positions["left"], self.http.q = pose, ARM.solve(pose, Q)
+
+        def drift(path, body=None, **kwargs):
+            result = original(path, body, **kwargs)
+            if path == "pose" and self.http.pose_count == 1:
+                at_height(-.0048)
+            return result
+
+        def fresh(seq, **kwargs):
+            if seq == 3 and settled:
+                at_height(-.0041)
+            return capture(seq, **kwargs)
+
+        def respond(**request):
+            data = unpack(request)
+            seq = data["capture_seq"]
+            reply = self.observation(data, rim=rim)
+            if seq == 2:
+                reply.update(data["current"]["left"], action="move")
+                reply["position_m"][2] -= .002
+            elif seq == 3:
+                last = data["last_move"]
+                self.assertTrue(last["motion_sent"])
+                self.assertEqual(last["capture_seq"], 2)
+                self.assertIn("截面最低点", last["clearance_error"])
+                self.assertAlmostEqual(last["actual"]["position_m"][2], POSE.position_m[2] - .0048)
+                self.assertNotIn("rejected_plans", data)
+                self.assertIn("上一步已经执行", request["messages"][0]["content"])
+                if not settled:
+                    # The new rim estimate alone would clear the obstruction.
+                    reply["rim_m"][2] -= .003
+                reply.update(action="move", position_m=POSE.position_m, rpy_deg=POSE.rpy_deg)
+            elif data["stage"] in ("approach", "fine"):
+                self.assertNotIn("clearance_error", data.get("last_move", {}))
+                reply.update(data["current"]["left"], action="near" if data["stage"] == "approach" else "aligned")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = respond
+        with patch.object(self.http, "_call", side_effect=drift), \
+                patch.object(self.http, "capture", side_effect=fresh), self.session as driver:
+            align(driver, self.planner, ARM, approach_only=not settled)
+
     def test_blocked_start_stops_before_even_a_retryable_target(self):
         def respond(**request):
             data = unpack(request)

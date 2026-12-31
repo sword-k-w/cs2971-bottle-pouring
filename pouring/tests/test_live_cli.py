@@ -76,7 +76,7 @@ class LiveCliTests(unittest.TestCase):
 
     def test_manual_volume_runs_probe_and_reread_after_move_confirmation(self):
         robot, pourer = self.fake_hardware("left")
-        pourer.pour_pulse.side_effect = lambda profile: (0.,) * 5 + (radians(profile.angle_deg),)
+        pourer.pour_pulse.side_effect = lambda profile, *, pulse: (0.,) * 5 + (radians(profile.angle_deg),)
         pourer.return_upright.return_value = pourer.upright
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
                 patch("pouring.live_cli.connect_x2robot", return_value=robot), \
