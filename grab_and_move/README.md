@@ -193,8 +193,9 @@ finish_move("HOST:8088", held)   # 到达后
 
 #### 持瓶去程中断后的人工恢复
 
-`carry --resume-drive` 支持以下三种原始持瓶去程日志（`outbound` 或 `carry`）。均须确认已停稳、控制权已释放，并在现场排除故障。将 `LOG_PATH` 换成原始联测 JSON 文件路径。右爪持瓶加 `--arm right`。省略 `--check` 和 `--execute` 可离线核对日志。
+`carry --resume-drive` 支持以下四种原始持瓶去程日志（`outbound` 或 `carry`）。均须确认已停稳、控制权已释放，并在现场排除故障。将 `LOG_PATH` 换成原始联测 JSON 文件路径。右爪持瓶加 `--arm right`。省略 `--check` 和 `--execute` 可离线核对日志。
 
+- 旧版 `RobotError 阶段超时`，最后一条非零速度指令在 250 ms 内明确应答，停车无报错。按最新地图位姿重新计算中断阶段的余程。
 - 独立停车请求失败。
 - 旧版重新接管前的定位复核有且仅有 1 帧报 `RobotError slow_map_feedback`，其余 2 帧有位姿，定位中断记录与最后的行驶断点一致。
 - 旧版看门狗停车复核因地图位姿断帧提前退出，独立停车和零速均已应答，复核记录与最后的行驶断点一致。自动重试耗尽的日志不适用。
@@ -218,7 +219,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 
 #### 持瓶回程中断后的人工恢复
 
-仅适用于旧版看门狗独立停车与零速均已应答、复核旧断点时因“起点不符”退出的原始回程日志。必须已确认停稳和释放控制权，停车后未人工移车，仍由原侧夹爪持瓶。将 `HOST`、`LOG_PATH` 和持瓶侧换成现场值。先只读检查，通过后再执行。
+适用于符合上述阶段超时条件的原始回程日志，也支持旧版看门狗独立停车与零速均已应答、复核旧断点时因“起点不符”退出的原始回程日志。必须已确认停稳和释放控制权，停车后未人工移车，仍由原侧夹爪持瓶。将 `HOST`、`LOG_PATH` 和持瓶侧换成现场值。先只读检查，通过后再执行。
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_trip return --server HOST:50051 --arm right --resume-drive LOG_PATH --check
@@ -233,9 +234,9 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 
 阶段到点后零速已应答，若停稳验收遇到临时读取故障，程序保持零速重新验收。日志中的 `recoveries[].settle_only` 表示只复核到点停车。恢复次数耗尽、未确认停车、非零指令应答不明或持瓶异常等仍会中止。不要反复用旧日志绕过失败检查。
 
-#### 旧版人工续跑因状态读取 502 退出
+#### 旧版人工续跑因状态读取 502 或阶段超时退出
 
-若旧版 `carry` 或 `return` 人工续跑时因 `TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502` 中止，先核实现场停稳、持瓶及控制权释放。将 `--resume-drive` 换成**最新一次中断生成的联测日志**，保持方向、机器人地址和持瓶侧一致，先 `--check`，再 `--execute`。新进程需要再次确认。不要沿用已经跨阶段的旧断点。
+若旧版 `carry` 或 `return` 人工续跑时因 `TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502` 或 `RobotError 阶段超时` 中止，先核实现场停稳、持瓶及控制权释放。将 `--resume-drive` 换成**最新一次中断生成的联测日志**，保持方向、机器人地址和持瓶侧一致，先 `--check`，再 `--execute`。新进程需要再次确认。不要沿用已经跨阶段的旧断点。
 
 从仓库根目录运行，将原始日志与后续日志保留在同一目录。程序沿 `resume_drive` 回溯原始任务，核对每次续跑的停稳、释放、指令应答及已验收阶段。行驶中断时按最新日志中的阶段重新定位。到点已发零速但尚未验收时，仍先复核本阶段。日志缺失、停车或指令应答不明确、其他故障均不适用此入口。
 

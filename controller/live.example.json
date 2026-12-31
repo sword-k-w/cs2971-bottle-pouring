@@ -6,7 +6,7 @@
   "flow_url": null,
   "read_timeout_s": 15,
   "settle_s": 2,
-  "max_attempts": 40,
+  "max_attempts": 100,
   "status_interval_s": 1,
   "runtime": {
     "calibration_id": "example-only",

@@ -78,7 +78,7 @@ class AdaptivePourConfig:
     fine_margin_ml: float = 2.0
     medium_margin_ml: float = 8.0
     settle_s: float = 2.0
-    max_attempts: int = 40
+    max_attempts: int = 100
     read_retries: int = 1
     no_change_angle_step_deg: float = 0.1
     max_angle_deg: float = 35.0
@@ -653,7 +653,7 @@ class ExecutorFlowAligner:
 @dataclass(frozen=True)
 class VolumeAngleSearchConfig:
     detectable_delta_ml: float = 0.5
-    max_attempts: int = 8
+    max_attempts: int = 100
     read_retries: int = 2
     settle_s: float = 2.0
     poll_interval_s: float = 0.5

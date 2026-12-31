@@ -93,14 +93,21 @@ class RoundTripPolicyTests(TestCase):
         self.assertEqual(actual, self.replay(samples, standalone=True))
         return actual
 
-    def test_empty_baseline_and_eight_probes(self):
-        actions, report = self.compare([EMPTY] * 9)
-        self.assertEqual(report["attempts"], 8)
+    def test_empty_baseline_probes_beyond_eight_until_angle_limit(self):
+        actions, report = self.compare([EMPTY] * 37)
+        self.assertEqual(report["attempts"], 36)
         self.assertEqual(report["issue"], "goal_unreached")
         expected = [("read",)]
-        for angle in range(20, 28):
+        for angle in range(20, 56):
             expected.extend([("tilt", angle, angle / 3), ("wait", .5), ("return",), ("wait", 2), ("read",)])
         self.assertEqual(actions, expected)
+
+    def test_ninth_probe_finds_flow_and_counts_toward_total_limit(self):
+        # Baseline, eight empty probes, onset, confirmation, then 91 small doses.
+        actions, report = self.compare([0.] * 9 + [5., 5.] + [5. + i * .2 for i in range(1, 92)])
+        self.assertEqual(report["error"], "attempt_limit")
+        self.assertEqual(report["attempts"], 100)
+        self.assertEqual(sum(a[0] == "tilt" for a in actions), 100)
 
     def test_overshoot_preserves_shared_result_for_serial_handoff(self):
         _, report = self.compare([0., 5., 42.01])
@@ -131,7 +138,8 @@ class RoundTripPolicyTests(TestCase):
 
     def test_site_defaults_and_explicit_local_budget(self):
         policy = self.shared()
-        self.assertEqual(policy.config.max_attempts, 40)
+        self.assertEqual(policy.config.max_attempts, 100)
+        self.assertEqual(policy.onset_searcher.config.max_attempts, 100)
         self.assertEqual(policy.config.max_angle_deg, 55.)
         self.assertTrue(policy.config.retry_read_errors)
         self.assertTrue(policy.config.tolerate_pulse_regression)

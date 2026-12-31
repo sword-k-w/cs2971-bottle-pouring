@@ -103,6 +103,16 @@ class J6ExecutorTests(TestCase):
         self.assertIn("target_deg=20 command_deg=21 correction=2/3 peak_deg=19.6660", self.log[2])
         self.assertIn("target_deg=22 command_deg=22 correction=0/3", self.log[3])
 
+    def test_onset_search_counts_corrections_and_stops_at_100_probes(self):
+        # Each target takes three pulses, as in an under-tracking wrist.
+        peaks = [angle - gap for angle in range(20, 54) for gap in (1.2, .7, .2)]
+        result = self.run_tracking(peaks, [0.] * 101, budget=100)
+        self.assertEqual(result.error, "volume onset search attempt limit reached")
+        self.assertEqual(result.attempts, 100)
+        self.assertEqual(len(self.commands), 100)
+        self.assertEqual(self.commands[-1], 53.)
+        self.assertEqual(self.wrist.return_to_ready.call_count, 100)
+
     def test_three_corrections_max_even_at_exact_half_degree_shortfall(self):
         result = self.run_tracking([19.5] * 4, [0.] * 4)
         self.assertIn("j6_corrections_exhausted", result.error)

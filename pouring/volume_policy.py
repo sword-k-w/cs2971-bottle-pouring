@@ -37,8 +37,8 @@ def add_policy_arguments(pour: ArgumentParser) -> None:
         "--motion-time", type=float, default=3.0,
         help="seconds for each tilt and return trajectory",
     )
-    pour.add_argument("--max-attempts", type=int, default=8)
-    pour.add_argument("--max-pour-attempts", type=int, default=40)
+    pour.add_argument("--max-attempts", type=int, default=VolumeAngleSearchConfig.max_attempts)
+    pour.add_argument("--max-pour-attempts", type=int, default=AdaptivePourConfig.max_attempts)
 
 
 def policy_config(args: Namespace) -> AdaptivePourConfig:

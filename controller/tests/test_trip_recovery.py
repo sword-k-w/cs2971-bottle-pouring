@@ -187,7 +187,7 @@ class TripRecoveryTests(TestCase):
             self.assertEqual(row["map_interruptions"][0]["attempt"], 1)
             self.assertEqual(row["feedback_errors"][0]["source"], "get_map_pose")
 
-    def interrupted_drive(self, returning=False, *, at_goal=False):
+    def interrupted_drive(self, returning=False, *, at_goal=False, stage_timeout=False):
         self.task = Task("red", 40.)
         self.config = replace(LiveConfig.load(EXAMPLE), server=self.travel.server, site_module="pouring.site_pour")
         self.path = Path(self.enterContext(TemporaryDirectory())) / "live.jsonl"
@@ -208,10 +208,24 @@ class TripRecoveryTests(TestCase):
                 return check(*args, **kwargs)
 
             fault = patch.object(live_round_trip, "check_pose", check_until_arrival)
+            expected = "action_interrupted"
+        elif stage_timeout:
+            from grab_and_move import route_execution
+
+            wait = route_execution.wait_period
+            stage = load_standard_route("return_home" if returning else "to_tray_2").stages[3]
+
+            def timeout_after_write(t):
+                wait(t)
+                if r.mode == 2 and r.commands and r.commands[-1][0] > 0 and r.p.distance(stage.goal) < .025:
+                    raise RobotError("阶段超时")
+
+            fault = patch.object(route_execution, "wait_period", timeout_after_write)
+            expected = "阶段超时"
         else:
             r.drop_map = lambda: r.mode == 2 and sum(v > 0 for v, w in r.commands) >= 12
             fault = nullcontext()
-        expected = "action_interrupted" if at_goal else "连续 3 次恢复失败"
+            expected = "连续 3 次恢复失败"
         with fault, self.assertRaisesRegex(RobotError, expected) as failure, self.runtime:
             self.returning() if returning else self.outbound()
         r.drop_map = None
@@ -677,9 +691,9 @@ class TripRecoveryTests(TestCase):
             self.outbound()
         self.assertEqual(self.rig.commands, commands)
 
-    def resume_drive(self, returning, *, interrupt_again=False):
-        resume = self.interrupted_drive(returning)
-        self.assertEqual(resume.checkpoint.stage, 2)
+    def resume_drive(self, returning, *, interrupt_again=False, stage_timeout=False):
+        resume = self.interrupted_drive(returning, stage_timeout=stage_timeout)
+        self.assertEqual(resume.checkpoint.stage, 4 if stage_timeout else 2)
         self.assertEqual(bool(resume.pour), returning)
         self.rig.jobs.clear()
         self.events.clear()
@@ -732,6 +746,30 @@ class TripRecoveryTests(TestCase):
 
     def test_new_session_finishes_remaining_return_and_lowers_lift(self):
         self.resume_drive(True)
+
+    def test_legacy_timeout_resumes_stage_four_and_prepares_pour(self):
+        self.resume_drive(False, stage_timeout=True)
+
+    def test_legacy_timeout_on_return_preserves_pour_and_finishes_route(self):
+        self.resume_drive(True, stage_timeout=True)
+
+    def test_legacy_timeout_requires_acknowledged_motion_and_verified_stop(self):
+        resume = self.interrupted_drive(stage_timeout=True)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        last = drive["samples"][-1]
+        drive["recoveries"] = [dict(verified=True, stage=2)]
+        self.assertEqual(self.load_interruption(), resume)
+        self.assertEqual(resume.checkpoint.progress_m, last["progress_m"])
+        for mapping, changes in [
+            (last, dict(write_ms=None)), (last, dict(write_ms=250)), (last, dict(v=0., w=0.)),
+            (drive, dict(trial_error=None)), (row, dict(trial_error="RobotError 其他故障")),
+            (drive, dict(recoveries=[dict(verified=False)])), (drive, dict(stop_error="timeout")),
+            (drive, dict(stopped=False)), (drive, dict(released=False)),
+            (end, dict(error="连续 2 秒无进展")), (end, dict(route_released=False)),
+        ]:
+            with self.subTest(changes=changes), patch.dict(mapping, changes), self.assertRaises((ValueError, RobotError)):
+                self.load_interruption()
 
     def test_second_interruption_requires_verified_previous_checkpoint_and_stop_probe(self):
         self.resume_drive(True, interrupt_again=True)

@@ -44,7 +44,8 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(args.probe_settle, 2.0)
         self.assertEqual(args.no_change_angle_step, 0.1)
         self.assertEqual(args.no_change_delta_ml, 0.0)
-        self.assertEqual(args.max_pour_attempts, 40)
+        self.assertEqual(args.max_attempts, 100)
+        self.assertEqual(args.max_pour_attempts, 100)
         self.assertTrue(args.empty_baseline_zero)
 
     def test_fixed_planner_advances_and_builds_formal_profiles(self):
