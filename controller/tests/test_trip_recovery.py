@@ -1015,6 +1015,31 @@ class TripRecoveryTests(TestCase):
         self.assertIn("帧龄", error["error"])
         self.assertEqual(row["recoveries"][0]["error"], error["error"])
 
+    def test_fourth_stage_continues_after_repeated_verified_502_pauses(self):
+        r = self.rig
+        request = r._request_once
+        failures = []
+
+        def intermittent(path, body):
+            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
+                    and r.mode == 2 and r.commands and r.commands[-1][0] > 0
+                    and len(failures) < 10 and r.p.x_m > .2 + .1 * len(failures)):
+                failures.append(len(r.commands))
+                raise ConsoleReadError("rpc", 502, "read_pending")
+            return request(path, body)
+
+        # Simulate lengthy stop checks within each individual recovery deadline.
+        with patch.object(r, "_request_once", intermittent), \
+                patch("grab_and_move.test.route_recovery.RETRY_DELAYS", (1.6,)), self.runtime:
+            self.outbound()
+            self.returning()
+            self.runtime.finish()
+        outbound, returning = map(json.loads, self.route_stream.getvalue().splitlines())
+        self.assertTrue(outbound["ok"] and returning["ok"])
+        self.assertEqual(len(failures), 10)
+        self.assertTrue(all(r.commands[i] == (0., 0.) for i in failures))
+        self.assertEqual([(e["stage"], e["verified"]) for e in outbound["recoveries"]], [(4, True)] * 10)
+
     def test_four_rapid_interruptions_log_each_stop_and_resume(self):
         r = self.rig
         original = r._request_once
