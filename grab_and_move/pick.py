@@ -10,7 +10,7 @@ from robot.feedback import Observation
 from robot.interfaces import RobotView
 from robot.types import Arm, Vector3
 
-from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target, check_regrasp_level,
+from .pick_check import (CheckContext, CompletionChecker, check_descent_target, check_lift_target,
                          completed, descent_complete, lift_complete, planner_check)
 from .pick_gpt import VIEWS, BottleDetection, EndPose, GripFailure, PlannedMove, RejectedPlan, Snapshot, pick_tasks
 from .pick_motion import LIFT_M, MAX_ROTATION_DEG, MAX_STEP_M, pose_error
@@ -384,8 +384,6 @@ def pick_bottle(devices: RobotView, color: Color, *, console: PickConsole, plann
                 verify(current)
             elif task.action == "close":
                 verify(current)
-                if tasks[index-1].action == "regrasp":
-                    check_regrasp_level(current.pose(arm))
                 try:
                     console.grip_and_wait(arm, task.action, current)
                 except ObservationChanged as exc:

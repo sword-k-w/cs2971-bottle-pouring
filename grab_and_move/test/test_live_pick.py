@@ -920,8 +920,8 @@ class LivePickTest(TestCase):
         self.assertEqual([k for k, _ in calls[release:release+4]], ["gripper", "pose", "pose", "gripper"])
         self.assertEqual(calls[release+2][1]["rpy"], [0., 0., radians(-8.)])
 
-    def test_regrasp_rechecks_fresh_feedback_after_confirmation(self):
-        for row, axis in (("near", 1), ("far", 0)):
+    def test_regrasp_closes_with_stable_measured_tilt(self):
+        for row, tilt in (("near", (0., 5.483, 0.)), ("far", (-4.2, 0., 0.))):
             with self.subTest(row=row):
                 self.row = row
                 self.http = Console()
@@ -936,24 +936,16 @@ class LivePickTest(TestCase):
                 def send(path, body):
                     reply = original(path, body)
                     if path == "pose" and regrasp:
-                        self.http.positions[self.side] = replace(
-                            self.http.positions[self.side], rpy_deg=(.8, .8, 0.))
+                        self.assertEqual(body["rpy"][:2], [0., 0.])
+                        self.http.positions[self.side] = replace(self.http.positions[self.side], rpy_deg=tilt)
                     return reply
-
-                def confirm_close(text):
-                    if "允许闭爪" in text and regrasp:
-                        pose = self.http.positions[self.side]
-                        angles = list(pose.rpy_deg)
-                        angles[axis] = 1.2
-                        self.http.positions[self.side] = replace(pose, rpy_deg=tuple(angles))
-                    return self.respond(text)
 
                 self.http._submit_job = send
                 self.api.chat.completions.create.side_effect = plan
-                self.inputs.side_effect = confirm_close
-                with self.assertRaisesRegex(PlanError, "重抓闭爪前未调平.*1.200°"):
-                    self.run_trial()
-                self.assertEqual([b["target"] for k, b in self.http.calls if k == "gripper"], [1.526, 0., 1.526])
+                self.run_trial()
+                self.assertAlmostEqual(self.http.positions[self.side].rpy_deg[0], tilt[0])
+                self.assertAlmostEqual(self.http.positions[self.side].rpy_deg[1], tilt[1])
+                self.assertEqual([b["target"] for k, b in self.http.calls if k == "gripper"], [1.526, 0., 1.526, 0.])
 
     def test_far_regrasp_replans_lateral_motion_tilt_and_wrong_height(self):
         self.row = "far"
