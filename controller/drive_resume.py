@@ -19,7 +19,7 @@ from grab_and_move.test.route_recovery import remaining_motion, resume_position,
 from robot.errors import MapStreamUnavailable, RobotError
 
 from .adapters.bottle_transfer import validate_pick
-from .types import PourResult, Task
+from .types import PourResult, Task, volume_status
 
 if TYPE_CHECKING:
     from .live_runner import LiveConfig
@@ -289,7 +289,7 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
         pour = PourResult(**end["pour"]) if end.get("pour") is not None else None
         if route == "return_home" and source != "manual":
             if (not pour or pour.target_ml != task.target_ml or not pour.attempts
-                    or pour.success != (pour.measured_ml == task.target_ml)
+                    or pour.success != (volume_status(task.target_ml, pour.measured_ml) == "reached")
                     or not (pour.success or pour.issue) or (prior and prior.pour != pour)):
                 raise ValueError("缺少已完成倒液的原始结果")
         elif pour is not None:

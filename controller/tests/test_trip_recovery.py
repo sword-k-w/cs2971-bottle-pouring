@@ -225,7 +225,7 @@ class TripRecoveryTests(TestCase):
                    failed_at="RETURNING" if returning else "GRASPING", session_id=self.held.session_id,
                    completed=False, stop=dict(reason=self.runtime.stop_result.reason),
                    route_stopped=row["stopped"], route_released=row["released"],
-                   pour=asdict(PourResult(True, 40., 40., 3)) if returning else None)
+                   pour=asdict(PourResult(True, 40., 38., 3)) if returning else None)
         self.rows = [start, row, end]
         if returning:
             self.rows.insert(1, dict(meta, kind="route_feedback", route="to_tray_2", ok=True))

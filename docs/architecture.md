@@ -94,7 +94,7 @@ python -m controller.run --color blue --target-ml 40 --scenario test --readings 
 
 每次任务结束时向 `logs/controller.jsonl` 追加一条记录，可用 `--log 路径` 改写输出位置。记录包含场景、任务、会话编号、带 UTC 时间的状态与模块进度、交接快照、倾倒前后反馈、倾倒和归位结果。`stop` 记录停止原因、会话、在途请求编号、停止范围、整机确认状态和各设备的反馈。未请求停止或未取得停止结果时该字段为 `null`。
 
-`completed` 表示归位完成，`goal_reached` 表示确认液量达标，二者都为真时 `success` 才为真。示例按精确命中判断。例如目标 40 mL、读到 43 mL 时，核实状态后仍会归位，记录为 `completed=true`、`goal_reached=false`。最后一次任务成功返回退出码 0，未达标、任务失败或日志写入失败返回 1，命令行参数错误返回 2。
+`completed` 表示归位完成，`goal_reached` 表示确认液量达标，二者都为真时 `success` 才为真。读数达到目标的 95% 就停止加液，95%～105%（含边界）判为达标。例如目标 40 mL、读到 43 mL 时，核实状态后仍会归位，记录为 `completed=true`、`goal_reached=false`。最后一次任务成功返回退出码 0，未达标、任务失败或日志写入失败返回 1，命令行参数错误返回 2。
 
 ## 手机读数联调
 

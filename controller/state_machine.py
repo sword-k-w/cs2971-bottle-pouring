@@ -28,6 +28,7 @@ from .types import (
     Scenario,
     SessionPhase,
     Task,
+    volume_status,
 )
 from .validation import (
     validate_binding,
@@ -154,7 +155,8 @@ class TaskResult:
     @property
     def goal_reached(self) -> bool:
         return (self.pour is not None and self.pour.success and self.pour.attempts > 0
-                and self.pour.target_ml == self.task.target_ml == self.pour.measured_ml)
+                and self.pour.target_ml == self.task.target_ml
+                and volume_status(self.task.target_ml, self.pour.measured_ml) == "reached")
 
     @property
     def success(self) -> bool:
@@ -296,7 +298,7 @@ class TaskController:
                 if not pour.success and pour.issue is None:
                     raise RuntimeError(pour.error)
                 if (pour.target_ml != task.target_ml or pour.attempts == 0
-                        or pour.success != (pour.measured_ml == task.target_ml)):
+                        or pour.success != (volume_status(task.target_ml, pour.measured_ml) == "reached")):
                     raise ValueError("inconsistent_pour_result")
             if after_pour is None:
                 # Retain the actual feedback in the result even if validation fails.

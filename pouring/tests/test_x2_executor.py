@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from controller.examples.grasp_example import DemoGrasp, DemoSession
 from controller.examples.module_fixtures import TASK
 from controller.interfaces import PourStopError
-from controller.types import VolumeReading
+from controller.types import Task, VolumeReading
 from pouring.controller import (
     DEFAULT_PROFILES,
     PouringController,
@@ -260,10 +260,10 @@ class X2ExecutorTests(unittest.TestCase):
         self.arm.get_joint_states.side_effect = feedback
         self.arm.set_joint_positions.side_effect = follow
         reader = Mock()
-        reader.read.side_effect = [VolumeReading("ok", v) for v in (32, 38, 40)]
+        reader.read.side_effect = [VolumeReading("ok", v) for v in (27, 33, 33.25)]
         policy = AdaptivePourController(AdaptivePourConfig(), sleep_fn=advance)
         with patch("pouring.robot.time.sleep", advance), patch("time.monotonic", lambda: now):
-            result = policy.run(TASK, self.ready, self.executor, reader)
+            result = policy.run(Task(TASK.color, 35), self.ready, self.executor, reader)
         self.assertTrue(result.success, result.error)
         self.assertEqual(len(commands), 3 * (20 + 30))
         # Each return trajectory also samples its start pose (80 ms).

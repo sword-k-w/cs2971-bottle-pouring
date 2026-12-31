@@ -205,7 +205,7 @@ class AdaptivePourControllerTests(unittest.TestCase):
     def test_overshoot_is_goal_failure_not_reading_failure(self):
         result = self.policy.run(
             self.task, self.ready, self.executor,
-            DemoReader([{"status": "ok", "volume_ml": 41.0}]),
+            DemoReader([{"status": "ok", "volume_ml": 42.01}]),
         )
         self.assertEqual(result.error, "overshoot")
         self.assertEqual(result.issue, "goal_unreached")
@@ -218,7 +218,7 @@ class AdaptivePourControllerTests(unittest.TestCase):
         )
         result = self.policy.run(
             self.task, self.ready, self.executor,
-            DemoReader([{"status": "ok", "volume_ml": 41.0}]),
+            DemoReader([{"status": "ok", "volume_ml": 42.01}]),
         )
         self.assertEqual(result.error, "hold_changed")
         self.assertIsNone(result.issue)
