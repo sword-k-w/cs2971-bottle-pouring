@@ -2,35 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import radians
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from grab_and_move import (
-    AutomaticConfirmation,
-    GPTPlacePlanner,
-    HeldBottle,
-    pick_bottle,
-    place_bottle,
-)
-from grab_and_move.console_feedback import SITE_WARNINGS, holding_opening
-from grab_and_move.pick_gpt import POSITION_SIDES, gpt_pose_planner
+from grab_and_move import ConfirmationFree, GPTPlacePlanner, HeldBottle
+from grab_and_move.console_feedback import SITE_WARNINGS, CarryMonitor, holding_opening
+from grab_and_move.pick_gpt import POSITION_SIDES, gpt_pose_planner, tray_side
 from grab_and_move.place import original_target
 from grab_and_move.place_gpt import references
 from grab_and_move.test.live_pick import (
     DEFAULT_CALIBRATION_DIR,
-    ReportPlanner,
     position_calibration,
+    run_pick,
 )
-from grab_and_move.test.live_place import LivePlace, ReportPlacePlanner
+from grab_and_move.test.live_place import run_place
 from grab_and_move.test.pick_console import (
     CAMERAS,
     REQUIRED,
-    LivePick,
     PickHTTP,
     _retry_link,
     opening,
@@ -46,19 +39,27 @@ from robot.x1_console import X1VisionConsole
 
 from ..interfaces import HoldReport
 from ..types import Color, J6Preparation, MotionResult, PourReady, PourState
-from ..validation import validate_binding, validate_hold, validate_start
+from ..validation import validate_binding, validate_stationary_hold
 from .stage import StageSession
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
 
 
+@dataclass(frozen=True)
+class AlignedPreparation(J6Preparation):
+    """One stationary handoff with the exact geometry used for the J6 preview."""
+
+    approach: ApproachResult
+
+
 class SharedVision(PickHTTP):
     """Keep PickHTTP's guarded four-frame capture and the runtime's sole heartbeat."""
 
-    def __init__(self, devices: ArmRobot):
+    def __init__(self, devices: ArmRobot, side=None):
+        self.side = side
         self.devices = devices
-        self.console = X1VisionConsole(devices)
+        self.console = X1VisionConsole(devices, approach_arm=side)
         # PickHTTP uses truthiness for its in-session checks. The credential
         # itself stays inside X1SdkConnection. Never call PourConsole._call.
         self._token: Any = None
@@ -108,7 +109,7 @@ class SharedVision(PickHTTP):
         return result.get("job_id") or (job.get("id") if isinstance(job, dict) else job)
 
     def get_joint_states(self, *, timeout):
-        return self.console.left_joint_states(timeout)
+        return self.console.arm_joint_states(self.side, timeout)
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,11 @@ class Vision:
     model: str
     directory: Path = DEFAULT_CALIBRATION_DIR
     verified_warnings: frozenset[str] = frozenset()
+    confirmation_free: bool = False
+    carry: CarryMonitor | None = None
+    expected_position: str | None = None
+    max_j6_delta_deg: float | None = None
+    progress: Callable[[str], None] | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or not self.verified_warnings <= SITE_WARNINGS:
@@ -133,118 +139,106 @@ class Vision:
 
         from grab_and_move import PlaceTarget
         from grab_and_move.pivot import ArmModel, vector
-        from grab_and_move.pivot_gpt import Reference
-        from grab_and_move.prepare_pour import POUR_POSE_DEG
+        from grab_and_move.pivot_gpt import Reference, reference_directory
+        from grab_and_move.prepare_pour import pour_targets
         common = self._common()
-        ref = Reference.load(self.directory / "pour", common)
         for slot in POSITION_SIDES:
             references(position_calibration(self.directory, common, slot), PlaceTarget(color, slot))
 
-        arm = ArmModel(vector(common["neutral_origin_m"]["left"]), vector(common["tcp_offset_m"]["left"]),
-                       common["lift_m"], (0., 0.))
-        return common["id"], ref.bottle.angle(arm.fk(tuple(map(radians, POUR_POSE_DEG["left"]))))
+        angles = []
+        for side in ("left", "right"):
+            ref = Reference.load(reference_directory(self.directory, side), common).for_arm(side)
+            arm = ArmModel(vector(common["neutral_origin_m"][side]), vector(common["tcp_offset_m"][side]),
+                           common["lift_m"], (0., 0.), side)
+            joints = tuple(map(radians, pour_targets(side)[side]))
+            angles.append(ref.bottle.angle(arm.fk(joints)))
+        return common["id"], max(angles)
 
     @contextmanager
-    def _trial(self, devices, color, cal, planner, *, placing=False):
-        http = SharedVision(devices)
-        confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, color))
-        trial = (LivePlace if placing else LivePick)(http, cal, confirmation=confirmation)
-        trial.session_id = devices.session_id
+    def _trial(self, trial):
+        """Supply only the stage session. The standalone drivers own the trial."""
+        http = trial.http
+        trial.session_id = http.devices.session_id
         with http.control():
             status = http.ready(required=REQUIRED)
             trial.warnings = site_warnings(status)
             require(trial.warnings <= self.verified_warnings, "未经核实的组件告警")
-            stationary(status, cal, warnings=trial.warnings)
+            stationary(status, trial.cal, warnings=trial.warnings)
             trial._begin(status)
-            yield trial
+            yield
             trial._active()
             final = http.ready(required=REQUIRED)
             stationary(final, trial.cal, warnings=trial.warnings)
             trial._check_held(final)
+            if trial.placing:
+                require(trial.placed and not trial.held, "未确认放瓶完成")
+            elif self.carry is not None:
+                self.carry.bind(tray_side(trial.cal["position"]))
+                self.carry.start(final)
 
     def pick(self, devices: Robot, color: Color) -> HeldBottle:
         require(devices.phase == "grasp", "抓瓶阶段授权无效")
-        common = self._common()
-        planner = gpt_pose_planner(self.client, self.model)
-        with self._trial(devices, color, common, planner) as trial:
-            def select(position):
-                require("position" not in trial.cal, "不能重复选择原瓶位")
-                trial.cal = position_calibration(self.directory, common, position)
-
-            report = ReportPlanner(planner, select_position=select, confirmation=trial.confirmation)
-            return pick_bottle(trial, color, console=trial, planner=report)
+        return run_pick(SharedVision(devices), color, self._common(), self.directory,
+                        gpt_pose_planner(self.client, self.model),
+                        confirmation=ConfirmationFree() if self.confirmation_free else None,
+                        session=self._trial, expected_position=self.expected_position)
 
     def place(self, devices: Robot, held: HeldBottle) -> None:
         require(devices.phase == "reset" and devices.session_id == held.session_id, "归位阶段授权无效")
         target = original_target(held)
         cal = position_calibration(self.directory, self._common(), target.position)
-        references(cal, target)
-        planner = GPTPlacePlanner(self.client, self.model)
-        with self._trial(devices, held.color, cal, planner, placing=True) as trial:
-            place_bottle(trial, held, console=trial, planner=ReportPlacePlanner(planner))
-            require(trial.placed and not trial.held, "未确认放瓶完成")
+        run_place(SharedVision(devices), held, cal, GPTPlacePlanner(self.client, self.model),
+                  confirmation=ConfirmationFree() if self.confirmation_free else None,
+                  session=self._trial, carry=self.carry)
 
-    @contextmanager
-    def _prepared(self, devices: ArmRobot):
-        from grab_and_move.pivot import ArmModel, vector
-        from grab_and_move.pivot_gpt import PivotPlanner, Reference
-        from grab_and_move.test.live_pivot import monitored, verify_prepared
+    def _align(self, devices: ArmRobot, side):
+        from grab_and_move.pivot_control import ApproachResult
+        from grab_and_move.pivot_gpt import PivotPlanner, Reference, reference_directory
+        from grab_and_move.test.live_pivot import align_prepared, monitored
 
         cal = self._common()
-        planner = PivotPlanner(self.client, self.model, Reference.load(self.directory / "pour", cal), cal)
-        http = SharedVision(devices)
-        status = http.ready(required=REQUIRED)
-        warnings = site_warnings(status)
+        ref = Reference.load(reference_directory(self.directory, side), cal).for_arm(side)
+        planner = PivotPlanner(self.client, self.model, ref, cal)
+        http = SharedVision(devices, side)
+        warnings = site_warnings(http.ready(required=REQUIRED))
         require(warnings <= self.verified_warnings, "未经核实的组件告警")
-        stationary(status, cal, warnings=warnings)
-        verify_prepared(status)
-        # Approach only uses SDK joint feedback. No SDK sending capability.
-        with monitored(http, cal, http, None, warnings=warnings) as driver:
-            verify_prepared(driver.anchor)
-            head = driver.anchor["readings"]["head"]
-            arm = ArmModel(vector(cal["neutral_origin_m"]["left"]), vector(cal["tcp_offset_m"]["left"]),
-                           cal["lift_m"], (head["pitch"], head["yaw"]))
-            driver.measure()
-            yield driver, planner, arm
+        with monitored(http, cal, http, None, warnings=warnings, carry=self.carry, side=side) as driver:
+            result, arm = align_prepared(driver, planner, cal, side=side, approach_only=True)
+            if not isinstance(result, ApproachResult):
+                raise RobotError("invalid_approach_result")
+            if self.max_j6_delta_deg is not None:
+                result = result.with_j6_sweep(arm, self.max_j6_delta_deg)
+                if self.progress and result.sweep is not None:
+                    start = result.joints_deg[5]
+                    predicted = abs(result.preview.end_j6_deg - start)
+                    available = abs(result.sweep.end_j6_deg - start)
+                    self.progress(f"j6_sweep arm={side} onset_delta_deg={predicted:.2f} "
+                                  f"available_delta_deg={available:.2f}"
+                                  + (f" {result.sweep.obstruction}" if result.sweep.obstruction else ""))
+            # align has rechecked the final camera frame before accepting j6_ready.
+            return result, arm, opening(driver.observed, side)
 
-    def observe_hold(self, devices: Robot, held: HeldBottle) -> HoldReport:
-        """Fit two new views without sending the proposed approach motion."""
-        from grab_and_move.pivot import J6_POUR_TILT_DEG, GripFit, preview_j6, vector
+    def align_and_observe(self, devices: Robot, held: HeldBottle) -> HoldReport:
+        """Align once and publish the final fitted bottle and rim with fresh feedback."""
+        from grab_and_move.pivot import J6_POUR_TILT_DEG
 
-        require(devices.phase == "grasp" and devices.session_id == held.session_id and held.arm == "left",
+        require(devices.phase == "grasp" and devices.session_id == held.session_id,
                 "持瓶观测授权无效")
         hold_id = uuid4().hex
         before = devices.get_observation(required=(), timeout_s=1)
-        with self._prepared(devices) as (driver, planner, arm):
-            fit = GripFit(planner.ref.bottle)
-            first = driver.capture(1)
-            grip = planner.plan(first, stage="grip")
-            driver.recheck()
-            bottle = fit.observe(first.left, arm.tcp, mouth_m=grip["mouth_m"], axis=grip["axis"])
-            view = driver.capture(2)
-            require(bottle.angle(view.left) < J6_POUR_TILT_DEG, "准备位已达到预计出液角")
-            preview = preview_j6(arm, bottle, view.joints_deg)
-            reply = planner.plan(view, stage="approach", bottle=bottle, j6_preview=preview)
-            status = driver.recheck()
-            bottle = fit.observe(view.left, arm.tcp, mouth_m=reply["mouth_m"], axis=reply["axis"])
-            rim = vector(reply["rim_m"])
-            mouth, axis = bottle.geometry(view.left, arm.tcp)
-            bottle.check_gap(mouth, axis, rim)
-            angle = bottle.angle(view.left)
-            require(angle < J6_POUR_TILT_DEG, "准备位已达到预计出液角")
-            _, joints = driver.measure()
-            driver.recheck()
-            grip_rad = opening(status, "left")
-            require(abs(grip_rad - held.opening_rad) <= .04, "运输后左爪开度变化")
+        result, arm, grip_rad = self._align(devices, held.arm)
+        bottle = result.bottle
+        mouth, _ = bottle.geometry(result.pose, arm.tcp)
+        joints = tuple(map(radians, result.joints_deg))
         after = devices.get_observation(required=(), timeout_s=1)
         state = after.state
-        physical = physical_hold(state, held.session_id, bottle.axis_local)
+        physical = physical_hold(state, held.session_id, bottle.axis_local, held.arm)
         require(physical.angle_deg < J6_POUR_TILT_DEG
-                and abs(physical.angle_deg - angle) <= ArmRobotPourExecutor.upright_tolerance_deg,
+                and abs(physical.angle_deg - result.angle_deg) <= ArmRobotPourExecutor.upright_tolerance_deg,
                 "视觉瓶轴与交接反馈不一致")
-        preparation = J6Preparation(after.observation_id, physical.angle_deg, grip_rad, tuple(joints))
-        require(abs(state.grippers["left"].opening_rad - grip_rad) <= .04
-                and max(abs(a-b) for a, b in zip(state.arms["left"].positions_rad, joints, strict=True))
+        preparation = AlignedPreparation(after.observation_id, physical.angle_deg, grip_rad, joints, result)
+        require(abs(state.grippers[held.arm].opening_rad - grip_rad) <= .04
+                and max(abs(a-b) for a, b in zip(state.arms[held.arm].positions_rad, joints, strict=True))
                 <= radians(.5), "视觉观测与交接反馈不一致")
         return {
             "session_id": held.session_id, "hold_request_id": hold_id,
@@ -268,38 +262,50 @@ class Vision:
             },
             "measurements": {
                 "observation_id": after.observation_id, "bottle_color": held.color,
-                "mouth_xyz_m": (arm.origin + mouth).tolist(), "rim_xyz_m": (arm.origin + rim).tolist(),
+                "mouth_xyz_m": (arm.origin + mouth).tolist(), "rim_xyz_m": (arm.origin + result.rim_m).tolist(),
                 "outer_radius_m": bottle.cylinder_outer_radius_m, "grip_verified": True,
                 "upright": physical.upright, "preparation": preparation,
             },
         }
 
     def approach(self, devices: ArmRobot, ready: PourReady) -> ApproachResult:
-        from grab_and_move.pivot_control import ApproachResult, align
-
+        """Re-align only when a resumed task actually requires another pulse."""
         validate_binding(StageSession(devices), ready, "pour")
-        require(ready.arm == "left", "粗调需要左爪持瓶")
-        with self._prepared(devices) as (driver, planner, arm):
-            result = align(driver, planner, arm, approach_only=True)
-            if not isinstance(result, ApproachResult):
-                raise RobotError("invalid_approach_result")
-            return result
+        result, _, _ = self._align(devices, ready.arm)
+        return result
 
 
-def physical_hold(state, session_id, axis_local) -> PourState:
+def physical_hold(state, session_id, axis_local, arm) -> PourState:
     from math import atan2, degrees, hypot
 
     from scipy.spatial.transform import Rotation  # type: ignore[import-untyped]
 
     policy = SupervisionPolicy(measured_only=True)
     require(state.session_id == session_id and policy.accepts_health(state) and policy.accepts_idle(state)
-            and policy.accepts_contact(state, "left") and holding_opening(state.grippers["left"].opening_rad, "left"),
+            and policy.accepts_contact(state, arm) and holding_opening(state.grippers[arm].opening_rad, arm),
             "未确认停稳或持瓶")
-    q = state.arms["left"].tcp_pose.quaternion_xyzw
+    q = state.arms[arm].tcp_pose.quaternion_xyzw
     x, y, z = Rotation.from_quat(q).apply(axis_local)
     tilt = degrees(atan2(hypot(x, y), z))
     upright = tilt <= ArmRobotPourExecutor.upright_tolerance_deg
     return PourState(0. if upright else tilt, upright, grip_verified=True, base_stopped=True)
+
+
+@dataclass
+class J6Reference:
+    """Keep the latest alignment across stage changes, without retaining device grants."""
+
+    joints_rad: tuple[float, ...] | None = None
+
+    def measure(self, devices: RobotView, ready: PourReady) -> PourState:
+        feedback = devices.get_state(timeout_s=1)
+        state = physical_hold(feedback, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
+        if ready.preparation is not None:
+            expected = self.joints_rad or ready.preparation.joints_rad
+            actual = feedback.arms[ready.arm].positions_rad
+            require(all(abs(a-b) <= radians(.5) for a, b in zip(actual, expected, strict=True)),
+                    "持瓶臂偏离粗调参考位")
+        return state
 
 
 @dataclass
@@ -308,36 +314,24 @@ class J6Hold:
 
     devices: ArmRobot
     ready: PourReady
-
-    _reference: tuple[float, ...] | None = None
-
-    def capture_reference(self) -> None:
-        """Record the stationary pose after visual approach, before any pulse."""
-        state = self._feedback()
-        physical_hold(state, self.ready.robot.session_id, self.ready.bottle.axis_local)
-        self._reference = tuple(state.arms["left"].positions_rad)
-
-    def _feedback(self):
-        validate_binding(StageSession(self.devices), self.ready, "pour")
-        state = self.devices.get_state(timeout_s=1)
-        pose = self.ready.preparation
-        require(pose is not None and abs(state.grippers["left"].opening_rad - pose.opening_rad) <= .04,
-                "交接后左爪开度变化")
-        if self._reference is not None:
-            require(max(abs(a-b) for a, b in zip(state.arms["left"].positions_rad, self._reference, strict=True))
-                    <= radians(.5), "倾倒结束后未回到粗调起点")
-        return state
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def get_state(self) -> PourState:
-        return physical_hold(self._feedback(), self.ready.robot.session_id, self.ready.bottle.axis_local)
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        return self.reference.measure(self.devices, self.ready)
 
-    def verify_start(self) -> None:
-        state = self._feedback()
-        pose = self.ready.preparation
-        require(pose is not None and max(
-            abs(a-b) for a, b in zip(state.arms["left"].positions_rad, pose.joints_rad, strict=True)
-        ) <= radians(.5), "粗调前关节反馈变化")
-        validate_start(self.ready, physical_hold(state, self.ready.robot.session_id, self.ready.bottle.axis_local))
+    def capture_reference(self) -> None:
+        """Only a new, verified alignment can replace the initial handoff pose."""
+        validate_binding(StageSession(self.devices), self.ready, "pour")
+        feedback = self.devices.get_state(timeout_s=1)
+        physical_hold(feedback, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
+        self.reference.joints_rad = tuple(feedback.arms[self.ready.arm].positions_rad)
+
+    def relative_state(self) -> PourState:
+        """The policy can reread at its verified zero before deciding to realign."""
+        state = self.get_state()
+        validate_stationary_hold(self.ready, state)
+        return PourState(0., True, state.grip_verified, state.base_stopped)
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         raise RobotError("j6_binding_required")
@@ -353,11 +347,8 @@ class J6Hold:
 class PausedHold:
     devices: RobotView
     ready: PourReady
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def get_state(self) -> PourState:
         validate_binding(StageSession(self.devices), self.ready, "paused")
-        require(self.ready.arm == "left", "暂停时需要左爪持瓶")
-        state = physical_hold(self.devices.get_state(timeout_s=1), self.ready.robot.session_id,
-                              self.ready.bottle.axis_local)
-        validate_hold(state)
-        return state
+        return self.reference.measure(self.devices, self.ready)

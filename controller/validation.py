@@ -87,8 +87,8 @@ def validate_start(ready: PourReady, state: PourState) -> None:
         raise ValueError("j6_preparation_changed")
 
 
-def validate_reset_hold(ready: PourReady, state: PourState) -> None:
-    """Allow pre-tilt only for return preparation, never as permission to drive."""
+def validate_stationary_hold(ready: PourReady, state: PourState) -> None:
+    """The J6 monitor checks the current reference joints. Pre-tilt never authorizes driving."""
     if ready.preparation is None:
         validate_hold(state)
         return

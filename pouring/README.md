@@ -1,5 +1,17 @@
 # 第一版定量倾倒控制
 
+### 串行调用 `pouring.live_cli ... pour`
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 液量达标，交接复核通过。 |
+| 3 | `success=false`、`issue=goal_unreached`，交接复核通过。保留未达标记录，串行总控须独立复核后再决定返程放瓶。 |
+| 1、2 | 读数不可用、执行故障、交接未确认或参数等错误，必须中止。 |
+
+0 和 3 均要求未请求异常停止，且退出前重新读取反馈，确认倾倒关节回到参考位、夹爪开度漂移在限值内、底盘停稳。参考位不等于世界竖直，开度稳定也不能单独证明未滑瓶或已停流。
+结果 JSON 中的 `exit_code` 与进程退出码对应，复核异常另记 `handoff_error`。参数或写文件失败时可能没有新报告，以本次进程退出码为准。
+
+
 真机分阶段测试和验收流程见 [`docs/real-robot-pouring-test.md`](../docs/real-robot-pouring-test.md)。
 
 需要按关节角控制持瓶腕部时，参见 [J6 旋转接口与控制台接入示例](../pouring_api/README.md)。默认执行器仍按瓶身倾角控制。
@@ -162,7 +174,7 @@ J6每次目标之间按时间线性采样，并带有起步/收尾减速段；�
 因此这是近似匀速的目标轨迹，不代表实测关节速度严格恒定；网络/RPC耗时和
 机器人控制器内部规划仍会影响实际运动。先用空瓶、低角度和急停监护验证。
 
-## PR #58 的左臂 J6 现场入口
+## 持瓶臂 J6 现场入口
 
 需要包含 `controller.x1_site` 和 `controller.adapters.vision` 的总控版本。
 在 `controller/live.local.json` 设置 `"site_module": "controller.examples.site_pour"`
@@ -175,19 +187,18 @@ exp/.venv/bin/python -m controller.run --mode live --config controller/live.loca
 ```
 
 装配检查不执行粗调或 J6 动作。不要同时启动独立的 `pouring.live_cli`。
-总控调用 `build_pulses(task)`，粗调后由 `bind_pulses` 绑定当前左臂交接和共享 wrist。
-策略输入是瓶身相对竖直的绝对倾角，不是 J6 角或增量。执行器用粗调位姿、
-瓶轴与 J6 局部 X 轴旋转反解预览区间内的关节目标，按该段角度比换算平均速度，
-关节速度不超过 20°/s。动作完成后同时核验 Future 和实测状态。
-脉冲回到粗调参考位时报告 0°，不代表物理竖直；最终停流确认和撤离归总控。
+总控调用 `build_pulses(task)`，粗调后由 `bind_pulses` 绑定当前持瓶臂的交接数据和共享 wrist。
+五步脚本和共享会话使用同一份 [round_trip.args](round_trip.args) 和 [VolumePlan](volume_policy.py)，每轮新建试流规划器，起流后由同一个规划器更新正式档位。单独调用 CLI 的默认参数和液流对准模式保持原有用法。
 
-默认试流 28° 至 35°，步长 1°，最多 8 次。**35° 是当前总控上限，低于
-42.5° 预计起流角**。若真实起流角更大，搜索会停止；不得绕过总控或预览限位。
-若首个目标不高于粗调实测倾角，或所需 J6 变化不超过 0.5° 到位容差，将拒绝动作。
-默认要求有效基线，不把液面不可见当成空筒。现场标定和实机精度尚未验证。
+- 现场先确认空筒。试流阶段在基线未知或仍为零时，低于量程或未见弯月面的读数可按 0 mL 处理。[往返参数](round_trip.args)中的 `--start-angle 20` 指首次试流时 J6 从粗调结束位置相对转动 20°，步长 1°，最多 8 次，检测到 0.5 mL 增量后按剩余量分档。参数与读数规则见[现场往返装配](../docs/live-controller.md#现场往返装配)。
+- 共享会话通过 `bind_pulses` 选择 J6 相对角模式。左臂正转、右臂负转，每次从粗调位出发并回到同一位置。内层脉冲执行器在参考位报告 0°，外层 `J6Hold` 仍报告瓶身实际倾角。直接构造 `J6PourExecutor` 时默认保留原绝对瓶身倾角接口。
+- 共享执行器按相对角和目标时长计算往返速度，保留 5～20°/s 限速、回执和实测反馈核验。瓶身倾角 70° 用于预测瓶口。J6 相对转角上限由策略给出，当前为 55°。粗调后沿相同方向继续检查关节限位和路径净空，实际可用范围止于首个障碍之前或策略上限。越界时报告请求值、可用值和受限原因。实际轨迹与独立 SDK 路径的差异尚待真机验证。
 
-离线测试：`exp/.venv/bin/python -B -m unittest pouring.tests.test_j6_executor`。
-测试从总控现场入口加载策略，使用模拟机械臂、回执和液量。
+离线对照测试使用五步脚本预览中的倾倒命令、模拟设备和相同的读数序列。
+
+```bash
+exp/.venv/bin/python -B -m unittest pouring.tests.test_round_trip_policy pouring.tests.test_j6_executor
+```
 
 ## 与统一 controller 的接口
 
@@ -297,7 +308,7 @@ python -m pouring \
 参数含义：
 
 - `--joint-index`：零起始的倾倒关节编号，默认 `5` 即第六关节；
-- `--direction`：倾倒方向，只能为 `1` 或 `-1`；
+- `--direction`：倾倒方向。与 `pouring.live_cli` 一致，右臂 J6 默认 −1，其他情况默认 +1。显式指定时以传入的 1 或 −1 为准。
 - `--stop-margin`：提前停止余量，默认 `0.7 mL`；
 - `--settle`：回正后的静置时间，默认 `2 s`；
 - `--max-pulses`：最大倾倒次数，默认20次。

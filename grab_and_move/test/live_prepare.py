@@ -5,11 +5,11 @@ import logging
 import sys
 
 from grab_and_move.pour_console import PourConsole
-from grab_and_move.prepare_pour import POUR_POSE_DEG, joint_degrees, prepare_pour_pose
+from grab_and_move.prepare_pour import pour_targets, joint_degrees, prepare_pour_pose
 
 
-def _report(status):
-    for side, target in POUR_POSE_DEG.items():
+def _report(status, held=None):
+    for side, target in pour_targets(held).items():
         grip = status["readings"][side + "_grip"]["position"]
         print(f"{side} 夹爪开度 {grip:.3f} rad")
         print("关节        目标°       实测°       误差°")
@@ -42,8 +42,8 @@ def main(argv=None) -> int:
             _report(console.ready())
             return 0
         mode = f"人工持瓶（{args.execute_held}）" if args.execute_held else "空爪"
-        print(f"{mode}真机测试。先左臂再右臂，各 5°/s，不自动回原位。", flush=True)
-        _report(console.ready())
+        print(f"{mode}真机测试。持瓶臂优先，空爪时左臂优先，各 5°/s，不自动回原位。", flush=True)
+        _report(console.ready(), args.execute_held)
         prepare_pour_pose(console, held=args.execute_held, empty_grippers_confirmed=args.execute_empty,
                           wait_for_success=True)
         print("双臂控制台任务进度均已达到 100%，均已确认 succeeded。到位精度由交接时复核。")

@@ -17,6 +17,7 @@ Usage::
 """
 
 from collections.abc import Callable, Iterable, Mapping
+from math import degrees
 from time import monotonic, sleep
 
 from pouring.arm_executor import ArmRobotPourExecutor
@@ -44,7 +45,7 @@ from ..interfaces import (
     VolumeReader,
 )
 from ..models import MockProvider
-from ..state_machine import Operator, TaskController, TaskLog
+from ..state_machine import Operator, TaskAbort, TaskController, TaskLog
 from ..types import PourReady, Scenario
 from .grasp import GraspAdapter
 from .runtime_session import RuntimeSession
@@ -62,7 +63,7 @@ def build_live_controller(
     adapter_limits: AdapterLimits, supervision_limits: SupervisionLimits,
     policy: SupervisionPolicy, config: X1RuntimeConfig,
     records: Iterable[Mapping[str, object]] | None = None,
-    reader: VolumeReader | None = None, settle_s: float = 0.0,
+    reader: VolumeReader | None = None, settle_s: float = 0.0, manual_pour: bool = False,
     scenario: Scenario = "experiment", operator: Operator | None = None,
     log: TaskLog | None = None, model: MockProvider | None = None,
     aligner: ExecutorFlowAligner | None = None,
@@ -81,7 +82,7 @@ def build_live_controller(
         if reader is not None:
             raise ValueError("Choose either records or a volume reader")
         reader = DemoReader(records)
-    if reader is None:
+    if reader is None and not manual_pour:
         raise ValueError("Missing volume reader or records")
     provider = model or MockProvider([mock_selection])
     runtime = X1Runtime(
@@ -89,21 +90,45 @@ def build_live_controller(
         supervision_limits=supervision_limits, policy=policy, config=config, clock=clock,
     )
 
+    def hand_over(devices: ArmRobot, ready: PourReady) -> None:
+        from robot.x1_route import manual_pour_control
+
+        pose = ready.preparation
+        if pose is None:
+            raise ValueError("missing_j6_preparation")
+        with manual_pour_control(devices):
+            log.progress(f"manual_pour_released 已释放控制权，持瓶侧 {ready.arm}，"
+                         f"粗调 J6 起点 {degrees(pose.joints_rad[5]):.2f}°")
+            print("请在网页接管并手动试倒。确认停流、持瓶臂回到粗调起点并停稳后，释放网页控制权。")
+            try:
+                answer = input("输入 DONE 继续返程，ABORT 结束任务 > ").strip()
+            except EOFError:
+                answer = ""
+            if answer != "DONE":
+                raise TaskAbort("已取消手动试倒，不会返程或松爪，请现场接管处理")
+            log.progress("manual_pour_done")
+
     def pour_executor(devices: ArmRobot, ready: PourReady) -> PourExecutor:
+        if manual_pour:
+            from .vision import J6Hold
+
+            if ready.preparation is None or not policy.measured_only:
+                raise ValueError("manual_pour_requires_visual_handoff")
+            return J6Hold(devices, ready)
         if ready.preparation is not None:
             from .approach import ApproachPour
             from .vision import J6Hold
 
             if not policy.measured_only or not isinstance(pour, ApproachPour):
                 raise ValueError("j6_approach_required")
-            if not callable(confirm_no_flow):
-                raise ValueError("missing_flow_check")
-            return J6Hold(devices, ready)
+            return J6Hold(devices, ready, pour.reference)
         return ArmRobotPourExecutor(devices, ready, measured_only=policy.measured_only)
 
     pour_config = AdaptivePourConfig(settle_s=settle_s, max_attempts=max_attempts, retry_read_errors=False)
-    pour: PourController
-    if pour_factory is not None:
+    pour: PourController | None
+    if manual_pour:
+        pour = None
+    elif pour_factory is not None:
         if aligner is not None:
             raise ValueError("Choose either a pour factory or a flow aligner")
         pour = pour_factory(pour_config, log.progress)
@@ -119,6 +144,6 @@ def build_live_controller(
         hold_factory=hold_factory or MockHoldMonitor,
         reset_factory=reset_factory or ExampleReset,
         pour=pour, reader=reader, log=log, scenario=scenario, operator=operator,
-        confirm_no_flow=confirm_no_flow,
+        confirm_no_flow=confirm_no_flow, manual_pour=hand_over if manual_pour else None,
     )
     return runtime, controller

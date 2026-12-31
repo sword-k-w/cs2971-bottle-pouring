@@ -4,12 +4,12 @@ from dataclasses import dataclass
 from math import degrees, radians
 from time import monotonic, sleep
 
-from robot.base_velocity import VelocityBase, VelocityGuard
+from robot.base_velocity import VelocityBase, VelocityGuard, VelocityUpdateTimeout
 from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
 from .routes import BaseGoal, angle
-from .tracking import (DRIVE_TOL_RAD, POSITION_TOL_M, ROTATION_TOL_RAD,
-                       pose_error, track_drive, track_rotation)
+from .tracking import (DRIVE_TOL_RAD, MAX_DEVIATION_M, POSITION_TOL_M, ROTATION_TOL_RAD,
+                       TrackingError, pose_error, track_drive, track_rotation)
 
 PERIOD = .10
 MAX_GAP = .25
@@ -31,6 +31,46 @@ class Checkpoint:
     stage: int
     pose: BaseGoal
     progress_m: float
+    settle_only: bool = False  # 到点零速已应答，尚未完成停稳验收
+
+
+class RecoveryPoseGap(RobotError):
+    """仅停车复核循环可以丢弃本轮采样后重试。"""
+
+    def __init__(self, gap_ns):
+        self.gap_ms = gap_ns / 1e6
+        super().__init__(f"恢复检查期间地图位姿断帧，帧间隔 {self.gap_ms:.3f} ms，"
+                         f"上限 {MAX_GAP*1000:g} ms")
+
+
+class ZeroAckLost(StopUnconfirmed):
+    """Only a transport failure while sending an explicit SDK zero can enter this path."""
+
+    def __init__(self, source, started, reason):
+        self.started = started
+        self.record = dict(source=source, elapsed_ms=1000*(monotonic()-started), error=reason)
+        super().__init__(f"SDK 零速应答丢失（{source}，{reason}）")
+
+
+def transport_error_name(exc):
+    """gRPC is optional in offline runs. Match the RPC status, not exception text."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return type(exc).__name__
+    code = getattr(exc, "code", None)
+    reason = getattr(code(), "name", None) if callable(code) else None
+    return reason if reason in ("DEADLINE_EXCEEDED", "UNAVAILABLE") else None
+
+
+def request_zero(base, source):
+    """Never classify a rejected command or a nonzero write as a lost zero reply."""
+    started = monotonic()
+    try:
+        base.stop_base()
+    except Exception as exc:
+        reason = transport_error_name(exc)
+        if reason is None:
+            raise
+        raise ZeroAckLost(source, started, reason) from exc
 
 
 def as_goal(p):
@@ -46,7 +86,7 @@ def wait_period(t):
 
 
 def verify_start(start, expected, *, stage_index=None):
-    """标准路线传阶段编号。断点、模式切换前后及独立分项试验保留 2.5 cm。"""
+    """标准路线传阶段编号，独立分项试验默认 2.5 cm。"""
     d, a = pose_error(start, expected)
     pos_tol, yaw_tol = START_TOLERANCES.get(stage_index, (.025, radians(3)))
     # 地图坐标相减时，恰好 5 cm 可能表示为 0.050000000000000044 m。
@@ -90,8 +130,8 @@ def wait_stationary(read, timeout=3., *, min_samples=2):
     raise StopUnconfirmed("未确认底盘停稳")
 
 
-def stationary(base, guard, timeout=3., *, reference=None):
-    """用地图位姿检查停稳，断点恢复时还要核实位置和帧间隔。"""
+def stationary(base, guard, timeout=3., *, recovering=False):
+    """以本轮新采样确认停稳，断点恢复时还要核实帧间隔。"""
     previous_ns = None
 
     def read():
@@ -99,40 +139,82 @@ def stationary(base, guard, timeout=3., *, reference=None):
         moving = guard.health()
         frame = base.get_map_pose()
         pose = as_goal(frame)
-        if reference is not None:
-            verify_start(pose, reference)
-            if previous_ns is not None and not 0 < frame.stamp_ns-previous_ns <= MAX_GAP*1e9:
-                raise RobotError("恢复检查期间地图位姿断帧")
+        if recovering:
+            if previous_ns is not None:
+                gap_ns = frame.stamp_ns - previous_ns
+                if gap_ns <= 0:
+                    raise RobotError("恢复检查期间地图位姿时间戳未递增")
+                if gap_ns > MAX_GAP*1e9:
+                    raise RecoveryPoseGap(gap_ns)
             previous_ns = frame.stamp_ns
         return pose, moving
 
-    return wait_stationary(read, timeout, min_samples=4 if reference is not None else 2)
+    return wait_stationary(read, timeout, min_samples=4 if recovering else 2)
 
 
-def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, recover=None):
-    start = changed = monotonic()
-    progress = resume.progress_m if resume else 0.
-    resume_pose = resume.pose if resume else None
-    anchor = resume_pose or (stage.start if stage else None)
+def stage_command(stage, pose, progress):
+    """恢复首帧传 None，只按当前地图位姿和本段目标计算速度及进度。"""
+    if stage.kind == "ROTATE":
+        # 只在停车恢复时排除定位落在其他区域的情况，转动中不检查转向中心。
+        if progress is None and pose.distance(stage.goal) > MAX_DEVIATION_M:
+            raise RobotError("恢复位置偏离当前转向区域")
+        turned = angle(pose.yaw_rad-stage.start.yaw_rad)
+        low, high = sorted((0., stage.delta_yaw_rad))
+        if not low-radians(3) <= turned <= high+radians(3):
+            raise RobotError("转向反向或超出计划转角")
+        return track_rotation(pose, stage.goal), 0.
+    try:
+        return track_drive(pose, stage, progress)
+    except TrackingError as exc:
+        if progress is not None:
+            raise
+        raise RobotError(f"恢复位姿无法跟踪当前行驶段，{exc}") from exc
+
+
+def verify_still(pose, stopped):
+    """仅比较本轮确认停稳之后的两次新读数，防止发车前发生跳变。"""
+    d, a = pose_error(pose, stopped)
+    if d > .025 + 1e-12 or abs(a) > radians(3):
+        raise RobotError(f"停稳后位姿跳变，位置变化 {100*d:.2f} cm，航向变化 {degrees(a):+.2f}°")
+
+
+def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
+              started=None, stopped_pose=None, recover_watchdog=None):
+    changed = monotonic()
+    start = changed if started is None else started
+    progress = None if stopped_pose is not None else 0.
+    anchor = stopped_pose or (stage.start if stage else None)
     last = None
     while True:
         t = monotonic()
         if t-start > 45:
             raise RobotError("阶段超时")
+        before = t
+        source = "guard.health"
         try:
             moving = guard.health()
+            source = "get_map_pose"
             before = monotonic()
             sample = base.get_map_pose()
         except (TransientReadError, MapStreamUnavailable) as exc:
-            if last is None or stage is None:
-                raise
-            # No retry around a velocity write. Keep the original goal and along-track progress.
-            base.stop_base()
-            guard.disarm()
+            elapsed_ms = 1000*(monotonic()-before)
+            try:
+                if last is None or stage is None:
+                    raise
+                if recover_watchdog:
+                    request_zero(base, "feedback")
+                else:
+                    base.stop_base()
+                guard.disarm()
+            finally:
+                if log is not None:
+                    log.setdefault("feedback_errors", []).append({
+                        "stage": index, "t": before-log["start"], "source": source,
+                        "elapsed_ms": elapsed_ms, "error": str(exc)})
             if recover is None or not isinstance(exc, TransientReadError):
                 raise
-            resume_pose = as_goal(last)
-            anchor = recover(base, guard, Checkpoint(index, resume_pose, progress), exc)
+            anchor = recover(base, guard, Checkpoint(index, as_goal(last), progress), exc)
+            progress = None
             changed, last = monotonic(), None
             wait_period(changed)
             continue
@@ -154,21 +236,13 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
             reached = t-start >= 1.
         else:
             if last is None:
-                if resume_pose is None:
+                if progress is not None:
                     verify_start(p, stage.start, stage_index=index if standard_route else None)
                 else:
-                    verify_start(p, resume_pose)
-                    verify_start(p, anchor)
+                    verify_still(p, anchor)
                     if moving:
                         raise RobotError("恢复前底盘未停稳")
-            if stage.kind == "ROTATE":
-                turned = angle(p.yaw_rad-stage.start.yaw_rad)
-                low, high = sorted((0., stage.delta_yaw_rad))
-                if not low-radians(3) <= turned <= high+radians(3):
-                    raise RobotError("转向反向或超出计划转角")
-                cmd = track_rotation(p, stage.goal)
-            else:
-                cmd, progress = track_drive(p, stage, progress)
+            cmd, progress = stage_command(stage, p, progress)
             reached = cmd.reached
             # 两个通道使用同一限速，等比例保留曲率。
             scale = max(1., cmd.v/.05, abs(cmd.w)/.12)
@@ -178,13 +252,21 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
                 anchor, changed = p, t
             if not reached and t-changed > 2.:
                 raise RobotError("连续 2 秒无进展")
-        last = sample
         if log is not None:
             row.update(v=v, w=w, progress_m=progress)
         guard.check()
         sent = monotonic()
         if reached:
-            base.stop_base()
+            if recover_watchdog and last is not None:
+                try:
+                    request_zero(base, "stage_end")
+                except ZeroAckLost as exc:
+                    # 已进入到点停车，只做复核和本阶段验收，不能再次追点。
+                    recover_watchdog(base, guard, Checkpoint(index, p, progress), exc)
+                    row["zero_recovered"] = True
+                    break
+            else:
+                base.stop_base()
         else:
             if v or w:
                 guard.arm(MAX_GAP)
@@ -196,9 +278,21 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
             guard.disarm()
             wait_period(t)
             break
+        # 只有已获写入应答的运动采样可作为下一轮的断点。
+        last = sample
         wait_period(t)
 
-    actual = stationary(base, guard)
+    try:
+        actual = stationary(base, guard)
+    except TransientReadError as exc:
+        if recover_watchdog is None or isinstance(exc, MapStreamUnavailable):
+            raise
+        # 已发零速。只重做停稳复核，不再追点或重发本阶段运动指令。
+        actual = recover_watchdog(base, guard, Checkpoint(index, p, progress, settle_only=True), exc)
+    _finish_stage(log, index, stage, actual, start, sent, standard_route)
+
+
+def _finish_stage(log, index, stage, actual, start, sent, standard_route):
     goal = stage.goal if stage else BaseGoal(*log["origin"])
     d, a = pose_error(actual, goal)
     if log is not None:
@@ -211,27 +305,51 @@ def run_stage(base, guard, log, index, stage, *, standard_route, resume=None, re
 
 
 def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=None,
-                  resume: Checkpoint | None = None, recover=None):
+                  resume: Checkpoint | None = None, recover=None, recover_watchdog=None):
     """先校验起点，再切速度模式。只有零速试验允许空计划。"""
-    origin = stationary(base, guard, reference=resume.pose if resume else None)
+    origin = stationary(base, guard, recovering=bool(resume))
     if log is not None:
         log.setdefault("origin", point(origin))
     plan = plan_for(origin)
     standard_route = len(plan) == len(END_POSITION_TOL_M)
+    if not standard_route or log is None:
+        recover_watchdog = None
     if resume:
         if not 1 <= resume.stage <= len(plan):
             raise RobotError("续跑阶段无效")
-        verify_start(origin, resume.pose)
+        if not resume.settle_only:
+            stage_command(plan[resume.stage-1], origin, None)
     elif plan:
         verify_start(origin, plan[0].start, stage_index=1 if standard_route else None)
     elif log is None or log.get("trial") != "zero":
         raise RobotError("缺少运动阶段")
     sleep(PERIOD)
     with base.velocity_mode():
-        verify_start(stationary(base, guard, reference=resume.pose if resume else None), origin)
+        mode_ready = monotonic()
+        ready = stationary(base, guard, recovering=bool(resume))
+        verify_still(ready, origin)
         for i, stage in enumerate(plan or (None,), 1):
             if resume and i < resume.stage:
                 continue
+            if resume and i == resume.stage and resume.settle_only:
+                # 定位中断后已重新接管并确认停稳，直接验收，不能再次追点。
+                _finish_stage(log, i, stage, ready, mode_ready, mode_ready, standard_route)
+                continue
             sleep(PERIOD)
-            run_stage(base, guard, log, i, stage, standard_route=standard_route,
-                      resume=resume if resume and i == resume.stage else None, recover=recover)
+            started = monotonic()
+            stopped_pose = ready if resume and i == resume.stage else None
+            while True:
+                try:
+                    run_stage(base, guard, log, i, stage, standard_route=standard_route,
+                              recover=recover, started=started, stopped_pose=stopped_pose,
+                              recover_watchdog=recover_watchdog)
+                    break
+                except (VelocityUpdateTimeout, ZeroAckLost) as exc:
+                    # 只从当前阶段已应答的运动断点恢复。非零写入异常和模式切换失败不走此分支。
+                    if not (recover_watchdog and log["samples"]):
+                        raise
+                    last = log["samples"][-1]
+                    if last["stage"] != i or "write_ms" not in last or not (last["v"] or last["w"]):
+                        raise
+                    checkpoint = Checkpoint(i, BaseGoal(*last["pose"]), last["progress_m"])
+                    stopped_pose = recover_watchdog(base, guard, checkpoint, exc)

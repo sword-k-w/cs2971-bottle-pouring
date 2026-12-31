@@ -32,6 +32,8 @@
 
 [PourExecutor](../controller/interfaces.py) 在构造时绑定原会话和 `PourReady`，目标机械臂由 `ready.arm` 确定。下表定义调用语义，底层消息格式由执行层适配。
 
+下表采用通用竖直参考。[X1 视觉往返](live-controller.md#现场往返装配)的内层脉冲使用粗调位起算的 J6 相对转角，返回 0° 表示回到粗调位。外层仍按瓶身实际倾角复核交接。
+
 | 调用 | 请求与反馈 |
 | --- | --- |
 | `get_state()` | 返回当前 `PourState(angle_deg, upright, grip_verified, base_stopped)`。暂停时通过新建的只读 `HoldMonitor` 查询，原执行器已撤权 |

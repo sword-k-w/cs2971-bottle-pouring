@@ -40,10 +40,10 @@ def _pick(devices: Robot, color: Color, *, slot: str) -> HeldBottle:
         raise ValueError("mock_only")
     ctx = action(devices)
     detection = BottleDetection(ctx.capture_seq, color, POSITION_SIDES[slot], (1, 1), None, (1, 1), slot)
-    grip = devices.gripper.close("left", context=ctx)
+    grip = devices.gripper.close(detection.side, context=ctx)
     if grip.status != "SUCCEEDED" or not grip.state or grip.state.contact != "CANDIDATE":
         raise ValueError("mock_pick_failed")
-    return HeldBottle(devices.session_id, color, "left", None, grip.state.opening_rad, detection)
+    return HeldBottle(devices.session_id, color, detection.side, None, grip.state.opening_rad, detection)
 
 
 def _transport(devices: Robot, held: HeldBottle, route: Route, progress: Callable[[str], None]) -> None:
@@ -61,7 +61,7 @@ def _transport(devices: Robot, held: HeldBottle, route: Route, progress: Callabl
 
 
 def _observe(devices: Robot, held: HeldBottle) -> HoldReport:
-    return MockHold(devices).grasp_and_transfer(held.color, StageSession(devices))
+    return MockHold(devices, held.arm).grasp_and_transfer(held.color, StageSession(devices))
 
 
 def _place(devices: Robot, held: HeldBottle) -> None:

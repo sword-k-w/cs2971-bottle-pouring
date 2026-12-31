@@ -94,7 +94,7 @@ class RobotState:
 
 @dataclass(frozen=True)
 class J6Preparation:
-    """Feedback captured at the verified two-arm pose, before visual approach."""
+    """Feedback at handoff. The visual route captures it after J6 alignment."""
 
     observation_id: str
     tilt_deg: float
@@ -135,7 +135,7 @@ class PourReady:
                 raise ValueError("Handoff requires a verified upright hold")
         else:
             # The physical monitor normalizes a verified upright reading to zero.
-            if (r.mode != "live" or self.arm != "left" or not isinstance(self.preparation, J6Preparation)
+            if (r.mode != "live" or not isinstance(self.preparation, J6Preparation)
                     or self.preparation.observation_id != r.observation_id
                     or r.upright is not (self.preparation.tilt_deg == 0.)):
                 raise ValueError("invalid_j6_handoff")

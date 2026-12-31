@@ -10,7 +10,12 @@ from unittest.mock import Mock, patch
 from controller.examples.site_pour import bind_pulses, build_pulses
 from controller.types import PourState, Task, VolumeReading
 from pouring.controller import PourProfile
-from pouring.integration import AdaptivePourConfig, AdaptivePourController, VolumeAngleSearcher
+from pouring.integration import (
+    AdaptivePourConfig,
+    AdaptivePourController,
+    VolumeAngleSearcher,
+)
+from pouring.j6_executor import J6PourExecutor
 from pouring.source_level import FixedStartAnglePlanner
 from pouring_api import J6Result
 
@@ -37,7 +42,7 @@ class J6ExecutorTests(TestCase):
         )
 
     def move(self, target, speed):
-        joints = self.feedback.arms["left"].positions_rad
+        joints = self.feedback.arms[self.ready.arm].positions_rad
         start = degrees(joints[5])
         joints[5] = radians(target)
         future = Future()
@@ -45,36 +50,114 @@ class J6ExecutorTests(TestCase):
         return future
 
     def bind(self):
-        return bind_pulses(self.devices, self.ready, self.result, self.wrist)
+        # Direct callers retain the absolute bottle-tilt API.
+        return J6PourExecutor(self.devices, self.ready, self.result, self.wrist)
 
     def test_site_targets_match_calibrated_forward_kinematics(self):
+        self.check_site_targets("left")
+
+    def test_right_site_pulses_and_return_with_no_left_feedback(self):
+        self.check_site_targets("right")
+
+    def check_site_targets(self, side):
         from grab_and_move.pivot import ArmModel, preview_j6, vector
-        from grab_and_move.pivot_gpt import Reference
-        from grab_and_move.prepare_pour import POUR_POSE_DEG
-        from grab_and_move.test.live_pivot import DEFAULT_CAL, DEFAULT_REFERENCE, calibration
+        from grab_and_move.pivot_control import ApproachResult
+        from grab_and_move.pivot_gpt import Reference, reference_directory
+        from grab_and_move.prepare_pour import pour_targets
+        from grab_and_move.test.live_pivot import DEFAULT_CAL, calibration
 
         common = calibration(DEFAULT_CAL)
-        bottle = Reference.load(DEFAULT_REFERENCE, common).bottle
-        model = ArmModel(vector(common["neutral_origin_m"]["left"]),
-                         vector(common["tcp_offset_m"]["left"]), common["lift_m"], (0., 0.))
-        q = POUR_POSE_DEG["left"]
+        bottle = Reference.load(reference_directory(DEFAULT_CAL.parent, side), common).bottle
+        model = ArmModel(vector(common["neutral_origin_m"][side]),
+                         vector(common["tcp_offset_m"][side]), common["lift_m"], (0., 0.), side)
+        q = pour_targets(side)[side]
         joints = list(map(radians, q))
         pose = model.fk(joints)
-        self.result = NS(joints_deg=q, angle_deg=bottle.angle(pose), pose=pose,
-                         preview=preview_j6(model, bottle, q))
+        plan = build_pulses(Task("red", 40.))
+        lip = preview_j6(model, bottle, q).pour_lip_m
+
+        def approach(height):
+            rim = vector(lip) - [0., 0., height]
+            preview = preview_j6(model, bottle, q, rim)
+            self.assertIsNone(preview.problem)
+            return ApproachResult(pose, bottle.angle(pose), 0, preview, tuple(rim.tolist()), q, bottle)
+
+        aligned = approach(.09)
+        limit = plan.planner.max_angle_deg
+        self.result = aligned.with_j6_sweep(model, limit)
+        self.assertIs(self.result.preview, aligned.preview)
+        self.assertEqual(self.result.preview.pour_tilt_deg, 70.)
+        expected_travel = -21.27 if side == "right" else 21.27
+        self.assertAlmostEqual(self.result.preview.end_j6_deg - q[5], expected_travel, places=2)
+        at_onset = joints[:5] + [radians(self.result.preview.end_j6_deg)]
+        self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 70.)
+        available = abs(self.result.sweep.end_j6_deg - q[5])
+        self.assertAlmostEqual(available, 47.5)
+        self.assertLess(available, limit)
+        self.assertIn("关节超出参考限位", self.result.sweep.obstruction)
         self.ready.bottle.axis_local = bottle.axis_local
-        self.feedback.arms["left"].positions_rad = joints
+        self.ready.arm = side
+        self.feedback.arms = {side: NS(positions_rad=joints)}
+        self.feedback.grippers = {side: NS(opening_rad=.4)}
         self.wrist.ready_deg = q[5]
         self.wrist.return_to_ready.side_effect = lambda speed: self.move(q[5], speed)
         self.hold.side_effect = lambda *_: PourState(bottle.angle(model.fk(joints)), False, True, True)
-        executor = self.bind()
-        plan = build_pulses(Task("red", 40.))
-        for tilt in (plan.probe.angle_deg, plan.planner.max_angle_deg):
-            motion = executor.tilt_to(tilt, 10.)
+        executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
+        for delta in (plan.probe.angle_deg, 43., 44., available):
+            speed = delta / plan.probe.motion_s
+            motion = executor.tilt_to(delta, speed)
             self.assertTrue(motion.success, motion.error)
-            self.assertAlmostEqual(bottle.angle(model.fk(joints)), tilt)
+            self.assertAlmostEqual(motion.state.angle_deg, delta)
+            self.assertAlmostEqual(degrees(joints[5]), q[5] + (-delta if side == "right" else delta))
+            self.assertGreater(bottle.angle(model.fk(joints)), delta)
             self.assertTrue(executor.return_upright().success)
+            self.wrist.return_to_ready.assert_called_with(speed)
             self.assertAlmostEqual(degrees(joints[5]), q[5])
+        motion = executor.tilt_to(available + .5, 19.)
+        self.assertFalse(motion.success)
+        self.assertIn("tilt_outside_j6_sweep", motion.error)
+        self.assertEqual(self.wrist.rotate_j6_to.call_count, 4)
+
+        # The same onset alignment is valid with a higher rim, but the bottle
+        # would intersect it later. Keep the earlier part of the path usable.
+        restricted = approach(.04).with_j6_sweep(model, limit)
+        self.assertIn("净空不足", restricted.sweep.obstruction)
+        executor = bind_pulses(self.devices, self.ready, restricted, self.wrist)
+        blocked_delta = 37.
+        self.assertTrue(executor.tilt_to(blocked_delta - 1., 18.).success)
+        self.assertTrue(executor.return_upright().success)
+        failed = executor.tilt_to(blocked_delta, 18.)
+        self.assertFalse(failed.success)
+        self.assertIn("净空不足", failed.error)
+        self.assertEqual(self.wrist.rotate_j6_to.call_count, 5)
+
+        # A smaller policy budget can stop the sweep before the joint limit.
+        short = aligned.with_j6_sweep(model, 40.)
+        executor = bind_pulses(self.devices, self.ready, short, self.wrist)
+        self.assertFalse(executor.tilt_to(41., 14.).success)
+        self.assertEqual(self.wrist.rotate_j6_to.call_count, 5)
+
+    def test_formal_pulses_continue_past_onset_up_to_policy_limit(self):
+        from grab_and_move.pivot_control import J6Sweep
+
+        task = Task("red", 40.)
+        plan = build_pulses(task)
+        self.result.sweep = J6Sweep(self.wrist.ready_deg + plan.planner.max_angle_deg)
+        executor = plan.bind(self.devices, self.ready, self.result, self.wrist)
+        policy = plan.make_pour(AdaptivePourConfig(), Mock(), setup=Mock()).policy
+        policy.sleep = policy.onset_searcher.sleep = lambda _: None
+        reader = Mock()
+        # Detect onset on the first probe, then increase each formal pulse
+        # until the reading finally changes at 55 degrees.
+        reader.read.side_effect = [VolumeReading("below_range")] + [
+            VolumeReading("ok", ml) for ml in [5.] * 35 + [40.]
+        ]
+        result = policy.run(task, self.ready, executor, reader)
+        self.assertTrue(result.success, result.error)
+        angles = [call.args[0] - self.wrist.ready_deg for call in self.wrist.rotate_j6_to.call_args_list]
+        self.assertEqual(angles, [20, *range(22, 56)])
+        self.assertEqual(self.wrist.return_to_ready.call_count, len(angles))
+        self.devices.stop.assert_not_called()
 
     def test_absolute_tilt_and_single_return_to_nonzero_reference(self):
         executor = self.bind()
@@ -115,6 +198,21 @@ class J6ExecutorTests(TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent_bottle_axis"):
             self.bind()
         self.wrist.rotate_j6_to.assert_not_called()
+
+    def test_trip_pulses_use_live_opening_and_preserve_signal_history(self):
+        from grab_and_move.console_feedback import CarryMonitor
+
+        self.wrist.carry_monitor = CarryMonitor("left")
+        grip = self.feedback.grippers["left"]
+        grip.contact = "UNKNOWN"
+        executor = self.bind()
+        grip.opening_rad = .543
+        self.assertTrue(executor.tilt_to(35., 10.).success)
+        grip.contact = "CANDIDATE"
+        self.assertTrue(executor.return_upright().success)
+        grip.contact = "UNKNOWN"
+        self.assertFalse(executor.tilt_to(35., 10.).success)
+        self.wrist.rotate_j6_to.assert_called_once()
 
     def test_paused_or_changed_hold_blocks_motion(self):
         executor = self.bind()
@@ -168,26 +266,29 @@ class J6ExecutorTests(TestCase):
         self.assertIsNot(first.planner, second.planner)
         self.assertIsInstance(first.bind(self.devices, self.ready, self.result, self.wrist).get_state(), PourState)
 
-    def test_pr58_cycle_uses_absolute_angles_and_returns_to_pretilt(self):
+    def test_site_cycle_uses_relative_angles_and_returns_to_pretilt(self):
         from controller.adapters.approach import volume_pour
         from controller.adapters.vision import J6Hold
 
         task = Task("red", 40.)
         plan = build_pulses(task)
+        preview = self.result.preview
+        preview.pour_tilt_deg = 70.
+        preview.end_j6_deg = self.wrist.ready_deg + (preview.pour_tilt_deg - self.result.angle_deg)
         monitor = J6Hold(self.devices, self.ready)
         reader = Mock()
         reader.read.side_effect = [VolumeReading("ok", v) for v in (0., 2., 2., 40.)]
         policy = volume_pour(
-            AdaptivePourConfig(), lambda _: None,
+            plan.policy, lambda _: None,
             prepare=lambda devices, ready: plan.bind(devices, ready, self.result, self.wrist),
             planner=plan.planner, probe=plan.probe, search=plan.search, sleep_fn=lambda _: None,
         )
-        with patch.object(monitor, "verify_start"), patch(
+        with patch(
             "controller.adapters.vision.physical_hold", return_value=PourState(20., False, True, True)
         ):
             result = policy.run(task, self.ready, monitor, reader)
             self.assertTrue(result.success, result.error)
             self.assertEqual(monitor.get_state().angle_deg, 20.)
         self.assertEqual(self.wrist.return_to_ready.call_count, 2)
-        for call, expected in zip(self.wrist.rotate_j6_to.call_args_list, (18., 20.), strict=True):
+        for call, expected in zip(self.wrist.rotate_j6_to.call_args_list, (30., 32.), strict=True):
             self.assertAlmostEqual(call.args[0], expected)

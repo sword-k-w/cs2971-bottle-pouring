@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from time import sleep
 from typing import TYPE_CHECKING
 
+from grab_and_move.console_feedback import CarryMonitor
 from pouring.arm_executor import ArmRobotPourExecutor
 from pouring.controller import PourProfile
 from pouring.integration import (
     AdaptivePourConfig,
     AdaptivePourController,
     VolumeAngleSearchConfig,
-    VolumeAngleSearcher,
 )
 from pouring.source_level import FixedStartAnglePlanner
+from pouring.volume_policy import VolumePlan
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
 
@@ -24,7 +25,7 @@ from ..types import MotionResult, PourReady, PourResult, PourState, Task
 from ..validation import validate_binding, validate_hold
 from .console import RuntimeJ6Adapter
 from .stage import StageSession
-from .vision import J6Hold
+from .vision import AlignedPreparation, J6Hold, J6Reference
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
@@ -35,21 +36,26 @@ class J6Setup:
     approach: Callable[[ArmRobot, PourReady], ApproachResult]
     bind: Callable[[ArmRobot, PourReady, ApproachResult, J6Controller], PourExecutor]
     verified_warnings: frozenset[str] = frozenset()
+    carry: CarryMonitor | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.approach) or not callable(self.bind):
             raise TypeError("Missing J6 approach or executor binding")
 
-    def __call__(self, devices: ArmRobot, ready: PourReady) -> PourExecutor:
+    def __call__(self, devices: ArmRobot, ready: PourReady, *,
+                 resume: bool = False) -> PourExecutor:
         validate_binding(StageSession(devices), ready, "pour")
-        if ready.arm != "left" or devices.mode != "live":
-            raise ValueError("expected_live_left_hold")
-        result = self.approach(devices, ready)
+        if devices.mode != "live":
+            raise ValueError("expected_live_hold")
+        if not resume and isinstance(ready.preparation, AlignedPreparation):
+            result = ready.preparation.approach
+        else:
+            result = self.approach(devices, ready)
         validate_binding(StageSession(devices), ready, "pour")
         if result is None or result.preview.problem:
             raise ValueError("invalid_j6_approach")
         wrist = J6Controller(RuntimeJ6Adapter(devices), arm=ready.arm, approach=result,
-                             verified_warnings=self.verified_warnings)
+                             verified_warnings=self.verified_warnings, carry=self.carry)
         return self.bind(devices, ready, result, wrist)
 
 
@@ -64,6 +70,7 @@ class _Cycle:
     outer: ArmRobotPourExecutor | J6Hold
     prepare: Prepare
     progress: Progress
+    resuming: bool = False
     prepared: PourExecutor | None = None
 
     @property
@@ -72,22 +79,30 @@ class _Cycle:
 
     def get_state(self) -> PourState:
         if self.prepared is None:
+            if isinstance(self.outer, J6Hold):
+                return self.outer.relative_state()
             return self.outer.get_state()
         return self.prepared.get_state()
 
     def bind(self) -> PourExecutor:
         if self.prepared is None:
-            if isinstance(self.outer, J6Hold):
-                self.outer.verify_start()
+            # The initial handoff has just been measured by TaskController.
+            # After a reread, check again before granting a new approach.
+            if self.resuming or not isinstance(self.outer, J6Hold):
+                validate_hold(self.get_state())
+            aligned = (isinstance(self.prepare, J6Setup) and not self.resuming
+                       and isinstance(self.ready.preparation, AlignedPreparation))
+            if isinstance(self.prepare, J6Setup):
+                self.progress("bind_j6" if aligned else "approach")
+                bound = self.prepare(self.outer.devices, self.ready, resume=self.resuming)
             else:
-                validate_hold(self.outer.get_state())
-            self.progress("approach")
-            bound = self.prepare(self.outer.devices, self.ready)
+                self.progress("approach")
+                bound = self.prepare(self.outer.devices, self.ready)
             validate_binding(StageSession(self.outer.devices), self.ready, "pour")
             if bound.ready != self.ready:
                 raise ValueError("invalid_prepared_handoff")
             validate_hold(bound.get_state())
-            if isinstance(self.outer, J6Hold):
+            if isinstance(self.outer, J6Hold) and not aligned:
                 self.outer.capture_reference()
             self.prepared = bound
             self.progress("approach_verified")
@@ -113,6 +128,7 @@ class ApproachPour:
     policy: AdaptivePourController
     prepare: Prepare
     progress: Progress
+    reference: J6Reference = field(default_factory=J6Reference)
 
     def __post_init__(self) -> None:
         if not callable(self.prepare) or not callable(self.progress):
@@ -131,7 +147,7 @@ class ApproachPour:
         if (not isinstance(executor, (ArmRobotPourExecutor, J6Hold)) or executor.ready != ready
                 or isinstance(executor, J6Hold) != (ready.preparation is not None)):
             raise ValueError("invalid_hold_monitor")
-        cycle = _Cycle(executor, self.prepare, self.progress)
+        cycle = _Cycle(executor, self.prepare, self.progress, resuming=previous is not None)
         if previous is None:
             # A pre-tilted handoff is not the policy's zero. Establish the
             # actual pulse reference before the searcher checks its baseline.
@@ -155,17 +171,6 @@ def volume_pour(config: AdaptivePourConfig, progress: Progress, *, prepare: Prep
     """Use one fresh planner per task for both onset search and formal pulses."""
     if planner.max_angle_deg > config.max_angle_deg:
         raise ValueError("probe_limit_exceeds_pour_limit")
-    searcher = VolumeAngleSearcher(
-        # Same fixed-start planner as pouring.live_cli. The searcher currently
-        # annotates only SourceLevelAnglePlanner despite using their shared API.
-        planner,  # type: ignore[arg-type]
-        probe, replace(search, max_attempts=min(search.max_attempts, config.max_attempts)),
-        sleep_fn=sleep_fn, progress=progress,
-    )
-    profiles = {level: replace(profile, motion_s=probe.motion_s) for level, profile in config.profiles.items()}
-    policy = AdaptivePourController(
-        replace(config, profiles=planner.formal_profiles(profiles),
-                max_angle_deg=planner.max_angle_deg),
-        onset_searcher=searcher, progress=progress, sleep_fn=sleep_fn,
-    )
+    search = replace(search, max_attempts=min(search.max_attempts, config.max_attempts))
+    policy = VolumePlan(planner, probe, search, config).build(progress, sleep_fn=sleep_fn)
     return ApproachPour(policy, prepare, progress)

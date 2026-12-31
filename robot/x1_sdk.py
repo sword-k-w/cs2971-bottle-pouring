@@ -8,8 +8,9 @@ authorization** and never imports grpc or x2robot until a connection is built.
 
 Mapping summary (see each method):
 - connect    -> grpc channel + read-only stubs + x2robot.connect + model check
-- read_state -> RobotStatusStub.get_robot_status, StateStub.get_all_joint_states,
-                head/lift/chassis getters, converted to the archive round format
+- read_state -> RobotStatusStub.get_robot_status plus the requested device
+                getters (joints, lift, head, odom), converted to the archive
+                round format
 - read_frame -> HeadCameraStub / arm camera stubs + JPEG/depth decode
 - acquire    -> onboard console lease (HTTP) + work mode + joint-position mode
 - heartbeat  -> console control/heartbeat with the lease token
@@ -29,15 +30,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
-from http.client import HTTPConnection
+from collections.abc import Callable, Collection, Mapping
+from http.client import HTTPConnection, HTTPException, HTTPResponse
 from math import isfinite, radians
+from socket import socket
 from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any, Literal
 
 from ._checks import finite, text
-from .errors import ConsoleJointConflict, RobotError, RobotTimeout
+from .errors import ConsoleJointConflict, ConsoleReadError, RobotError, RobotTimeout
 from .feedback import SensorFrame
 from .results import Device
 from .types import Vector3
@@ -55,6 +57,38 @@ _STATUS_POLL_S = 1.0
 # read is in flight (seen on the real robot). Retry the POST briefly.
 _ACQUIRE_TRIES = 3
 _ACQUIRE_RETRY_S = 1.0
+# Optional read_state sources beyond the always-required robot status report.
+_STATE_DEVICES = {
+    "joints": ("state", "get_all_joint_states"),
+    "lift": ("lift", "get_lift_position"),
+    "head": ("head", "get_pose"),
+    "odom": ("chassis", "get_odometry"),
+}
+
+
+def _read_error_category(response: HTTPResponse, sock: socket | None) -> str:
+    # This one-shot connection closes immediately. Never wait for an error body
+    # during a drive or copy arbitrary server text into the task log.
+    if sock is None:
+        return "unknown"
+    try:
+        sock.setblocking(False)
+        data = (response.read1(2048) or b"").lower()
+    except (HTTPException, OSError, ValueError):
+        return "unknown"
+    for marker, category in (
+        (b"previous read still pending", "read_pending"),
+        (b"deadline_exceeded", "deadline_exceeded"),
+        (b"deadline exceeded", "deadline_exceeded"),
+        (b"resource_exhausted", "resource_exhausted"),
+        (b"connection refused", "connection_refused"),
+        (b"unavailable", "unavailable"),
+        (b"timed out", "timeout"),
+        (b"timeout", "timeout"),
+    ):
+        if marker in data:
+            return category
+    return "unknown"
 
 
 def _as_json(msg: Any) -> dict[str, Any]:
@@ -93,6 +127,7 @@ class X1SdkConnection:
         self._stop_lock = Lock()
         self._stop_requested = Event()
         self._stop_sent = False
+        self.last_status_read: tuple[float, float | None] | None = None
 
     # -- session -----------------------------------------------------------
 
@@ -150,28 +185,57 @@ class X1SdkConnection:
 
     # -- feedback ----------------------------------------------------------
 
-    def read_state(self, timeout_s: float) -> Mapping[str, Mapping]:
+    def _reading(self, getter: Any, timeout_s: float) -> dict[str, Any]:
+        started = self._clock()
+        msg = getter(timeout=timeout_s)
+        received = self._clock()
+        return {"start": started, "received": received,
+                "ms": round((received - started) * 1000, 2), "msg": _as_json(msg)}
+
+    def read_lift_pair(self, timeout_s: float) -> dict[str, dict[str, Any]]:
+        """Read the two lift sources back to back under one remaining I/O budget."""
+        if not self._stubs:
+            raise RobotError("not_connected")
+        end = self._clock() + timeout_s
+        joints = self._reading(self._stubs["state"].get_all_joint_states, timeout_s)
+        remaining = end - self._clock()
+        if remaining <= 0:
+            raise RobotTimeout("lift_pair_timeout")
+        lift = self._reading(self._stubs["lift"].get_lift_position, remaining)
+        if self._clock() >= end:
+            raise RobotTimeout("lift_pair_timeout")
+        return {"joints": joints, "lift": lift}
+
+    def read_state(self, timeout_s: float,
+                   devices: Collection[str] | None = None) -> Mapping[str, Mapping]:
         sdk, _ = self._load_modules()
         stubs = self._stubs
         if not stubs:
             raise RobotError("not_connected")
-
-        def call(name: str, getter: Any, args: tuple = ()) -> dict[str, Any]:
-            started = self._clock()
-            msg = getter(*args, timeout=timeout_s)
-            return {"start": started, "received": self._clock(),
-                    "ms": round((self._clock() - started) * 1000, 2), "msg": _as_json(msg)}
-
-        status = json.loads(stubs["status"].get_robot_status(
-            sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s).json)
-        return {
+        if devices is None:
+            devices = tuple(_STATE_DEVICES)
+        unknown = set(devices) - set(_STATE_DEVICES) - {"start"}
+        if unknown:
+            raise RobotError(f"unknown_state_devices:{','.join(sorted(unknown))}")
+        started = self._clock()
+        self.last_status_read = (started, None)
+        try:
+            reply = stubs["status"].get_robot_status(sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s)
+        finally:
+            self.last_status_read = (started, self._clock())
+        status = json.loads(reply.json)
+        # The robot status report is always required; the caller selects the
+        # remaining devices so chassis-only rounds stay light.
+        round_data: dict[str, Mapping] = {
             "start": {"start": self._clock(), "received": self._clock(), "ms": 0.0,
                       "msg": status},
-            "joints": call("joints", stubs["state"].get_all_joint_states),
-            "head": call("head", stubs["head"].get_pose),
-            "lift": call("lift", stubs["lift"].get_lift_position),
-            "odom": call("odom", stubs["chassis"].get_odometry),
         }
+        for name in devices:
+            if name == "start":
+                continue  # always read above; listing it only marks it fresh
+            stub_key, method = _STATE_DEVICES[name]
+            round_data[name] = self._reading(getattr(stubs[stub_key], method), timeout_s)
+        return round_data
 
     def read_frame(self, source: str, timeout_s: float) -> SensorFrame:
         stubs = self._stubs
@@ -238,12 +302,19 @@ class X1SdkConnection:
                 break
             self._sleep(_STATUS_POLL_S)
             status = self._console("status", "GET")
-        if (status.get("connected") is not True or status.get("owned") is not False
-                or status.get("estopped") is not False or status.get("fault")
-                or status.get("recovery_only")
-                or (status.get("drive") or {}).get("active")
-                or (status.get("job") or {}).get("state") in ("pending", "running")):
-            raise RobotError("console_unavailable")
+        blocked = []
+        for field, required in (("connected", True), ("owned", False), ("estopped", False)):
+            if status.get(field) is not required:
+                value = status.get(field)
+                blocked.append(f"{field}={value if type(value) is bool else 'unknown'}")
+        blocked.extend(key for key in ("fault", "recovery_only") if status.get(key))
+        if (status.get("drive") or {}).get("active"):
+            blocked.append("drive.active")
+        job = (status.get("job") or {}).get("state")
+        if job in ("pending", "running"):
+            blocked.append(f"job={job}")
+        if blocked:
+            raise RobotError("console_unavailable " + ", ".join(blocked))
         result: dict[str, Any] = {}
         for attempt in range(_ACQUIRE_TRIES):
             try:
@@ -256,8 +327,10 @@ class X1SdkConnection:
         token = result.get("token")
         if not token or not isinstance(token, str):
             raise RobotError("console_lease_denied")
-        sdk, _ = self._load_modules()
         try:
+            if result.get("recovery_only"):
+                raise RobotError("console_recovery_only")
+            sdk, _ = self._load_modules()
             mode = self._stubs["system"].set_work_mode(
                 sdk.RobotModeParam(mode=sdk.RobotWorkMode.SDK), timeout=timeout_s)
             self._check(mode, "work_mode_switch")
@@ -275,6 +348,46 @@ class X1SdkConnection:
             self._token = token
             self._stop_requested = Event()
             self._stop_sent = False
+
+    def acquire_route(self, timeout_s: float) -> None:
+        """Reclaim only the console after a stationary handoff. Never repeat a POST."""
+        if self._token is not None or self._stop_requested.is_set():
+            raise RobotError("invalid_route_acquisition")
+        result = self._console("control/acquire", "POST", timeout_s=timeout_s)
+        token = result.get("token")
+        if not isinstance(token, str) or not token:
+            raise RobotError("console_lease_denied")
+        self._token = token
+        if result.get("recovery_only") or self._stop_requested.is_set():
+            raise RobotError("route_lease_unavailable")
+
+    def release_route(self, timeout_s: float) -> None:
+        token = self._console_token()
+        try:
+            self._console("control/release", "POST", token, timeout_s=timeout_s)
+        finally:
+            # A lost acknowledgement must not trigger a duplicate release during teardown.
+            self._token = None
+
+    def route_request(self, path: str, body: dict | None, timeout_s: float) -> dict:
+        """No arbitrary RPC, direct driving, work-mode changes or access to lease tokens."""
+        key = body.get("key") if path == "rpc" and body else None
+        if path in ("status", "status?page=arms", "status?page=lift-head") and body is None:
+            pass
+        elif key in ("RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"):
+            if body != {"key": key, "data": {}}:
+                raise RobotError("invalid_route_query")
+        elif key == "Navigation/StartLocalization" and body is not None:
+            self._console_token()
+            data = body.get("data", {})
+            if not data.get("map_name") or data.get("use_init_pose") is not False or len(data) != 2:
+                raise RobotError("invalid_localization_request")
+        elif path in ("control/heartbeat", "stop") and body == {}:
+            self._console_token()
+        else:
+            raise RobotError("unsupported_route_request")
+        return self._console(path, "GET" if body is None else "POST", self._token,
+                             body=body, timeout_s=timeout_s)
 
     def heartbeat(self, timeout_s: float) -> None:
         self._console("control/heartbeat", "POST", self._token)
@@ -355,9 +468,11 @@ class X1SdkConnection:
     def chassis_status(self, timeout_s: float) -> dict[str, Any]:
         return self._console("status?page=chassis", "GET", self._console_token(), timeout_s=timeout_s)
 
-    def left_joint_states(self, timeout_s: float) -> Any:
+    def arm_joint_states(self, side: str, timeout_s: float) -> Any:
         self._console_token()
-        return self._stubs["left_arm"].get_joint_states(timeout=timeout_s)
+        if side not in ("left", "right"):
+            raise RobotError("invalid_pose_side")
+        return self._stubs[side+"_arm"].get_joint_states(timeout=timeout_s)
 
     def camera_reply(self, method: str, timeout_s: float) -> dict[str, Any]:
         if method not in ("HeadCamera/GetRGBImage", "HeadCamera/GetDepthImage",
@@ -520,11 +635,18 @@ class X1SdkConnection:
             payload = json.dumps(body).encode() if body is not None else \
                 (b"{}" if method == "POST" else None)
             connection.request(method, "/api/" + path, body=payload, headers=headers)
+            sock = connection.sock  # getresponse may detach a Connection: close socket.
             response = connection.getresponse()
             if path == "joints" and response.status == 409:
                 raise ConsoleJointConflict("console_joints_conflict")
             pose_request = path in ("joints", "lift", "pose", "gripper", "status?page=arms",
                                     "status?page=lift-head", "status?page=chassis")
+            if response.status in (502, 503, 504) and (
+                (method == "GET" and path.startswith("status")) or
+                (path == "rpc" and body and body.get("key") in (
+                    "RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"))
+            ):
+                raise ConsoleReadError(path, response.status, _read_error_category(response, sock))
             if response.status != 200 and not (pose_request and 200 <= response.status < 300):
                 raise RobotError(f"console_{path.replace('/', '_')}_failed")
             result = json.loads(response.read())

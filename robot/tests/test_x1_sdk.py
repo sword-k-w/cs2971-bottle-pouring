@@ -7,9 +7,9 @@ how failures surface. Real behavior stays a real-machine verification item.
 import dataclasses
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from robot.errors import RobotError
+from robot.errors import ConsoleReadError, RobotError, RobotTimeout, TransientReadError
 from robot.x1_sdk import _STATUS_POLL_TRIES, X1SdkConnection
 
 
@@ -196,6 +196,107 @@ class SdkConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(RobotError, "unexpected_model"):
             self.connection.connect(5.0)
 
+    def test_lift_pair_shares_one_timeout_between_both_getters(self) -> None:
+        state, lift = Mock(), Mock()
+        self.connection._stubs = {"state": state, "lift": lift}
+        clock = Mock(return_value=100.)
+        self.connection._clock = clock
+
+        def read_joints(timeout):
+            clock.return_value += .25
+            return FakeJointStates()
+
+        state.get_all_joint_states.side_effect = read_joints
+        lift.get_lift_position.return_value = FakeLiftPosition()
+        pair = self.connection.read_lift_pair(.5)
+        self.assertEqual(set(pair), {"joints", "lift"})
+        self.assertEqual(pair["joints"]["ms"], 250.)
+        lift.get_lift_position.assert_called_once_with(timeout=.25)
+        with self.assertRaisesRegex(RobotTimeout, "lift_pair_timeout"):
+            self.connection.read_lift_pair(.2)
+        lift.get_lift_position.assert_called_once()
+
+    def _archive_stubs(self):
+        stubs = {}
+        for tag in ("RobotStatusStub", "StateStub", "LiftControllerStub",
+                    "HeadControllerStub", "ChassisControllerStub"):
+            stubs[tag] = getattr(self.sdk, tag)(None)
+        status = stubs["RobotStatusStub"]
+        status.reply("get_robot_status", status_reply())
+        stubs["StateStub"].reply("get_all_joint_states", FakeJointStates())
+        stubs["HeadControllerStub"].reply("get_pose", FakeHeadPoseMsg())
+        stubs["LiftControllerStub"].reply("get_lift_position", FakeLiftPosition())
+        stubs["ChassisControllerStub"].reply("get_odometry", FakeOdom())
+        self.connection._stubs = {
+            "status": status, "state": stubs["StateStub"],
+            "lift": stubs["LiftControllerStub"], "head": stubs["HeadControllerStub"],
+            "chassis": stubs["ChassisControllerStub"],
+        }
+        return stubs
+
+    def test_read_state_accepts_start_and_reads_only_requested_devices(self):
+        stubs = self._archive_stubs()
+        round_data = self.connection.read_state(3.0, devices=("start", "odom"))
+        self.assertEqual(set(round_data), {"start", "odom"})
+        self.assertFalse(round_data["start"]["msg"]["safety"]["emergency_stop_active"])
+        for tag in ("StateStub", "LiftControllerStub", "HeadControllerStub"):
+            self.assertEqual([c[1] for c in self.sdk.stub_calls[tag]], [])
+        self.assertEqual([c[1] for c in self.sdk.stub_calls["ChassisControllerStub"]],
+                         ["get_odometry"])
+        self.assertIn("get_robot_status", [c[1] for c in self.sdk.stub_calls["RobotStatusStub"]])
+
+    def test_sdk_status_window_closes_even_on_error(self):
+        self._archive_stubs()
+        self.assertIsNone(self.connection.last_status_read)
+
+        def fail(*args, **kwargs):
+            self.assertEqual(self.connection.last_status_read, (100., None))
+            self.connection._clock = lambda: 100.05
+            raise TimeoutError
+
+        self.connection._stubs["status"].get_robot_status = fail
+        with self.assertRaises(TimeoutError):
+            self.connection.read_state(.2, ("start", "odom"))
+        self.assertEqual(self.connection.last_status_read, (100., 100.05))
+
+    def test_console_error_body_is_nonblocking_bounded_and_never_echoed(self):
+        for data, category in (
+            (b'{"error":"previous read still pending; no duplicate sent","token":"secret"}', "read_pending"),
+            (b"DEADLINE_EXCEEDED secret", "deadline_exceeded"),
+            (b"<html>secret</html>", "unknown"),
+            (BlockingIOError(), "unknown"),
+        ):
+            with self.subTest(category=category), patch("robot.x1_sdk.HTTPConnection") as http:
+                conn = http.return_value
+                response = conn.getresponse.return_value
+                response.status = 502
+                response.read1.side_effect = [data]
+                with self.assertRaises(TransientReadError) as caught:
+                    self.connection.route_request("rpc", {"key": "RobotStatus/GetRobotStatus", "data": {}}, .14)
+                exc = caught.exception
+                self.assertIsInstance(exc, ConsoleReadError)
+                self.assertEqual((exc.status, exc.category), (502, category))
+                self.assertNotIn("secret", str(exc))
+                conn.sock.setblocking.assert_called_once_with(False)
+                response.read1.assert_called_once_with(2048)
+                response.read.assert_not_called()
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
+    def test_console_command_502_is_not_a_retryable_read(self):
+        with patch("robot.x1_sdk.HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.status = 502
+            with self.assertRaisesRegex(RobotError, "console_stop_failed") as caught:
+                self.connection._console("stop", "POST")
+            self.assertNotIsInstance(caught.exception, TransientReadError)
+            response.read1.assert_not_called()
+
+    def test_read_state_rejects_unknown_devices(self):
+        self._archive_stubs()
+        with self.assertRaisesRegex(RobotError, "unknown_state_devices:lift_extra"):
+            self.connection.read_state(3.0, devices=("start", "odom", "lift_extra"))
+
     def test_read_state_maps_the_archive_round(self) -> None:
         sdk = self.sdk
         stubs = {}
@@ -314,7 +415,7 @@ class SdkConnectionTests(unittest.TestCase):
             return {"connected": False, "owned": False, "estopped": True, "fault": None}
 
         self.connection._console_client = fake_console
-        with self.assertRaisesRegex(RobotError, "console_unavailable"):
+        with self.assertRaisesRegex(RobotError, "console_unavailable connected=False, estopped=True"):
             self.connection.acquire(5.0)
         self.assertEqual(console, ["status"] * (1 + _STATUS_POLL_TRIES))
 

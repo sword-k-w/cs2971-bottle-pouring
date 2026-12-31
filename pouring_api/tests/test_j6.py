@@ -199,7 +199,7 @@ class WristTests(ConsoleCase):
         self.assertAlmostEqual(result.actual_deg, 24.)
 
     def test_approach_uses_measured_baseline_and_limits_preview_segment(self):
-        approach = SimpleNamespace(joints_deg=self.start, preview=SimpleNamespace(
+        approach = SimpleNamespace(pose=SimpleNamespace(frame="left_zero"), joints_deg=self.start, preview=SimpleNamespace(
             problem=None, start_j6_deg=32., end_j6_deg=39.))
         self.positions["left"][5] = radians(32.1)
         wrist = J6Controller("offline", approach=approach)
@@ -212,6 +212,24 @@ class WristTests(ConsoleCase):
         self.positions["left"][0] += .1
         with self.assertRaisesRegex(RobotError, "J1"):
             J6Controller("offline", approach=approach)
+
+    def test_checked_sweep_can_continue_past_the_onset_prediction(self):
+        approach = SimpleNamespace(
+            pose=SimpleNamespace(frame="left_zero"), joints_deg=self.start,
+            preview=SimpleNamespace(problem=None, start_j6_deg=32., end_j6_deg=75.),
+            sweep=SimpleNamespace(end_j6_deg=87.),
+        )
+        wrist = J6Controller("offline", approach=approach)
+        for target in (31., 87.5):
+            with self.assertRaises(ValueError):
+                wrist.rotate_j6_to(target, 18.)
+        self.assertFalse(self.posts)
+        self.assertAlmostEqual(wrist.rotate_j6_to(87., 18.).result(timeout=2).actual_deg, 87.)
+        self.assertAlmostEqual(wrist.return_to_ready(18.).result(timeout=2).actual_deg, 32.)
+        for end in (100., 30., float("nan")):
+            approach.sweep.end_j6_deg = end
+            with self.assertRaises(RobotError):
+                J6Controller("offline", approach=approach)
 
     def test_validation(self):
         wrist = J6Controller("offline")
@@ -237,6 +255,23 @@ class WristTests(ConsoleCase):
         self.assertAlmostEqual(wrist.rotate_j6(2, 5).result(timeout=2).actual_deg, 34)
         self.assertEqual(len(self.jobs), 1)
         self.assertNotIn("/api/stop", self.posts)
+
+    def test_trip_wrist_allows_drift_but_rejects_lost_signal_or_open_gripper(self):
+        from grab_and_move.console_feedback import CarryMonitor
+
+        carry = CarryMonitor("left")
+        wrist = J6Controller("offline", carry=carry)
+        self.grip = .41
+        wrist.rotate_j6(2, 5).result(timeout=2)
+        self.contact = True
+        wrist.return_to_ready(5).result(timeout=2)
+        self.contact = None
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"):
+            wrist.rotate_j6(2, 5).result(timeout=2)
+        self.assertEqual(len(self.jobs), 2)
+        self.grip = 1.526
+        with self.assertRaisesRegex(RobotError, "夹持未确认"):
+            J6Controller("offline", carry=CarryMonitor("left"))
 
     def test_drift_or_grip_loss_prevents_dispatch(self):
         wrist = J6Controller("offline")

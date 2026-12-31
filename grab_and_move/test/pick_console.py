@@ -12,11 +12,10 @@ from uuid import uuid4
 from grab_and_move.console_feedback import (HOLD_MIN_RAD, RETRY_DELAYS, SITE_WARNINGS, TelemetryUnavailable,
                                             finite_number, fresh_stamp, healthy, holding_opening)
 from grab_and_move.pick import (MAX_OBSERVATION_RETRIES, LiftGripLost, ModeReadConflict, ObservationChanged,
-                                PosePlanRejected, _check_target, check_receive_gap)
+                                PosePlanRejected, _check_target)
 from grab_and_move.pick_confirmation import Checkpoint, ConfirmationPolicy, HumanConfirmation, confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, EndPose, ImageSet, RejectedPlan, Snapshot
 from grab_and_move.pick_motion import pose_error
-from grab_and_move.place import RightHandoffEmpty
 from grab_and_move.prepare_pour import joint_degrees
 from grab_and_move.pour_console import ConsoleHTTPError, PourConsole
 from robot.errors import RobotError, RobotTimeout, TransientReadError
@@ -344,13 +343,11 @@ def unchanged_base_and_head(a, b):
         "观测后底盘或头部发生变化")
 
 
-def unchanged(a, b, cal, *, warnings=frozenset(), held=(), receiving=False):
+def unchanged(a, b, cal, *, warnings=frozenset(), held=()):
     for status in (a, b):
         stationary(status, cal, warnings=warnings)
     unchanged_base_and_head(a, b)
     for arm in SIDES:
-        if receiving and arm == "right":
-            continue
         d, angle = pose_error(*(endpoint(s, arm).pinch(cal["tcp_offset_m"][arm]) for s in (a, b)))
         # 已持瓶侧由 _check_held 检查实际开度，空爪仍须保持原开度。
         delta = abs(opening(b, arm)-opening(a, arm)) if arm not in held else None
@@ -369,32 +366,34 @@ def in_grip_range(status, cal, arm, pos):
 
 def check_resume(status, saved, cal):
     """持瓶平移还可从已核实的场景预检模式冲突恢复，松爪仍要求下降成功。"""
+    side = POSITION_SIDES[cal["position"]] if "position" in cal else "left"
+    require(saved.get("position") == cal.get("position"), "原瓶位与恢复记录不符")
     job = status.get("job") or {}
     require(saved["action"] in ("carry", "release", "regrasp") and saved["calibration_id"] == cal["id"]
-            and job.get("id") and job["id"] == saved["job"]["id"] and job.get("kind") == "pose-left",
+            and job.get("id") and job["id"] == saved["job"]["id"] and job.get("kind") == "pose-"+side,
             "控制台最后任务或标定已改变，取消恢复")
     r = status["readings"]
     held = r["health"]["execution"].get("is_holding_object")
     if saved["action"] == "carry":
         require(saved.get("is_final_step") is False, "未确认仍需水平移瓶，取消恢复")
     if saved["action"] != "regrasp":
-        if saved["action"] == "carry" and mode_read_conflict(saved["job"], "left"):
-            require(saved.get("position") in ("left_near", "left_far")
-                    and saved["position"] == cal.get("position"), "缺少匹配的左侧原瓶位，取消恢复")
-            check_mode_recovery(status, saved["job"], "left")
+        if saved["action"] == "carry" and mode_read_conflict(saved["job"], side):
+            require(saved.get("position") in POSITION_SIDES
+                    and saved["position"] == cal.get("position"), "缺少匹配的原瓶位，取消恢复")
+            check_mode_recovery(status, saved["job"], side)
         else:
             for record in (job, saved["job"]):
-                require(record.get("kind") == "pose-left" and record.get("state") == "succeeded"
+                require(record.get("kind") == "pose-"+side and record.get("state") == "succeeded"
                         and record.get("progress") == 1. and not record.get("error"),
-                        "未确认左臂移动任务完成，取消持瓶恢复")
-        require(held is not False and holding_opening(opening(status, "left"), "left", status)
-                and holding_opening(saved["grips"]["left"], "left", status),
-                "左爪持瓶反馈异常，取消持瓶恢复")
+                        "未确认操作臂移动任务完成，取消持瓶恢复")
+        require(held is not False and holding_opening(opening(status, side), side, status)
+                and holding_opening(saved["grips"][side], side, status),
+                "操作爪持瓶反馈异常，取消持瓶恢复")
     else:
         require(rejected_before_motion(job) and job["error"] == saved["job"]["error"],
                 "控制台最后一次失败任务已改变，取消恢复")
-        require(held is not True and abs(opening(status, "left") - grip_limits(status, "left")[1]) <= .04,
-                "恢复前须确认双爪空载且左爪已张开")
+        require(held is not True and abs(opening(status, side) - grip_limits(status, side)[1]) <= .04,
+                "恢复前须确认双爪空载且操作爪已张开")
     base = r["odom"]["pose"]["pose"]
     def vector(p, key, axes):
         return tuple(p[key][axis] for axis in axes)
@@ -411,14 +410,14 @@ def check_resume(status, saved, cal):
         d, angle = pose_error(endpoint(status, arm).pinch(offset), ref.pinch(offset))
         require(ref.frame == arm+"_zero" and d <= .005 and angle <= 1.
                 and dist(r[arm+"_joints"]["position"], saved["joints"][arm]) <= .05
-                and ((arm == "left" and saved["action"] != "regrasp")
+                and ((arm == side and saved["action"] != "regrasp")
                      or abs(opening(status, arm)-saved["grips"][arm]) <= .04),
                 f"{arm} 臂或夹爪与恢复记录不符")
     if saved["action"] != "regrasp":
         return None
     target = pose(saved["rejected_target"])
-    require(target.frame == "left_zero", "被拒目标坐标系错误")
-    return RejectedPlan(None, pose(saved["arms"]["left"]), target, job["error"])
+    require(target.frame == side+"_zero", "被拒目标坐标系错误")
+    return RejectedPlan(None, pose(saved["arms"][side]), target, job["error"])
 
 
 class LivePick:
@@ -443,8 +442,6 @@ class LivePick:
         self.mode_retry = None
         self.reobserve = None
         self.held = {}
-        self.receiving = False
-        self.right_after_handoff = None
         self.lift_arm = None
         self.retry_empty_arm = None
         self.failure = None
@@ -452,7 +449,7 @@ class LivePick:
 
     def _unchanged(self, before, after):
         unchanged(before, after, self.cal, warnings=self.warnings,
-                  held=self.held, receiving=self.receiving)
+                  held=self.held)
 
     def _check_reobserve(self, anchor, status):
         self._active()
@@ -475,7 +472,7 @@ class LivePick:
             return True
         if point.arm not in SIDES or point.word not in (
                 "open", "move", "close", "close_empty", "held", "release", "retry",
-                "place_start", "handoff", "handoff_retry", "joint_home", "placed"):
+                "place_start", "joint_home", "placed"):
             return False
         self._active()
         anchor = None
@@ -527,8 +524,12 @@ class LivePick:
             images, color=color, checkpoint=point.word, requirement=point.prompt,
             arm=point.arm, target=point.target, poses={a: endpoint(status, a) for a in SIDES},
             openings={a: opening(status, a) for a in SIDES}, calibration=self.cal)
-        if approved is not True or monotonic() - captured >= OBSERVATION_TTL_S:
+        if approved is not True:
             return False
+        age = monotonic() - captured
+        if age >= OBSERVATION_TTL_S:
+            raise RobotError(f"现场中止，未通过确认 {point.word}，帧 {images.capture_seq} "
+                             f"观测超时（{age:.1f} 秒，上限 {OBSERVATION_TTL_S:g} 秒）")
         if post_action:
             guard(status, self.http.ready(required=REQUIRED))
         # move 和开闭爪会在下发前统一执行 _fresh。
@@ -554,13 +555,14 @@ class LivePick:
             self.resume_plan = check_resume(status, self.resume, self.cal)
         confirm_site_warnings(warnings, self.confirmation)
         self.warnings = warnings
+        side = POSITION_SIDES[self.cal["position"]] if "position" in self.cal else "left"
         if self.resume_carry or self.resume_release:
             condition = ("瓶身直立悬空、仍需水平移瓶" if self.resume_carry else
-                         "瓶底稳放在托盘左侧桌面、距盘左缘至少 7 cm，恢复到松爪确认")
-            confirm(self.confirmation, f"确认左爪仍夹稳 {self.resume['color']} 瓶、右爪空载且有人值守急停，{condition}", "resume")
-            self.held["left"] = self.resume["grips"]["left"]
+                         "瓶底稳放在托盘同侧桌面、距同侧盘沿至少 7 cm，恢复到松爪确认")
+            confirm(self.confirmation, f"确认 {side} 爪仍夹稳 {self.resume['color']} 瓶、另一爪空载且有人值守急停，{condition}", "resume")
+            self.held[side] = self.resume["grips"][side]
         elif self.resume is not None:
-            confirm(self.confirmation, "确认目标瓶直立在托盘左侧桌面、左爪张开、双爪空载且有人值守急停，继续水平重抓", "resume")
+            confirm(self.confirmation, "确认目标瓶直立在托盘同侧桌面、操作爪张开、双爪空载且有人值守急停，继续水平重抓", "resume")
         else:
             self._begin(status)
         done = Event()
@@ -769,25 +771,14 @@ class LivePick:
             sleep(.1)
         stationary(status, self.cal, warnings=self.warnings)
         self._require_empty(status, arm)
-        site = "托盘左侧暂放桌面" if on_table else "原托盘瓶位"
+        site = "托盘同侧暂放桌面" if on_table else "原托盘瓶位"
         confirm(self.confirmation, f"核实双臂停稳、双爪空载、目标瓶直立且由{site}支撑，无倾倒或洒液，允许重抓一次", "retry", arm=arm)
         self.retry_empty_arm = arm
         self.awaiting_tray_grasp = not on_table
         self.held.pop(arm)
-        if on_table and self.right_after_handoff == "closed":
-            self.right_after_handoff = "table"
         self.set_lift_arm(None)
 
     def _check_held(self, status):
-        if self.right_after_handoff == "open":
-            require(set(self.held) == {"left"} and
-                    abs(opening(status, "right")-grip_limits(status, "right")[1]) <= .04,
-                    "撤离时未确认左爪单独持瓶或右爪张开到位")
-        elif self.right_after_handoff in ("closed", "table"):
-            expected = set() if self.right_after_handoff == "table" else {"left"}
-            require(set(self.held) == expected and
-                    abs(opening(status, "right")-grip_limits(status, "right")[0]) <= .04,
-                    "交接后持瓶状态或空载右爪闭合状态异常")
         if self.lift_arm:
             pos = opening(status, self.lift_arm)
             if pos < HOLD_MIN_RAD:
@@ -796,17 +787,13 @@ class LivePick:
             require(status["readings"]["health"]["execution"].get("is_holding_object") is not False,
                     "整机反馈已丢失持物")
         for arm in self.held:
-            if self.receiving and arm == "right":
-                continue
             pos = opening(status, arm)
             require(holding_opening(pos, arm, status),
                     f"{arm} 夹持开度异常 {pos:.3f} rad")
 
     def grip_verified(self, arm, sample):
-        # 交接期间右爪仅保留已持瓶记录和整机持物反馈，不推断其开度应保持不变。
         return (arm in self.held and sample is self.current
-                and ((self.receiving and arm == "right")
-                     or holding_opening(opening(self.status, arm), arm, self.status))
+                and holding_opening(opening(self.status, arm), arm, self.status)
                 and self.status["readings"]["health"]["execution"].get("is_holding_object") is not False)
 
     def _verify_mode_retry(self, status):
@@ -899,24 +886,18 @@ class LivePick:
         raise RobotTimeout(f"{arm} 臂进度已达 100%，等待停稳超时（{budget:g} 秒），{reason}")
 
     def move_and_wait(self, arm, target, sample):
-        if self.receiving:
-            require(arm == "left", "接瓶期间只允许移动左臂")
         offset = sample.offset(arm)
         if self.awaiting_tray_grasp:
             reason = sample.tray_height_error(arm, target)
             if reason:
                 raise PosePlanRejected(f"本地拦截，{reason}，未下发运动")
         print(f"当前 {sample.pose(arm)}\nGPT 目标 {target}", flush=True)
-        if self.right_after_handoff == "open":
-            require(arm == "right", "交接后撤离只允许移动右臂")
-            confirm(self.confirmation, "核实左爪独立夹稳、瓶身直立、右爪张开且整段撤离路径不会勾碰瓶子或左臂", "move", arm=arm, target=target)
-        else:
-            confirm(self.confirmation, "核实瓶子未动、目标正确、双臂及整段路径净空、持瓶时夹稳且直立", "move", arm=arm, target=target)
+        confirm(self.confirmation, "核实瓶子未动、目标正确、双臂及整段路径净空、持瓶时夹稳且直立", "move", arm=arm, target=target)
         before = self._fresh(sample)
         _check_target(endpoint(before, arm), target, offset)
         if self.resume is not None:
             require(not self.resume_release, "尚未完成松爪，禁止移动")
-            require(arm == "left", "恢复首步只允许移动左臂")
+            require(arm == POSITION_SIDES.get(self.cal.get("position"), "left"), "恢复首步须使用原侧")
             check_resume(before, self.resume, self.cal)
             self.resume = None
         self.mode_retry = None
@@ -952,15 +933,9 @@ class LivePick:
         raise RobotTimeout(f"{arm} 臂控制台任务进度超时（{POSE_TIMEOUT_S:g} 秒），最后进度 {progress!r}")
 
     def _confirm_empty_close(self, arm):
-        require(arm == "right" and self.right_after_handoff == "open" and set(self.held) == {"left"},
-                "未确认交接松爪，禁止闭合空载右爪")
-        confirm(self.confirmation, "确认右臂已撤离，左爪独立持瓶，右爪两指间及闭合路径净空，允许原地闭合空爪",
-                "close_empty", arm=arm)
+        raise RobotError("抓瓶流程不允许闭合空爪")
 
     def grip_and_wait(self, arm, action, sample, *, release_requirement=None, release_site=None):
-        # 第 6 步左爪张开开始接瓶。第 5 步右臂运瓶期间仍监测右爪。
-        if not self.placing and arm == "left" and action == "open" and "right" in self.held:
-            self.receiving = True
         empty_close = action == "close_empty"
         closing = action in ("close", "close_empty")
         releasing = action == "open" and arm in self.held
@@ -969,11 +944,8 @@ class LivePick:
         elif releasing and self.placing:
             require(release_requirement, "放瓶缺少松爪条件")
             confirm(self.confirmation, release_requirement, "release", arm=arm)
-        elif releasing and arm == "right":
-            require("left" in self.held, "左爪未接瓶")
-            confirm(self.confirmation, "确认左爪已独立接稳，允许松开右爪", "release", arm=arm)
         elif releasing:
-            confirm(self.confirmation, "确认瓶底已由桌面支撑且距盘左缘至少 7 cm，允许松开左爪", "release", arm=arm)
+            confirm(self.confirmation, "确认瓶底已由桌面支撑且距同侧盘沿至少 7 cm，允许松开持瓶爪", "release", arm=arm)
         elif closing:
             confirm(self.confirmation, f"确认 {arm} 爪两指已对准目标瓶身、闭合路径净空，允许闭爪", "close", arm=arm)
         else:
@@ -988,29 +960,20 @@ class LivePick:
             if reason:
                 raise RobotError(f"闭爪前实测{reason}，禁止闭爪")
         if self.resume is not None:
-            require(self.resume_release and arm == "left" and releasing and action == "open",
+            require(self.resume_release and releasing and action == "open",
                     "恢复时首个夹爪动作不符")
             check_resume(before, self.resume, self.cal)
             self.resume = None
         body = grip_command(before, arm, "close" if empty_close else action)
         if releasing:
             self.held.pop(arm)
-            if arm == "left" and self.right_after_handoff == "closed":
-                self.right_after_handoff = "table"
         if self.retry_empty_arm:
             require(arm == self.retry_empty_arm and action == "open", "滑脱后须先确认空爪并张开")
             self.retry_empty_arm = None
         if closing:
             require(abs(opening(before, arm)-grip_command(before, arm, "open")["target"]) <= .04,
                     "闭合前未确认夹爪张开")
-        if self.receiving and arm == "left" and action == "close":
-            # 确认期间右臂读数可能变化。仅检查最新相对高度，不限制右臂相对示范的漂移。
-            gap = check_receive_gap(sample, endpoint(before, "left"), endpoint(before, "right"))
-            print(f"接瓶闭爪前实测右、左指垫垂直间距 {gap*100:.2f} cm", flush=True)
         self.http._submit_job("gripper", body)
-        if empty_close and not self.placing:
-            # 撤离已结束，允许右爪从张开向闭限位运动，左爪仍持续监测。
-            self.right_after_handoff = "closing"
         deadline = monotonic()+9.
         last, stamp, count = None, before["time"], 0
         while monotonic() < deadline:
@@ -1021,34 +984,17 @@ class LivePick:
                 continue
             pos = opening(status, arm)
             valid = in_grip_range(status, self.cal, arm, pos) if action == "close" else abs(pos-body["target"]) <= .04
-            # 仅放回交接允许判定抓空。夹持区间之外的其他读数仍走超时中止。
-            missed = (self.placing and action == "close" and arm == "right" and set(self.held) == {"left"}
-                      and abs(pos-body["target"]) <= .04)
             stamp = t
-            if not (valid or missed):
+            if not valid:
                 last, count = None, 0
                 continue
             count = count+1 if last is not None and abs(last-pos) <= .01 else 1
             last = pos
             if count >= 3:
-                if missed:
-                    job = status.get("job") or {}
-                    require(job.get("state") not in ("failed", "cancelled") and not job.get("error"),
-                            "交接闭爪任务异常，禁止重试")
-                    self.retry_empty_arm = arm
-                    raise RightHandoffEmpty(f"右爪接瓶抓空，开度 {pos:.3f} rad")
-                if empty_close:
-                    if not self.placing:
-                        self.right_after_handoff = "closed"
-                elif closing:
+                if closing and not empty_close:
                     confirm(self.confirmation, f"{arm} 开度 {pos:.3f} rad，现场核实已夹稳指定瓶且直立", "held", arm=arm)
                     self.held[arm] = pos
-                    if arm == "left" and self.right_after_handoff == "table":
-                        self.right_after_handoff = "closed"
                     self.awaiting_tray_grasp = False
-                elif releasing and not self.placing and arm == "right":
-                    self.receiving = False
-                    self.right_after_handoff = "open"
                 return
         if empty_close:
             raise RobotTimeout("撤离后空载左爪未闭合到位" if arm == "left" else "撤离后空载右爪未闭合到位")

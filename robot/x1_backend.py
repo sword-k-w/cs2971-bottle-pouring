@@ -26,9 +26,10 @@ authorization**.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from time import monotonic
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -41,8 +42,8 @@ from .x1_offline import AdapterLimits, OfflineFeedback, PinchPose, X1OfflineAdap
 
 # SDK calls each live wrapper must map, for the real-machine verification pass:
 # connect      -> channel setup and read-only handshake
-# read_state   -> sequential getters for status, joints, head, lift, odometry
-#                 (host receive times; whether any call is atomic is unverified)
+# read_state   -> status plus the requested device getters (joints, lift, head,
+#                 odometry); host receive times, atomicity unverified
 # read_frame   -> one camera frame per source; device timestamp if the SDK
 #                 reports one, host receive time otherwise
 # acquire      -> set_work_mode(SDK) plus the console lease, exclusive
@@ -80,7 +81,7 @@ class VisionConnection(MovePoseConnection, Protocol):
     """Console operations for supervised visual grasp, placement and approach."""
 
     def chassis_status(self, timeout_s: float) -> dict[str, Any]: ...
-    def left_joint_states(self, timeout_s: float) -> Any: ...
+    def arm_joint_states(self, side: str, timeout_s: float) -> Any: ...
     def camera_reply(self, method: str, timeout_s: float) -> dict[str, Any]: ...
     def submit_pose(self, side: str, xyz: tuple[float, ...], rpy: tuple[float, ...],
                     timeout_s: float) -> dict[str, Any]: ...
@@ -96,7 +97,8 @@ class X1Connection(Protocol):
     """
 
     def connect(self, timeout_s: float) -> None: ...
-    def read_state(self, timeout_s: float) -> Mapping[str, Mapping]: ...
+    def read_state(self, timeout_s: float,
+                   devices: Collection[str] | None = None) -> Mapping[str, Mapping]: ...
     def read_frame(self, source: str, timeout_s: float) -> SensorFrame: ...
     def acquire(self, timeout_s: float) -> None:
         """Return only on exclusive acquisition. Roll back partial work on failure."""
@@ -123,21 +125,36 @@ class X1Connection(Protocol):
         ...
 
 
+# One polling round in the archive entry format. The status report is always
+# read; the other sources are optional per round.
+_ALL_STATE_DEVICES = ("start", "joints", "lift", "head", "odom")
+
+
 class X1Backend:
     """``SessionBackend`` over one injected ``X1Connection``.
 
     Feedback translation reuses the offline adapter; site policy lives in the
     injected ``AdapterLimits`` (sync tolerance, joint ranges, benign faults).
+
+    A partial round (``devices`` given) reuses the last accepted reading for
+    every device it does not cover, marked ``cached`` for the adapter. Only
+    accepted rounds update that cache, so a rejected round never poisons it.
     """
 
     def __init__(self, connection: X1Connection, pinch_pose: PinchPose,
-                 limits: AdapterLimits, *, clock=monotonic) -> None:
+                 limits: AdapterLimits, *, clock=monotonic,
+                 lift_request: Callable[[], str | None] = lambda: None,
+                 check_load: Callable[[RobotFeedback], None] | None = None) -> None:
         self._connection = connection
         self._adapter = X1OfflineAdapter(pinch_pose, limits)
         self._clock = clock
+        self._lift_request = lift_request
+        self._check_load = check_load
+        self._lift_checks: SimpleQueue[dict[str, Any]] = SimpleQueue()
         self._session_id: str | None = None
         self._sample_seq = 0
         self.latest_sample: OfflineFeedback | None = None
+        self._last_round: dict[str, Mapping] = {}
         self._opened = False
         self._acquired = False
         self.rollback_errors: list[Exception] = []
@@ -148,19 +165,102 @@ class X1Backend:
         self._session_id = session_id
         self._opened = True
 
-    def feedback(self, timeout_s: float) -> RobotFeedback:
+    def feedback(self, timeout_s: float,
+                 devices: Collection[str] | None = None) -> RobotFeedback:
         if not self._opened:
             raise RobotError("not_connected")
         assert self._session_id is not None
-        round_data = self._connection.read_state(timeout_s)
+        deadline = self._clock() + timeout_s
+        request = self._lift_request()
+        fresh = self._connection.read_state(timeout_s, devices)
+        if devices is None:
+            round_data = dict(fresh)
+        else:
+            round_data = {}
+            for name in devices:
+                entry = fresh.get(name)
+                if entry is None:
+                    raise RobotError(f"missing_requested_state:{name}")
+                round_data[name] = entry
+            for name in _ALL_STATE_DEVICES:
+                if name in round_data:
+                    continue
+                cached = self._last_round.get(name)
+                if cached is None:
+                    raise RobotError(f"missing_cached_state:{name}")
+                round_data[name] = {**cached, "cached": True}
         result = self._adapter.adapt(round_data, self._session_id, self._sample_seq + 1,
                                      now_s=self._clock())
         self.latest_sample = result
+        if "contradictory_lift_readings" in result.rejections:
+            result = self._recheck_lift(round_data, result, request, deadline)
+            self.latest_sample = result
         if not result.usable:
             raise RobotError("unverified_feedback: " + "; ".join(result.rejections))
         self._sample_seq += 1
+        self._last_round = round_data
         assert result.feedback is not None
         return result.feedback
+
+    def drain_lift_checks(self) -> Iterator[dict[str, Any]]:
+        """Keep even short-lived mismatches for the slower live log writer."""
+        while True:
+            try:
+                yield self._lift_checks.get_nowait()
+            except Empty:
+                return
+
+    def _recheck_lift(self, data: Mapping[str, Mapping], first: OfflineFeedback,
+                      request: str | None, deadline: float) -> OfflineFeedback:
+        assert self._session_id is not None
+        seq = self._sample_seq + 1
+        pair = first.lift_pair
+        event: dict[str, Any] = {"sample_seq": seq, "request_id": request, "outcome": "rejected",
+                                 "rejections": first.rejections}
+        if pair:
+            event["original"] = dict(asdict(pair), skew_ms=pair.skew_ms)
+        try:
+            read = getattr(self._connection, "read_lift_pair", None)
+            if (not request or request != self._lift_request() or not callable(read)
+                    or not pair or first.rejections != ("contradictory_lift_readings",)):
+                return first
+            # Re-reading all joints also replaces gripper samples. Check the
+            # original load first, without publishing a single-source round.
+            original = self._adapter.adapt({k: v for k, v in data.items() if k != "lift"},
+                                           self._session_id, seq, now_s=self._clock())
+            if original.feedback is None or original.feedback.health == "FAULT":
+                return first
+            if self._check_load:
+                self._check_load(original.feedback)
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                event["outcome"] = "timeout"
+                return first
+            try:
+                fresh = read(remaining)
+                second = self._adapter.adapt(
+                    {**data, "joints": fresh["joints"], "lift": fresh["lift"]},
+                    self._session_id, seq, now_s=self._clock())
+            except Exception as exc:  # noqa: BLE001 - preserve the first rejection on any SDK error
+                event.update(outcome="read_failed", error=type(exc).__name__)
+                return first
+            retry = second.lift_pair
+            event["retry_rejections"] = second.rejections
+            if retry:
+                event["retry"] = dict(asdict(retry), skew_ms=retry.skew_ms)
+            if self._clock() >= deadline:
+                event["outcome"] = "timeout"
+            elif request != self._lift_request():
+                event["outcome"] = "job_changed"
+            elif not retry or min(retry.joint_received_s, retry.lift_received_s) <= max(
+                    pair.joint_received_s, pair.lift_received_s):
+                event["outcome"] = "missing_or_replayed"
+            elif second.usable:
+                event["outcome"] = "resampled"
+                return second
+            return first
+        finally:
+            self._lift_checks.put(event)
 
     def acquire(self, timeout_s: float) -> None:
         if not self._opened or self._acquired:

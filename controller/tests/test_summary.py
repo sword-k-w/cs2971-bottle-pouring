@@ -105,6 +105,59 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(row["measured_ml"], "42")
         self.assertIn("裁判 36.00 mL", self.output)
 
+    def test_legacy_failed_route_matches_run_direction_and_exports_evidence(self):
+        route = {"kind": "route_feedback", "route": "to_tray_2", "run_id": "first",
+                 "stopped": True, "released": True}
+        unavailable = {"code": "stop_unavailable", "reason": "No confirmed console lease during handoff"}
+        stop = {"confirmed": False, "devices": {"base": {"requested": False, "error": unavailable}}}
+        result = {**RESULT, "failed_at": "GRASPING", "completed": False, "stop": stop,
+                  "events": [{"state": "GRASPING", "progress": msg} for msg in (
+                      None, "pick color=red", "prepare_move", "to_tray_2", "恢复 2/3", "断点复核通过")]}
+        self.write(START, route, {**route, "run_id": "other", "released": False},
+                   {**route, "route": "return_home", "stopped": False}, result)
+        self.assertEqual(self.invoke("--csv", self.csv), 0)
+        with self.csv.open(encoding="utf-8-sig", newline="") as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual(row["failed_step"], "to_tray_2")
+        self.assertEqual(row["route_stopped"], "True")
+        self.assertEqual(row["route_released"], "True")
+        self.assertEqual(row["stop_request"], "no_lease")
+        self.assertEqual(row["stop_confirmed"], "False")
+        self.assertIn("整机停止请求=未发送", self.output)
+        self.assertIn("整机停稳未确认", self.output)
+
+    def test_previous_route_or_stage_never_supplies_missing_evidence(self):
+        self.write(START, {"kind": "route_feedback", "route": "to_tray_2", "run_id": "first",
+                           "stopped": True, "released": True},
+                   {**RESULT, "failed_at": "RETURNING", "completed": False,
+                    "events": [{"state": "GRASPING", "progress": "to_tray_2"},
+                               {"state": "RETURNING", "progress": "return_home"},
+                               {"state": "RETURNING", "progress": "反馈中断"}],
+                    "stop": {"confirmed": False, "devices": {"base": {
+                        "requested": False, "error": {"code": "stop_timeout"}}}}})
+        row, = summary.summarize([self.log])
+        self.assertEqual((row.failed_step, row.stop_request), ("return_home", "unknown"))
+        self.assertIsNone(row.route_stopped)
+        self.assertIsNone(row.route_released)
+        self.assertEqual(self.invoke(), 0)
+        self.assertIn("路线底盘停稳=无记录", self.output)
+        self.assertIn("整机停止请求=发送情况未知", self.output)
+
+    def test_step_is_scoped_to_latest_stage_and_ignores_free_form_reports(self):
+        for messages, expected in (
+            (["抓瓶前检查四路相机、空爪、停稳和地图起点"], "pre_pick"),
+            (["pick color=blue", "警告"], "pick"),
+            (["picked position=left_near", "prepare_move"], "prepare_move"),
+            (["prepare_move", "to_tray_2", "finish_move"], "finish_move"),
+            (["prepare_pour_pose", "observe_hold", "approach"], "approach"),
+            (["prepare_move", None, "未知"], None),
+        ):
+            with self.subTest(messages=messages):
+                self.write(START, {**RESULT, "failed_at": "GRASPING", "completed": False,
+                                   "events": [{"state": "GRASPING", "progress": m} for m in messages]})
+                row, = summary.summarize([self.log])
+                self.assertEqual(row.failed_step, expected)
+
     def test_bad_judge_ids_duplicates_and_nonfinite_values_are_rejected(self):
         self.write(START, RESULT)
         judges = self.root / "judges.csv"

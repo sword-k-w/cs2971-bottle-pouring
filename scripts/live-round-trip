@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# 默认只预览，传入 --execute 才执行真机动作。
+set -euo pipefail
+
+usage() {
+    echo '用法: COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip [--manual-pour | --manual-volume] [--execute]'
+    echo '--manual-pour 在粗调后等待控制台手动倾倒，输入 DONE 才返程。'
+    echo '--manual-volume 保留自动倾倒，在终端输入量筒当前总量（mL）。'
+    echo '默认只预览。COLOR 默认 red，可选 red、green、blue、yellow。'
+    echo 'POSITION 为抓取前的原瓶位，可选 left_near、left_far、right_near、right_far。'
+    echo 'TARGET_ML 为目标液量，默认 40，可选 5 至 50 mL。'
+    echo 'ROBOT_IP 和 VOLUME_URL 可覆盖机器人地址与液量读数服务地址。'
+}
+
+execute=0
+manual=0
+manual_volume=0
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --execute) execute=1 ;;
+        --manual-pour) manual=1 ;;
+        --manual-volume) manual_volume=1 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if (( manual && manual_volume )); then usage >&2; exit 2; fi
+
+cd -P "$(dirname "$0")/.."
+root=$PWD
+robot_ip=${ROBOT_IP:-192.168.31.126}
+color=${COLOR:-red}
+position=${POSITION:-}
+target_ml=${TARGET_ML-40}
+export VOLUME_URL="${VOLUME_URL:-http://192.168.31.166:8444/read}"
+case "$color" in
+    red|green|blue|yellow) ;;
+    *) echo 'COLOR 必须是 red、green、blue 或 yellow。' >&2; exit 2 ;;
+esac
+case "$position" in
+    left_near|left_far|right_near|right_far) ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [[ ! "$target_ml" =~ ^(([5-9]|[1-4][0-9])([.][0-9]+)?|50([.]0+)?)$ ]]; then
+    echo 'TARGET_ML 必须是 5 至 50 之间的十进制数。' >&2
+    exit 2
+fi
+
+arm=${position%_*}
+direction=1
+if [[ "$arm" == right ]]; then direction=-1; fi
+
+python="$root/.venv/bin/python"
+pour_python="$root/exp/.venv/bin/python"
+if (( ! manual )); then
+    pour_args=(
+        --server "$robot_ip:50051" --arm "$arm" --output "$root/pouring/data/pour-result.json"
+        pour --target-ml "$target_ml" --direction "$direction" --color "$color" --onset-mode volume
+    )
+    if (( manual_volume )); then
+        pour_args+=(--manual-volume)
+    else
+        pour_args+=(--volume-url "$VOLUME_URL")
+    fi
+    # The shared X1 site reads these same whitespace-separated CLI options.
+    while read -r -a options || (( ${#options[@]} )); do
+        pour_args+=("${options[@]}")
+    done < "$root/pouring/round_trip.args"
+fi
+
+if (( execute )); then
+    : "${OPENAI_MODEL:?请先导出 OPENAI_MODEL}" "${OPENAI_API_KEY:?请先导出 OPENAI_API_KEY}"
+    if (( ! manual )); then
+        "$pour_python" -B -c 'import sys; from x2robot import sdk; from pouring.live_cli import build_parser; build_parser().parse_args(sys.argv[1:])' "${pour_args[@]}"
+    fi
+    "$python" -B -c 'from x2robot import sdk; from openai import OpenAI; from grab_and_move.test import live_trip, live_pivot, live_place'
+else
+    echo '仅预览，不连接设备。确认原瓶位、量筒已清空、路径净空和急停值守后再加 --execute。'
+fi
+
+run_step() {
+    local label=$1
+    shift
+    echo "[$label]"
+    if (( execute )); then
+        "$@" || {
+            local code=$?
+            echo "[$label] 执行失败，退出码 ${code}。已中止后续步骤，请现场核实设备和持瓶状态。" >&2
+            exit "$code"
+        }
+    else
+        printf '%q ' "$@"
+        printf '\n'
+    fi
+}
+
+run_step '1/5 抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outbound \
+    --server "$robot_ip:50051" --color "$color" --position "$position" --execute
+run_step '2/5 倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
+    --server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free
+if (( manual )); then
+    echo "[3/5 控制台手动倾倒，持瓶侧 ${arm}，无液量读数]"
+    if (( execute )); then
+        echo '粗调已退出。请确认控制权已释放，再从网页接管并手动试倒。'
+        echo '确认停流、持瓶臂回到粗调起点并停稳，释放网页控制权。'
+        printf '输入 DONE 继续返程，ABORT 结束任务 > '
+        if ! read -r answer || [[ "$answer" != DONE ]]; then
+            echo '已取消。不会返程或松爪，请现场接管处理。' >&2
+            exit 1
+        fi
+    else
+        echo '执行时等待 DONE 后再返程。'
+    fi
+else
+    run_step "3/5 定量倾倒 $target_ml mL" "$pour_python" -B -m pouring.live_cli "${pour_args[@]}"
+fi
+run_step '4/5 持瓶返程' "$python" -B -m grab_and_move.test.live_trip return \
+    --server "$robot_ip:50051" --arm "$arm" --execute
+run_step '5/5 原位放瓶' "$python" -B -m grab_and_move.test.live_place \
+    --server "$robot_ip:8088" --color "$color" --position "$position" --execute --confirmation-mode free

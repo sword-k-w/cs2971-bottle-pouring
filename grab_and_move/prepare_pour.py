@@ -1,4 +1,4 @@
-"""直接使用控制台的关节任务，按左、右顺序调整到倒液姿态。"""
+"""直接使用控制台的关节任务，按持瓶臂、观察臂顺序调整到倒液姿态。"""
 
 import logging
 from math import degrees, radians
@@ -7,17 +7,42 @@ from time import monotonic, sleep
 from robot.errors import RobotError, RobotTimeout
 from robot.types import Arm, JointPositions
 
-from .console_feedback import finite_number, fresh_stamp, pose_observer
+from .console_feedback import CarryMonitor, finite_number, fresh_stamp, pose_observer
 from .pick import HeldBottle
 from .pour_console import JointJobConflict, PourConsole
 
 
+# Holding-arm IK preserves the original gripper_base XYZ with RPY (±50°, 0°, 0°).
+# Insertion order matters: move the holding arm before the observing arm.
 POUR_POSE_DEG: dict[Arm, JointPositions] = {
-    "left": (-3.9, 125.7, -73.7, -58.8, 0.2, 22.9),
+    "left": (-4.216626216542, 124.042388535853, -74.897339138349,
+             -49.145049397504, 4.216626216542, 50.),
     # Measured with the right wrist observing the two rims (calibration/pour).
     "right": (25.323117593119033, 119.60644783932808, -116.68416506331647,
               21.649295442352575, 16.57850836102175, -6.436879556846737),
 }
+
+
+def mirror_joints(q: JointPositions) -> JointPositions:
+    # X1 joint axes are Z, Y, Y, Y, Z, X. Reflect across the chassis XZ plane.
+    j1, j2, j3, j4, j5, j6 = q
+    return -j1, j2, j3, j4, -j5, -j6
+
+
+RIGHT_POUR_POSE_DEG: dict[Arm, JointPositions] = {
+    "right": (28.828297228078, 141.991628201197, -107.015887787330,
+              -34.975740413866, -28.828297228078, -50.),
+    # Measured with the left wrist observing the two rims (calibration/pour_right).
+    "left": (0.5602940779944859, 108.88392510662183, -103.91821365548248,
+             26.523373075587035, -24.22842951446275, 17.12492349462277),
+}
+
+
+def pour_targets(held):
+    arm = held.arm if isinstance(held, HeldBottle) else held
+    return RIGHT_POUR_POSE_DEG if arm == "right" else POUR_POSE_DEG
+
+
 JOINT_SPEED_DEG_S = 5.0
 _JOB_MARGIN_S = 10.
 _TRACE = logging.getLogger(__name__)
@@ -41,18 +66,20 @@ def joint_degrees(status, side):
     return tuple(map(degrees, joint_radians(status, side)))
 
 
-def _errors(status, side):
-    return tuple(q - g for q, g in zip(joint_degrees(status, side), POUR_POSE_DEG[side], strict=True))
+def _errors(status, side, targets):
+    return tuple(q - g for q, g in zip(joint_degrees(status, side), targets[side], strict=True))
 
 
 def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None = None, *,
-                      empty_grippers_confirmed: bool = False, wait_for_success: bool = False) -> None:
+                      empty_grippers_confirmed: bool = False, wait_for_success: bool = False,
+                      carry: CarryMonitor | None = None) -> None:
     """默认按进度切换手臂。连续动作可要求每臂成功后才切换或释放控制权。"""
     if isinstance(console, str):
         console = PourConsole(console)
     if (held is None) != empty_grippers_confirmed:
         raise RobotError("请明确指定持瓶侧或确认双爪空载")
-    observe = pose_observer(held, _TRACE)
+    targets = pour_targets(held)
+    observe = pose_observer(held, _TRACE, carry=carry)
     observe(console.ready())
     with console.control():
         status = console.ready(required=("left_joints", "right_joints", "health"))
@@ -61,32 +88,32 @@ def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None 
             raise RobotError("控制台已有运行中的任务")
         # Estimate both timeouts before dispatch. A paused joint poll at handover
         # must not block the second arm or turn progress into an accuracy test.
-        durations = {side: max(map(abs, _errors(status, side))) / JOINT_SPEED_DEG_S
-                     for side in POUR_POSE_DEG}
-        for side in ("left", "right"):
+        durations = {side: max(map(abs, _errors(status, side, targets))) / JOINT_SPEED_DEG_S
+                     for side in targets}
+        for side in targets:
             previous = status.get("job") or {}
-            target = tuple(map(radians, POUR_POSE_DEG[side]))
+            target = tuple(map(radians, targets[side]))
             speed = radians(JOINT_SPEED_DEG_S)
             deadline = monotonic() + durations[side] + _JOB_MARGIN_S
             _TRACE.info("[发送] %s /api/joints 目标°=%s 速度=%.1f°/s",
-                        side, POUR_POSE_DEG[side], JOINT_SPEED_DEG_S)
+                        side, targets[side], JOINT_SPEED_DEG_S)
             try:
                 job_id = console.joints(side, target, speed)
             except JointJobConflict:
                 # Only retry an explicitly rejected handover, never an ambiguous POST.
-                if side != "right" or previous.get("state") != "running":
+                if side == next(iter(targets)) or previous.get("state") != "running":
                     raise
-                _TRACE.info("[控制台] 右臂请求被拒绝，等待左臂任务释放")
+                _TRACE.info("[控制台] 第二臂请求被拒绝，等待首臂任务释放")
                 while True:
                     sleep(.2)
                     if monotonic() >= deadline:
-                        raise RobotTimeout("等待左臂任务释放超时")
+                        raise RobotTimeout("等待首臂任务释放超时")
                     status = console.status()
                     observe(status)
                     prior = status.get("job") or {}
                     if (prior.get("id") != previous["id"] or prior.get("kind") != "joints"
                             or prior.get("error") or prior.get("state") not in ("running", "succeeded")):
-                        raise RobotError("左臂任务异常或被替换，取消右臂提交")
+                        raise RobotError("首臂任务异常或被替换，取消后续提交")
                     if prior["state"] == "succeeded":
                         break
                 job_id = console.joints(side, target, speed)
@@ -108,7 +135,7 @@ def prepare_pour_pose(console: PourConsole | str, held: HeldBottle | Arm | None 
                     raise RobotError(f"{side} 任务 {phase} {job.get('error') or ''}")
                 if not status.get("arm_poll_paused"):
                     try:
-                        errors = _errors(status, side)
+                        errors = _errors(status, side, targets)
                     except (RobotError, KeyError, TypeError, ValueError):
                         _TRACE.info("[反馈] %s 关节读数暂不可用", side)
                     else:

@@ -45,6 +45,36 @@ python -m unittest discover -s controller/tests -v
 
 [WALL-OSS 公共工具](docs/wall-oss.md)支持只读采集、从本地观测请求云端预测和离线预览。运行 `python -m controller.wall_oss --help` 查看用法。左爪持瓶联调可参考[单步微调与试倒交接](docs/wall-oss-pour-handoff.md)。
 
+## 五步串行总控
+
+在仓库根目录运行。以下两条命令调用同一份 [live-round-trip](scripts/live-round-trip)，任选一条即可。默认只打印五步命令，不连接设备、请求模型或导入 SDK。
+
+```bash
+python -m controller.run --mode serial --color red --position left_near --target-ml 40
+COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip
+```
+
+脚本依次执行抓瓶去程、视觉粗调、持瓶臂定量倾倒、持瓶返程和原位放瓶。每个阶段独立接管设备，任一步失败就退出并报告步骤与退出码。请勿同时运行多个入口。中断后先检查现场和持瓶状态，重新运行会从抓瓶开始。共享会话模式仍用 `--mode live`，两种模式的检查和日志差异见[真机总控说明](docs/live-controller.md#五步串行模式)。
+
+没有手机时，共享和串行总控均可选择一种方式。
+
+- [`--manual-volume`](docs/live-controller.md#人工读数与自动倾倒) 保留自动倾倒。按终端提示输入量筒当前总量（mL），空筒填 `0`，支持小数。
+- [`--manual-pour`](docs/live-controller.md#手动试倒) 在粗调后交给操作者手动试倒。回到粗调起点、停稳并释放网页控制权后输入 `DONE` 才会返程。
+
+串行总控必填 `--color`、`--position` 和 `--target-ml`。可选 `--robot-ip` 和 `--volume-url` 分别覆盖脚本环境变量 `ROBOT_IP` 和 `VOLUME_URL`。直接运行 Bash 脚本时使用下表中的环境变量。
+
+| 环境变量 | 用途与默认值 |
+| --- | --- |
+| `POSITION` | 必填，按抓取前的实际瓶位填写 `left_near`、`left_far`、`right_near` 或 `right_far`，用于核对首帧瓶位、选择持瓶臂和放回原位。右侧全程由右手操作，暂用左侧镜像参考，尚未真机验证 |
+| `COLOR` | 默认 `red`，也可用 `green`、`blue`、`yellow`，抓、倒、放使用相同颜色 |
+| `TARGET_ML` | 默认 40，接受 5～50 mL，可带小数 |
+| `ROBOT_IP` | 默认 `192.168.31.126`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
+| `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |
+
+执行前检查 [抓放环境](grab_and_move/README.md#python-环境) `.venv` 和倾倒环境 `exp/.venv`，导出 `OPENAI_MODEL` 和 `OPENAI_API_KEY`。核对机器人、读数地址、瓶位与量筒空筒状态，确认路径净空、现场有人值守急停后，才可在预览命令末尾添加 `--execute`。抓放与粗调使用免确认模式。倾倒入口仍要求空瓶或封盖测试条件及 `MOVE` 确认。
+
+粗调按瓶身相对竖直方向的 **70°** 预测瓶口位置。五步脚本和共享会话的 `pouring.site_pour` 复用[同一份倾倒参数](pouring/round_trip.args)，从粗调结束时的 J6 关节角出发，试流相对转角从 20° 开始，每次加 1°，最多 8 次。每次保持 0.5 秒、返回后静置 2 秒，量筒读数比初始值增加至少 0.5 mL 才判定起流。共享会话按本次持瓶几何核对 J6 路径，允许在净空和关节限位内继续转到策略上限 55°，默认与五步脚本一样不单独检查停流。仅凭量筒读数无法确认停流或区分未出液与液体落在筒外。共享会话可通过 [`flow_url`](docs/live-controller.md) 启用返程前的相机停流复核。倾倒结果写入 `pouring/data/pour-result.json`，下一次写入会覆盖该文件。
+
 ## 目录结构
 
 ```

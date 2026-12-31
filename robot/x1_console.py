@@ -79,6 +79,7 @@ class _ConsoleJobs:
             raise
         finally:
             with self._control.lock:
+                self._runtime._pending_lift = None
                 self._owner, self._ctx = None, None
                 self._control.complete(ctx)
 
@@ -116,6 +117,8 @@ class _ConsoleJobs:
             else:
                 done = job.get("state") == "succeeded"
             if done and not job.get("error"):
+                if self._pending == "lift":
+                    self._runtime._pending_lift = None
                 self._pending = None
         if not self._pending:
             self._last_id = job_id
@@ -161,6 +164,8 @@ class _ConsoleJobs:
         def enqueue() -> Future[_Submission]:
             if self._device is None:
                 self._control.select_console_device(ctx, device)
+                if job == "lift":
+                    self._runtime._pending_lift = ctx.request_id
             elif self._device != device or job != "joints":
                 raise RobotError("wrong_device")
             return self._runtime._pool.submit(submit)
@@ -260,14 +265,21 @@ class X1VisionConsole(_ConsoleJobs):
     reservation owner may submit, and only the holding arm may approach.
     """
 
-    def __init__(self, devices: ArmRobot, *, timeout_s: float = 900.) -> None:
+    def __init__(self, devices: ArmRobot, *, timeout_s: float = 900.,
+                 approach_arm: Arm | None = None) -> None:
         if not isinstance(devices, _ArmRobot):
             raise RobotError("requires_x1_stage")
         device: Device | None = None
-        if devices.phase == "pour" and devices._grant.arm == "left":
-            device = "left_arm"
+        if devices.phase == "pour" and devices._grant.arm in ("left", "right"):
+            device = "left_arm" if devices._grant.arm == "left" else "right_arm"
         elif devices.phase not in ("grasp", "reset") or not isinstance(devices, _Robot):
             raise RobotError("invalid_vision_phase")
+        elif devices.phase == "grasp" and approach_arm is not None:
+            # The final alignment now precedes handoff. Keep the same single-arm
+            # reservation as a pour-stage alignment, without gripper access.
+            if approach_arm not in ("left", "right"):
+                raise RobotError("invalid_pose_side")
+            device = "left_arm" if approach_arm == "left" else "right_arm"
         super().__init__(devices, timeout_s=timeout_s, device=device)
         if not isinstance(self._connection, VisionConnection):
             raise RobotError("vision_console_unavailable")
@@ -286,10 +298,12 @@ class X1VisionConsole(_ConsoleJobs):
             raise RobotError("console_lease_lost")
         return result
 
-    def left_joint_states(self, timeout_s: float) -> Any:
+    def arm_joint_states(self, side: str, timeout_s: float) -> Any:
         self._check()
         budget(timeout_s)
-        reply = self._vision.left_joint_states(min(self._io, timeout_s))
+        if side not in ("left", "right") or self._device not in (None, side+"_arm"):
+            raise RobotError("unauthorized_vision_action")
+        reply = self._vision.arm_joint_states(side, min(self._io, timeout_s))
         self._check()
         return reply
 

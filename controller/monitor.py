@@ -29,8 +29,12 @@ def monitor_progress(
                 continue
             level = "请人工检查" if idle >= check_s else "请留意"
             if last_notice != (start, level):
+                event = log.events[-1]
+                if log.last_progress_at != start:
+                    continue  # Progress arrived while checking the deadline.
                 last_notice = (start, level)
-                notify(f"{log.state.value} 已有 {idle:.1f} 秒无新进展，{level}")
+                step = f"最近步骤为 {event.progress}" if event.progress else "本阶段尚未上报步骤"
+                notify(f"[进度提醒] {event.state.value} 已有 {idle:.1f} 秒未收到新的步骤报告，{level}。{step}")
 
     thread = Thread(target=watch, daemon=True)
     thread.start()

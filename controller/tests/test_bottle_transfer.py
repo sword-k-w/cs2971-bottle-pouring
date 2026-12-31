@@ -22,7 +22,7 @@ from robot.types import Arm
 def picked(session_id: str, position: str) -> HeldBottle:
     side: Arm = "left" if position.startswith("left") else "right"
     detection = BottleDetection(42, TASK.color, side, (1, 2), None, (1, 3), position)
-    return HeldBottle(session_id, TASK.color, "left", None, .45, detection)
+    return HeldBottle(session_id, TASK.color, side, None, .45, detection)
 
 
 class BottleTransferTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class BottleTransferTests(unittest.TestCase):
         self.transfer = BottleTransfer(self.backend, self.reset)
 
     def backend(self, devices):
-        grasp = ExampleGrasp(devices, MockProvider([mock_selection]))
+        grasp = ExampleGrasp(devices, MockProvider([lambda r: dict(mock_selection(r), arm=self.position.split("_")[0])]))
         self.held = self.record(picked(devices.session_id, self.position))
         return Mock(held=self.held, grasp_and_transfer=grasp.grasp_and_transfer)
 
@@ -81,10 +81,10 @@ class BottleTransferTests(unittest.TestCase):
             ("missing_original_slot", lambda h: replace(h, initial_detection=None)),
             ("missing_original_slot", detection(position=None)),
             ("original_slot_mismatch", detection(position="unknown")),
-            ("original_slot_mismatch", detection(side="left")),
+            ("held_bottle_mismatch", detection(side="left")),
             ("held_bottle_mismatch", detection(target_color="red")),
             ("held_bottle_mismatch", lambda h: replace(h, color="red")),
-            ("held_bottle_mismatch", lambda h: replace(h, arm="right")),
+            ("held_bottle_mismatch", lambda h: replace(h, arm="left")),
             ("held_bottle_mismatch", lambda h: replace(h, session_id="previous")),
         ):
             with self.subTest(change=change):
@@ -136,7 +136,7 @@ class BottleTransferTests(unittest.TestCase):
 
     def test_fake_x1_live_assembly_receives_pick_after_pour(self):
         def backend(devices):
-            held = picked(devices.session_id, "right_near")
+            held = picked(devices.session_id, "left_near")
             return Mock(held=held, grasp_and_transfer=LiveGrasp(devices).grasp_and_transfer)
 
         reset = Mock(side_effect=lambda devices, ready, held: LiveReset(devices, ready))
@@ -147,4 +147,4 @@ class BottleTransferTests(unittest.TestCase):
             result = controller.run(TASK, initial_volume_ml=0)
         self.assertTrue(result.success, result.error)
         reset.assert_called_once()
-        self.assertEqual(reset.call_args.args[2], picked(result.session_id, "right_near"))
+        self.assertEqual(reset.call_args.args[2], picked(result.session_id, "left_near"))

@@ -1,6 +1,7 @@
 """托盘 1 → 托盘 2 → 托盘 1 空爪联测。仅摆出倒液姿态，不抓瓶、不倾倒。"""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import logging
@@ -11,7 +12,8 @@ from time import monotonic, sleep
 from grab_and_move import BaseGoal, finish_move, load_standard_route, prepare_move, prepare_pour_pose
 from grab_and_move.console_feedback import finite_number, pose_observer
 from grab_and_move.pick_confirmation import HumanConfirmation
-from grab_and_move.prepare_pour import POUR_POSE_DEG, joint_degrees
+from grab_and_move.pour_console import ReleaseDenied
+from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, pour_targets, joint_degrees
 from grab_and_move.route_execution import verify_start
 from grab_and_move.test import live_compare
 from grab_and_move.test.chassis_console import ChassisConsole
@@ -37,18 +39,19 @@ HOME_DEG = {side: (0.,) * 6 for side in POUR_POSE_DEG}
 JOINT_TOL_DEG = 3.
 
 
-def joint_arrival(status, angles, targets, *, allow_left_pose=False):
+def joint_arrival(status, angles, targets, *, allow_pose=None):
     """Check the last completed joint task and feedback, never an in-flight cancellation."""
     job = status.get("job") or {}
     state = job.get("state")
     progress = job.get("progress")
-    cancelled = (targets == POUR_POSE_DEG and state == "cancelled"
+    cancelled = (targets in (POUR_POSE_DEG, RIGHT_POUR_POSE_DEG) and state == "cancelled"
                  and finite_number(progress) and progress == 1.)
-    # Only a new visual session may start after an earlier successful left-arm adjustment.
-    left_pose = (allow_left_pose and targets == POUR_POSE_DEG and job.get("kind") == "pose-left"
-                 and job.get("side") == "left" and state == "succeeded"
-                 and finite_number(progress) and progress == 1.)
-    if job.get("error") or not (left_pose or (job.get("kind") == "joints" and (state == "succeeded" or cancelled))):
+    # Only a new visual session may start after an earlier successful same-arm adjustment.
+    pose = (allow_pose in ("left", "right") and targets == pour_targets(allow_pose)
+            and job.get("kind") == "pose-"+allow_pose
+            and job.get("side") == allow_pose and state == "succeeded"
+            and finite_number(progress) and progress == 1.)
+    if job.get("error") or not (pose or (job.get("kind") == "joints" and (state == "succeeded" or cancelled))):
         raise RobotError(f"关节任务完成状态无法确认，状态 {state}，进度 {progress}")
     finished = job.get("finished")
     if not finite_number(finished):
@@ -59,7 +62,8 @@ def joint_arrival(status, angles, targets, *, allow_left_pose=False):
     return fresh and error <= JOINT_TOL_DEG, error
 
 
-def check_pose(console, *, height=None, targets=None, held=None, for_drive=False):
+def check_pose(console, *, height=None, targets=None, held=None, for_drive=False,
+               verified_warnings=None, release_job_id=None):
     """每次交接都在释放控制权后读取反馈，等待动作结束后的关节采样。"""
     observe = pose_observer(held, logging.getLogger(__name__))
     required = ("health", "lift", "mode", "left_joints", "right_joints")
@@ -80,16 +84,34 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
         if not finite_number(actual) or (height is not None and abs(actual - height) > .005):
             raise RobotError(f"升降高度不符，实测 {actual} m，目标 {height} m")
         angles = {side: joint_degrees(status, side) for side in HOME_DEG}
+        if release_job_id is not None:
+            # 移动结束只有升降任务，仍须核实双臂保持回零。移动准备可能在右臂回零后失去租约。
+            kind = "lift" if targets is None else "joints"
+            finished = job.get("finished")
+            if (job.get("id") != release_job_id or job.get("kind") != kind
+                    or job.get("state") != "succeeded" or job.get("error")
+                    or not finite_number(finished) or status.get("mine") is not False):
+                raise RobotError("释放异常后无法确认原任务成功结束或控制权已释放")
+            if any(status["reading_times"][key] < finished for key in required):
+                if monotonic() >= deadline:
+                    raise RobotTimeout("释放异常后未收到任务结束后的新姿态反馈")
+                sleep(.2)
+                continue
+            if targets is None and max(abs(q) for arm in angles.values() for q in arm) > JOINT_TOL_DEG:
+                raise RobotError("移动结束后双臂未保持回零姿态")
         if targets is None:
             break
         arrived, error = joint_arrival(status, angles, targets)
-        if targets == POUR_POSE_DEG:
+        if targets in (POUR_POSE_DEG, RIGHT_POUR_POSE_DEG):
             first = warnings is None
             if first:
                 warnings = site_warnings(status)
             healthy(status, warnings=warnings)
             if first and warnings:
-                confirm_site_warnings(warnings, HumanConfirmation())
+                if verified_warnings is None:
+                    confirm_site_warnings(warnings, HumanConfirmation())
+                elif not warnings <= verified_warnings:
+                    raise RobotError("未经核实的组件告警")
                 deadline = monotonic() + 5.
                 continue  # Discard the snapshot taken before the operator's response.
         if arrived:
@@ -98,6 +120,13 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
             raise RobotTimeout(f"未确认双臂到位，最大关节偏差 {error:.2f}°")
         sleep(.2)
     console.stationary(for_drive=for_drive)
+    if release_job_id is not None:
+        last = console.status()
+        final_job = last.get("job") or {}
+        if (last.get("owned") is not False or last.get("mine") is not False
+                or final_job.get("id") != release_job_id or final_job.get("state") != "succeeded"
+                or final_job.get("error")):
+            raise RobotError("停稳复核期间已被接管或任务已变化")
     print(f"已停稳，机身 {actual*100:.2f} cm，控制权已释放", flush=True)
     result = dict(height_m=actual, joints_deg=angles)
     if targets is not None:
@@ -121,34 +150,76 @@ def check_start(console, server, expected, *, auto_localize=False):
     print("连续 3 帧地图位姿符合本次路线起点要求。", flush=True)
 
 
-def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None):
-    if drive_resume and (steps != CARRY or held != "left" or auto_localize):
-        raise ValueError("断点恢复仅允许左爪持瓶去程底盘移动")
-    offset = len(log["steps"])
-    for number, (action, label) in enumerate(steps, offset+1):
-        print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
-        step = dict(trial=action, start=monotonic(), ok=False)
-        log["steps"].append(step)
+def _pose_job(console, action, held, carry, step):
+    """仅在释放控制权被拒绝时返回待复核的任务编号，不重复执行动作。"""
+    try:
         if action == "prepare":
-            prepare_move(console, held)
-            step["pose"] = check_pose(console, height=.50, targets=HOME_DEG, held=held)
+            prepare_move(console, held, carry=carry)
         elif action == "finish":
-            finish_move(console, held)
-            step["pose"] = check_pose(console, height=.40, held=held)
+            finish_move(console, held, carry=carry)
         elif action == "pour_pose":
-            prepare_pour_pose(console, held, empty_grippers_confirmed=held is None, wait_for_success=True)
-            step["pose"] = check_pose(console, height=.40, targets=POUR_POSE_DEG, held=held)
+            prepare_pour_pose(console, held, empty_grippers_confirmed=held is None,
+                              wait_for_success=True, carry=carry)
         else:
-            step.update(samples=[], stages=[], backend="sdk", server=server)
-            if drive_resume:
-                step.update(resume_stage=drive_resume.stage, resume_progress_m=drive_resume.progress_m)
-                live_compare.execute(console, server, step, resume=drive_resume, manual_resume=True)
+            raise ValueError("未知的姿态动作")
+    except ReleaseDenied as exc:
+        recovery = step["release_recovery"] = dict(error=str(exc), job_id=exc.job_id, verified=False)
+        if exc.prior is not None:
+            recovery["prior"] = f"{type(exc.prior).__name__} {exc.prior}"
+            print("释放前异常", recovery["prior"], flush=True)
+        if not exc.job_id:
+            raise
+        print(f"{exc}，只读复核原任务、控制权、负载和目标姿态。", flush=True)
+        return exc.job_id
+    return None
+
+
+def _drive(console, server, step, auto_localize, drive_resume):
+    step.update(samples=[], stages=[], backend="sdk", server=server)
+    if drive_resume:
+        step.update(resume_stage=drive_resume.stage, resume_progress_m=drive_resume.progress_m)
+    live_compare.execute(console, server, step, auto_localize=auto_localize,
+                         resume=drive_resume, manual_resume=drive_resume is not None)
+    if not step.get("stopped") or not step.get("released"):
+        raise RobotError("未确认底盘停稳与控制权释放")
+
+
+def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, drive_resume=None,
+        route_session=None, carry=None, verified_warnings=None, progress=None):
+    """姿态任务用 console。共享会话可为停稳复核和行驶提供独立的底盘授权。"""
+    if drive_resume and (steps not in (CARRY, RETURN[1:]) or held not in ("left", "right")):
+        raise ValueError("断点恢复仅允许单爪持瓶去程行驶或回程行驶及移动结束动作")
+    offset = len(log["steps"])
+    with ExitStack() as reservations:
+        route = None
+        for number, (action, label) in enumerate(steps, offset+1):
+            # Keep the post-lift check and the following drive on one reservation.
+            pose_job = action in ("prepare", "finish", "pour_pose")
+            if pose_job:
+                reservations.close()
+                route = None
+            if progress is None:
+                print(f"[{number}/{offset+len(steps)}] {label}", flush=True)
             else:
-                live_compare.execute(console, server, step, auto_localize=auto_localize)
-            if not step.get("stopped") or not step.get("released"):
-                raise RobotError("未确认底盘停稳与控制权释放")
-            step["pose"] = check_pose(console, height=.50, held=held)
-        step.update(ok=True, duration_s=monotonic() - step["start"])
+                progress(action)
+            step = {"trial": action, "start": monotonic(), "ok": False}
+            log["steps"].append(step)
+            job_id = _pose_job(console, action, held, carry, step) if pose_job else None
+            height = .40 if action in ("finish", "pour_pose") else .50
+            targets = HOME_DEG if action == "prepare" else None
+            if action == "pour_pose":
+                targets = pour_targets(held)
+
+            if route is None:
+                route = console if route_session is None else reservations.enter_context(route_session(action))
+            if not pose_job:
+                _drive(route, server, step, auto_localize, drive_resume)
+            step["pose"] = check_pose(route, height=height, targets=targets, held=held,
+                                      verified_warnings=verified_warnings, release_job_id=job_id)
+            if job_id is not None:
+                step["release_recovery"]["verified"] = True
+                print("释放异常后复核通过，继续下一阶段，不重发姿态指令。", flush=True)
+            step.update(ok=True, duration_s=monotonic() - step["start"])
 
 
 def main(argv=None):

@@ -13,6 +13,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, get_args
 
+from .diagnostics import ROUTES, failed_step, failure_text, route_evidence, stop_request
 from .types import Mode, Scenario, Task
 
 Record = dict[str, Any]
@@ -42,10 +43,14 @@ class Summary:
     stop_confirmed: bool | None
     stop_error: str | None
     runtime_error: str | None
+    failed_step: str | None
+    route_stopped: bool | None
+    route_released: bool | None
+    stop_request: str | None
 
 
 def _boundaries(paths: Iterable[Path]) -> dict[str, dict[str, Record]]:
-    # Keep only task boundaries. Feedback samples can be much larger than results.
+    # Keep task boundaries and compact route checks, never the sample history.
     runs: dict[str, dict[str, Record]] = {}
     for path in paths:
         with path.open("rb") as stream:
@@ -62,6 +67,15 @@ def _boundaries(paths: Iterable[Path]) -> dict[str, dict[str, Record]]:
                     continue
                 kind = row.get("kind")
                 run_id = row.get("run_id")
+                if (kind == "route_feedback" and isinstance(run_id, str)
+                        and row.get("route") in ROUTES):
+                    pair = runs.setdefault(run_id, {})
+                    route = row["route"]
+                    checks = route_evidence(row)
+                    if route in pair and pair[route] != checks:
+                        raise ValueError(f"{path}:{number} 运行 {run_id} 的 {route} 停稳或释放记录冲突")
+                    pair[route] = checks
+                    continue
                 if kind is None and row.get("mode") == "mock" and "task" in row:
                     # controller.run --mode mock saves a single TaskResult per session.
                     kind, run_id = "result", row.get("session_id")
@@ -73,7 +87,7 @@ def _boundaries(paths: Iterable[Path]) -> dict[str, dict[str, Record]]:
                 if kind in pair and pair[kind] != row:
                     raise ValueError(f"{path}:{number} 运行 {run_id} 的 {kind} 记录冲突")
                 pair[kind] = row
-    return runs
+    return {key: pair for key, pair in runs.items() if "start" in pair or "result" in pair}
 
 
 def _judges(path: Path) -> dict[str, float]:
@@ -125,6 +139,10 @@ def _summary(run_id: str, pair: dict[str, Record], judge: float | None) -> Summa
     if result and any(type(result.get(k)) is not bool for k in ("success", "completed", "goal_reached")):
         raise ValueError("任务结果缺少有效的状态字段")
     pour, stop = result.get("pour") or {}, result.get("stop") or {}
+    step = result.get("failed_step")
+    if "failed_step" not in result:
+        step = failed_step(result.get("failed_at"), events)
+    route = pair.get(step, {}) if step in ROUTES else {}
     # Never substitute an intermediate reading when the final reading is unknown.
     measured = pour.get("measured_ml")
     if measured is not None and (type(measured) not in (float, int) or not isfinite(measured) or measured < 0):
@@ -143,6 +161,9 @@ def _summary(run_id: str, pair: dict[str, Record], judge: float | None) -> Summa
         failed_at=result.get("failed_at"), reason=result.get("error") or pour.get("error"),
         stop_reason=stop.get("reason"), stop_confirmed=stop.get("confirmed"),
         stop_error=result.get("stop_error"), runtime_error=result.get("runtime_error"),
+        failed_step=step, stop_request=stop.get("request_status") or stop_request(stop),
+        route_stopped=result.get("route_stopped", route.get("route_stopped")),
+        route_released=result.get("route_released", route.get("route_released")),
     )
 
 
@@ -194,8 +215,8 @@ def _report(rows: list[Summary]) -> None:
             if r.judge_ml is not None:
                 print(f"    裁判 {_show(r.judge_ml, ' mL')}  误差 {_show(r.judge_error_pct, '%')}")
             details = [r.failed_at, r.reason, r.stop_reason, r.stop_error, r.runtime_error]
-            if r.stop_confirmed is False:
-                details.append("停稳未确认")
+            details.append(failure_text(r.failed_step, r.route_stopped, r.route_released,
+                                        r.stop_request, r.stop_confirmed))
             if any(details):
                 print("    " + " | ".join(dict.fromkeys(str(d) for d in details if d)))
 

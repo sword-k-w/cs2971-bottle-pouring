@@ -73,7 +73,7 @@ def validate_pick(held: HeldBottle, session_id: str, color: Color) -> str:
     detection = held.initial_detection
     if detection is None:
         raise ValueError("missing_original_slot")
-    if (held.session_id != session_id or held.arm != "left"
+    if (held.session_id != session_id or held.arm != detection.side
             or held.color != color or detection.target_color != color):
         raise ValueError("held_bottle_mismatch")
     if not detection.position:

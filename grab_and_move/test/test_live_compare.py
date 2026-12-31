@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from grab_and_move.test import live_compare as live
+from grab_and_move.route_execution import run_stage
 from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.test.simulate_tracking import advance
 from robot.errors import RobotError, TransientReadError
@@ -129,6 +130,43 @@ class LiveCompareTests(TestCase):
         self.assertLessEqual(set(self.rig.calls), {"status", "status?page=arms", "rpc"})
         self.assertEqual(self.cli("--summary"), 0)
         self.assertIn("check console 1/2 30/60", self.output.getvalue())
+
+    def test_recovery_discards_entire_probe_after_one_slow_frame(self):
+        r = self.rig
+        delays = iter([0., .204, 0., 0., 0., 0.])
+
+        def read():
+            r.sleep(next(delays))
+            return r.pose()
+
+        log = dict(start=r.now, samples=[])
+        live.route_probe(r, NS(_read=read), log, auto_localize=True, recovering=True)
+        failed, = log["failed_probes"]
+        self.assertEqual(len(failed), 3)
+        self.assertTrue(failed[1]["transient_read"])
+        self.assertFalse(failed[1]["map_unavailable"])
+        self.assertNotIn("pose", failed[1])
+        self.assertEqual(len(log["samples"]), 3)
+        self.assertGreater(log["samples"][0]["stamp_ns"], failed[-1]["stamp_ns"])
+        self.assertNotIn("control/acquire", r.calls)
+
+    def test_slow_map_retries_only_during_recovery_and_stops_after_three_groups(self):
+        r = self.rig
+
+        def slow():
+            r.sleep(.204)
+            return r.pose()
+
+        for recovering, groups in ((False, 1), (True, 3)):
+            with self.subTest(recovering=recovering):
+                log = dict(start=r.now, samples=[])
+                read = Mock(side_effect=slow)
+                with self.assertRaisesRegex(RobotError, "slow_map_feedback"):
+                    live.route_probe(r, NS(_read=read), log, auto_localize=True, recovering=recovering)
+                self.assertEqual(read.call_count, groups * 3)
+                self.assertNotIn("localization_restart", log)
+                self.assertNotIn("control/acquire", r.calls)
+                self.assertFalse(r.commands)
 
     def localization_rpc(self, key, *, timeout_s=1., **data):
         r = self.rig
@@ -358,6 +396,58 @@ class LiveCompareTests(TestCase):
                 self.assertTrue(any(v or w for v, w in tail))
                 self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
 
+    def test_ordinary_stop_rechecks_map_gap_on_original_lease(self):
+        def gap(r, n):
+            if n == 2:
+                r.sleep(.151)
+
+        rc, log, _ = self.run_interruption(gap)
+        self.assertEqual(rc, 0, self.errors.getvalue())
+        event, = log["recoveries"]
+        first, second = event["attempts"]
+        self.assertEqual(first["map_gap_ms"], 251.)
+        self.assertEqual(second["attempt"], 2)
+        self.assertTrue(event["verified"])
+        self.assertLess(event["pause_s"], 6.)
+        self.assertNotIn("map_interruptions", log)
+
+    def test_recovery_reprojects_behind_old_progress_without_driving_back_to_checkpoint(self):
+        stage = live.load_standard_route("return_home").stages[1]
+
+        def shifted(r, n):
+            if n == 1:
+                r.p = stage.reference[4]
+
+        rc, log, tail = self.run_interruption(shifted, straight=True)
+        self.assertEqual(rc, 0, log.get("error"))
+        event, = log["recoveries"]
+        self.assertLess(event["projected_progress_m"], event["progress_m"]-.25)
+        self.assertGreater(tail[1][0], 0)
+        self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
+    def test_recovery_at_turn_goal_sends_zero_and_advances_once(self):
+        stage = live.load_standard_route("return_home").stages[2]
+
+        def at_goal(r, n):
+            if n == 1:
+                r.p = stage.goal
+
+        rc, log, tail = self.run_interruption(at_goal)
+        self.assertEqual(rc, 0, log.get("error"))
+        self.assertEqual(tail[1], (0., 0.))
+        self.assertGreater(tail[2][0], 0)
+        self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
+    def test_map_gap_while_driving_still_aborts_before_next_command(self):
+        stage = live.load_standard_route("to_tray_2").stages[3]
+        base, guard, recover = Mock(), Mock(), Mock()
+        guard.health.side_effect = [False, True]
+        base.get_map_pose.side_effect = [NS(**vars(stage.start), stamp_ns=ns) for ns in (0, 251_000_000)]
+        with self.assertRaisesRegex(RobotError, "地图位姿跳变或断帧"):
+            run_stage(base, guard, None, 4, stage, standard_route=True, recover=recover)
+        base.set_base_velocity.assert_called_once()
+        recover.assert_not_called()
+
     def test_separate_sdk_outages_reset_after_verified_motion(self):
         r = self.rig
         r.p = live.load_standard_route("return_home").start
@@ -428,10 +518,10 @@ class LiveCompareTests(TestCase):
         self.assertEqual(sum(bool(v or w) for v, w in self.rig.commands), 1)
         self.assertEqual(self.rig.commands[-1], (0., 0.))
 
-    def test_position_change_after_502_never_restarts(self):
+    def test_off_route_after_502_never_restarts(self):
         rc, log, tail = self.run_interruption(lambda r, n: setattr(r, "p", live.BaseGoal(1., 1., 0.)))
         self.assertEqual(rc, 1)
-        self.assertIn("起点不符", log["error"])
+        self.assertIn("偏离当前转向区域", log["error"])
         self.assertFalse(any(v or w for v, w in tail))
 
     def test_resume_from_interrupted_log_and_reject_wrong_location(self):

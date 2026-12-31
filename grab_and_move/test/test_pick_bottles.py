@@ -20,9 +20,9 @@ from robot.fixtures import sample_feedback, sample_frames
 COLORS = get_args(Color)
 SIDES = ("left", "right")
 LABEL = {"red": "红", "green": "绿", "blue": "蓝", "yellow": "黄", "left": "左", "right": "右"}
-ACTION = {"close_empty": "空载闭合", "open": "张开", "close": "闭合", "grasp": "斜向接近", "lift": "抬升",
-          "stage": "移至盘左侧", "lower": "放至桌面", "retreat": "撤离",
-          "regrasp": "水平重抓", "transfer": "移至机身前方", "receive": "水平接瓶"}
+ACTION = {"close_empty": "空载闭合", "open": "张开", "close": "闭合", "above_bottle": "到瓶上方", "grasp": "接近瓶身", "lift": "抬升",
+          "stage": "移至盘同侧", "lower": "放至桌面", "retreat": "撤离",
+          "regrasp": "重抓到位", "transfer": "移至机身前方", "receive": "水平接瓶"}
 RGB = {"red": b"\xff\x00\x00", "green": b"\x00\xff\x00",
        "blue": b"\x00\x00\xff", "yellow": b"\xff\xff\x00"}
 ZERO = (0., 0., 0.)
@@ -43,26 +43,20 @@ def expected_steps(side, far):
     x = .50 if far else .36
     left, right = SIDES
 
-    def move(arm, action, x, y, z, pitch=30.):
+    def move(arm, action, x, y, z, pitch=0. if far else 30.):
         return Step(arm, action, EndPose(arm+"_zero", (x, y, z), (0., pitch, 0.)))
 
-    if side == left:
-        # 桌面暂放处瓶心距中线 31 cm，瓶身与盘沿净距 10 cm。
-        return [
-            Step(left, "open"), move(left, "grasp", x, -.12, .12), Step(left, "close"),
-            move(left, "lift", x, -.12, .22), move(left, "stage", x, .11, .22),
-            move(left, "lower", x, .11, .105), Step(left, "open"),
-            move(left, "retreat", x-.12, .11, .175),
-            move(left, "regrasp", x, .11, .06, 0.), Step(left, "close"),
-            move(left, "lift", x, .11, .16, 0.),
-        ]
-    # 盘底高 1.5 cm，右爪抓瓶底上方 16.5 cm，左爪在瓶底上方 7 cm 接瓶。
+    y = -.12 if side == left else .12
+    table = .11 if side == left else -.11
+    approach = [move(side, "above_bottle", x, y, .24)] if far else []
+    retreat = [] if far else [move(side, "retreat", x-.12, table, .175)]
     return [
-        Step(right, "open"), move(right, "grasp", x, .12, .18), Step(right, "close"),
-        move(right, "lift", x, .12, .33), move(right, "transfer", .30, .20, .33),
-        Step(left, "open"), move(left, "receive", .30, -.20, .235, 0.),
-        Step(left, "close"), Step(right, "open"), move(right, "retreat", .21, .12, .36),
-        Step(right, "close_empty"),
+        Step(side, "open"), *approach, move(side, "grasp", x, y, .12), Step(side, "close"),
+        move(side, "lift", x, y, .22), move(side, "stage", x, table, .22),
+        move(side, "lower", x, table, .105), Step(side, "open"),
+        *retreat,
+        move(side, "regrasp", x, table, .06, 0.), Step(side, "close"),
+        move(side, "lift", x, table, .16, 0.),
     ]
 
 
@@ -124,9 +118,6 @@ class PickTrial:
             check(name == "identify_bottle" and self.seq == 1, "首轮应仅识别")
             check(data["target_color"] == self.color and "side" not in data, "识别请求目标有误")
             reply = self.detection
-        elif name == "inspect_left_grip":
-            check(self.side == "right" and self.index == len(self.steps), "交接未结束就检查夹持质量")
-            reply = dict(capture_seq=self.seq, secure=True, middle=True, parallel=True)
         else:
             step = self.steps[self.index]
             arm, goal = step.arm, step.goal
@@ -175,11 +166,9 @@ class PickTrial:
         check(self.requests > 0 and self.steps[self.index] == Step(arm, action), "开闭爪顺序错误")
         if action == "close":
             self.held.add(arm)
-        elif action == "close_empty":
-            check(arm == "right" and self.held == self.verified == {"left"}, "空爪闭合前左爪未独立持瓶")
         else:
-            if arm == "right" and arm in self.held:
-                check(self.verified == set(SIDES), "双爪尚未确认夹稳就松开右爪")
+            if arm in self.held:
+                check(self.verified == {arm}, "暂放松爪前未确认夹稳")
             self.held.discard(arm)
         self.verified.clear()
         self.trace.append(f"{LABEL[arm]}爪{ACTION[action]}")
@@ -202,12 +191,12 @@ class PickTrial:
         client = Mock()
         client.chat.completions.create.side_effect = self.respond
         held = pick_bottle(self, self.color, console=self, planner=gpt_pose_planner(client, "offline"))
-        check(self.index == len(self.steps) and self.requests == self.moves+1+(self.side == "right"),
+        check(self.index == len(self.steps) and self.requests == self.moves+1,
               "流程或规划轮次不完整")
         check(held.initial_detection.position == self.detection["position"], "原瓶位有误")
         check(held.color == self.color and held.initial_detection.side == self.side, "持瓶记录有误")
-        check(held.arm == "left" and self.held == self.verified == {"left"} and held.opening_rad == .2,
-              "结束时应由左爪单独夹稳")
+        check(held.arm == self.side and self.held == self.verified == {self.side} and held.opening_rad == .2,
+              "结束时应由同侧爪单独夹稳")
         return held
 
 
@@ -252,7 +241,7 @@ def main(argv=None):
                 print(f"失败  第 {trial.index+1} 步  {type(exc).__name__}  {exc}")
             else:
                 passed += 1
-                print(f"通过  识别 1 次，规划并移动 {trial.moves} 次，最终左爪持瓶")
+                print(f"通过  识别 1 次，规划并移动 {trial.moves} 次，最终{LABEL[side]}爪持瓶")
             print(" → ".join(trial.trace))
     print(f"\n通过 {passed}/{total}，失败 {total-passed}")
     return int(passed != total)

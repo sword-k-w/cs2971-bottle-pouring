@@ -15,6 +15,7 @@ env/
 *.whl
 
 # Local reference documents; project documentation remains tracked
+/Wallx API + 推理教程.pdf
 /docs/WALL-OSS-*.pdf
 /docs/system-design.md
 
@@ -27,6 +28,7 @@ env/
 # Local X1 deployment settings and experiment records
 /controller/live.local.json
 /logs/live*.jsonl
+/pouring/data/pour-result.json
 /logs/x1-*.jsonl
 /logs/*.csv
 

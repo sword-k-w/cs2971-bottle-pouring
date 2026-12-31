@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from robot.errors import RobotError, RobotTimeout
 from robot.types import Arm
 
-from .console_feedback import finite_number, fresh_stamp, pose_observer
+from .console_feedback import CarryMonitor, finite_number, fresh_stamp, pose_observer
 from .pick import HeldBottle
 from .pour_console import PourConsole
 
@@ -54,10 +54,10 @@ def _wait_job(console, observe, before, job_id, kind, timeout_s, *, height_m=Non
         return status
 
 
-def _move_pose(console, held, height_m, *, home_arms):
+def _move_pose(console, held, height_m, *, home_arms, carry):
     if isinstance(console, str):
         console = PourConsole(console)
-    observe = pose_observer(held, _TRACE)
+    observe = pose_observer(held, _TRACE, carry=carry)
 
     def check_start(status):
         observe(status)
@@ -90,11 +90,13 @@ def _move_pose(console, held, height_m, *, home_arms):
                 status = _wait_job(console, observe, status, job_id, "joints", 50.)
 
 
-def prepare_move(console: PourConsole | str, held: HeldBottle | Arm | None = None) -> None:
+def prepare_move(console: PourConsole | str, held: HeldBottle | Arm | None = None, *,
+                 carry: CarryMonitor | None = None) -> None:
     """机身升至 50 cm，再依次将右臂、左臂的六个关节回零。空爪时省略 held。"""
-    _move_pose(console, held, .50, home_arms=True)
+    _move_pose(console, held, .50, home_arms=True, carry=carry)
 
 
-def finish_move(console: PourConsole | str, held: HeldBottle | Arm | None = None) -> None:
+def finish_move(console: PourConsole | str, held: HeldBottle | Arm | None = None, *,
+                 carry: CarryMonitor | None = None) -> None:
     """底盘停稳后将机身降至 40 cm，保持双臂和夹爪指令不变。"""
-    _move_pose(console, held, .40, home_arms=False)
+    _move_pose(console, held, .40, home_arms=False, carry=carry)

@@ -1,6 +1,7 @@
 """Offline adapter tests on synthetic samples. No live data, SDK, sockets or calibration."""
 
 import unittest
+from dataclasses import replace
 
 from robot.x1_offline import (
     REFERENCE_GRIPPER_RANGE,
@@ -281,6 +282,16 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(result.feedback)
         self.assertTrue(any("span" in warning for warning in result.warnings))
 
+    def test_skew_is_advisory_only_with_per_reading_age_check(self):
+        data = make_round(head=device({"pitch": 0.0, "yaw": 0.0}, 101.5))
+        limits = replace(LIMITS, sync_warning_only=True)
+        self.assertIn("sampling_out_of_sync", adapt(data, limits=limits, now_s=101.6).rejections)
+        limits = replace(limits, max_age_s=2.0)
+        self.assertIn("sampling_out_of_sync", adapt(data, limits=limits).rejections)
+        self.assertTrue(adapt(data, limits=limits, now_s=101.6).usable)
+        self.assertIn("future_sample", adapt(data, limits=limits, now_s=101.4).rejections)
+        self.assertIn("stale_sample", adapt(data, limits=limits, now_s=102.0).rejections)
+
     def test_untimed_sample_rejected(self):
         round_data = make_round()
         entry = round_data["joints"]
@@ -442,6 +453,21 @@ class AdapterTests(unittest.TestCase):
             adapt(make_round(start={"received": 1.0}))
         with self.assertRaises(ValueError):
             adapt(make_round(), now_s=float("nan"))
+
+    def test_cached_entries_are_exempt_from_sync_and_stale(self):
+        data = make_round(99.5)
+        old = make_round(90.0)
+        for name in ("joints", "lift", "head"):
+            data[name] = {**old[name], "cached": True}
+        result = adapt(data, now_s=100.5, limits=STALE_LIMITS)
+        self.assertTrue(result.usable)
+        self.assertEqual(result.cached, frozenset({"joints", "lift", "head"}))
+        self.assertIn("cached readings: head, joints, lift", result.warnings)
+        self.assertEqual(result.time_sources["base"], "device")
+
+    def test_fresh_entries_keep_stale_rejection(self):
+        result = adapt(make_round(95.0), now_s=100.5, limits=STALE_LIMITS)
+        self.assertIn("stale_sample", result.rejections)
 
 
 class ReferenceKinematicsTests(unittest.TestCase):

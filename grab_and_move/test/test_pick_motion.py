@@ -75,8 +75,10 @@ class PickMotionTest(TestCase):
     def test_sideways_lift_rejected(self):
         send = Mock()
         reply = dict(capture_seq=4, tcp_m=(.02, 0., .05), rpy_deg=ZERO)
-        with self.assertRaises(RobotError):
-            run(Mock(return_value=reply), send, TcpPose((0., 0., .1), ZERO), "lift")
+        start = Measurement(4, START.pose, {}, arm="right", grip_verified=True)
+        with self.assertRaisesRegex(RobotError, "偏离当前动作路径"):
+            move_to(start, TcpPose((0., 0., .1), ZERO), send, planner=Mock(return_value=reply),
+                    stage="transfer", action="lift", tolerance_m=.002, tolerance_deg=.5)
         send.assert_not_called()
 
     def test_no_retry_after_unconfirmed_or_stale_feedback(self):

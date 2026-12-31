@@ -33,7 +33,7 @@ from .flow_alignment import (
     read_probe,
 )
 from .robot import X2_RPC_TIMEOUT_S, X2JointPourer
-from .source_level import SourceLevelAnglePlanner
+from .source_level import FixedStartAnglePlanner, SourceLevelAnglePlanner
 from .standalone_motion import describe_failure, request_hold
 
 
@@ -448,7 +448,7 @@ class ExecutorFlowAligner:
         config: FlowAlignmentConfig | None = None,
         *,
         corrector: AlignmentCorrector | None = None,
-        angle_planner: SourceLevelAnglePlanner | None = None,
+        angle_planner: SourceLevelAnglePlanner | FixedStartAnglePlanner | None = None,
         sleep_fn: Callable[[float], None] = sleep,
         progress: Callable[[str], None] | None = None,
     ) -> None:
@@ -619,7 +619,7 @@ class VolumeAngleSearcher:
 
     def __init__(
         self,
-        angle_planner: SourceLevelAnglePlanner,
+        angle_planner: SourceLevelAnglePlanner | FixedStartAnglePlanner,
         probe_profile: PourProfile,
         config: VolumeAngleSearchConfig | None = None,
         *,

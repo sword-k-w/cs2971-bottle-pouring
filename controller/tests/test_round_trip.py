@@ -238,7 +238,7 @@ class RoundTripTests(unittest.TestCase):
         plan = site_pour.build_pulses(TASK)
         self.assertIs(plan.bind, site_pour.bind_pulses)
         wrist = Mock()
-        with self.assertRaisesRegex(ValueError, "expected_live_left_preparation"):
+        with self.assertRaisesRegex(ValueError, "expected_live_preparation"):
             plan.bind(Mock(mode="live"), SimpleNamespace(arm="right"), Mock(), wrist)
         wrist.rotate_j6_to.assert_not_called()
 
@@ -252,7 +252,7 @@ class SharedLeaseTests(ConsoleCase):
         def pick(devices, color):
             grip = devices.gripper.close("left", context=action(devices))
             self.assertEqual(grip.status, "SUCCEEDED")
-            held.append(replace(picked(devices.session_id, "right_near"), opening_rad=.5))
+            held.append(replace(picked(devices.session_id, "left_near"), opening_rad=.5))
             return held[0]
 
         def observe(devices, bottle):
@@ -277,7 +277,7 @@ class SharedLeaseTests(ConsoleCase):
                 status["readings"]["left_joints"]["position"] = self.posts[4]["targets"][0]
 
         start = POUR_POSE_DEG["left"]
-        approach = SimpleNamespace(joints_deg=start, preview=SimpleNamespace(
+        approach = SimpleNamespace(pose=SimpleNamespace(frame="left_zero"), joints_deg=start, preview=SimpleNamespace(
             problem=None, start_j6_deg=start[5], end_j6_deg=start[5]+30))
 
         def align(devices, ready):
