@@ -139,32 +139,62 @@ class LiveRoundTripScriptTests(TestCase):
                 self.assertEqual(result.returncode, 0 if answer == "DONE" else 1, result.stderr)
                 self.assertEqual(calls.read_text().splitlines(), steps if answer == "DONE" else steps[:2])
 
-    def test_execution_stops_on_first_failure(self):
-        # Neither interpreter can import project modules or contact a device.
+    def run_automatic(self, *args, serial=True, **codes):
+        # Both interpreters are isolated stubs. Only the third command can report a volume outcome.
         for relative in (".venv/bin/python", "exp/.venv/bin/python"):
             stub = self.root / relative
-            stub.parent.mkdir(parents=True)
+            stub.parent.mkdir(parents=True, exist_ok=True)
             stub.write_text("""#!/bin/sh
 if [ "$2" = "-c" ]; then exit 0; fi
-echo "$3" >> calls
-if [ "$3" = "$FAIL" ]; then exit 9; fi
+case "$3" in
+    grab_and_move.test.live_trip) echo "$4" >> calls
+        if [ "$4" = return ]; then exit "${RETURN_CODE:-0}"; fi
+        exit "${OUTBOUND_CODE:-0}" ;;
+    grab_and_move.test.live_pivot) echo pivot >> calls; exit "${PIVOT_CODE:-0}" ;;
+    pouring.live_cli) echo pour >> calls; exit "${POUR_CODE:-0}" ;;
+    grab_and_move.test.live_place) echo place >> calls; exit "${PLACE_CODE:-0}" ;;
+    *) exit 99 ;;
+esac
 """)
             stub.chmod(0o755)
-        modules = ["grab_and_move.test.live_trip", "grab_and_move.test.live_pivot",
-                   "pouring.live_cli", "grab_and_move.test.live_trip", "grab_and_move.test.live_place"]
         calls = self.root / "calls"
-        for fail, expected in (("pouring.live_cli", modules[:3]), ("", modules)):
-            env = {"OPENAI_MODEL": "offline", "OPENAI_API_KEY": "offline", "FAIL": fail,
-                   "LC_ALL": "en_US.UTF-8"}
-            for serial in (False, True):
-                with self.subTest(fail=fail, serial=serial):
-                    calls.write_text("")
-                    if serial:
-                        result = self.run_controller("--execute", "--position", "left_near",
-                                                     "--target-ml", "40", **env)
-                    else:
-                        result = self.run_script("--execute", POSITION="left_near", **env)
-                    self.assertEqual(result.returncode, 9 if fail else 0, result.stderr)
-                    self.assertEqual(calls.read_text().splitlines(), expected)
-                    if fail:
-                        self.assertIn("[3/5 定量倾倒 40 mL] 执行失败，退出码 9。", result.stderr)
+        calls.write_text("")
+        env = dict(OPENAI_MODEL="offline", OPENAI_API_KEY="offline", LC_ALL="en_US.UTF-8", **codes)
+        if serial:
+            result = self.run_controller("--execute", "--position", "left_near", "--target-ml", "40",
+                                         *args, **env)
+        else:
+            result = self.run_script("--execute", *args, POSITION="left_near", **env)
+        return result, calls.read_text().splitlines()
+
+    def test_automatic_pour_handoff_preserves_volume_outcome(self):
+        for serial in (False, True):
+            for args in ((), ("--manual-volume",)):
+                for code in (0, 3):
+                    with self.subTest(serial=serial, args=args, code=code):
+                        result, calls = self.run_automatic(*args, serial=serial, POUR_CODE=str(code))
+                        self.assertEqual(calls, ["outbound", "pivot", "pour", "return", "place"])
+                        self.assertEqual(result.returncode, code, result.stderr)
+                        self.assertNotIn("执行失败", result.stderr)
+                        self.assertEqual("液量未达标" in result.stderr, code == 3)
+                        self.assertEqual("已完成返程和放瓶" in result.stderr, code == 3)
+
+    def test_execution_stops_on_first_failure(self):
+        for serial in (False, True):
+            for code in (1, 2, 9, 130):
+                with self.subTest(serial=serial, code=code):
+                    result, calls = self.run_automatic(serial=serial, POUR_CODE=str(code))
+                    self.assertEqual(result.returncode, code)
+                    self.assertEqual(calls, ["outbound", "pivot", "pour"])
+                    self.assertIn(f"[3/5 定量倾倒 40 mL] 执行失败，退出码 {code}。", result.stderr)
+
+    def test_only_pour_can_continue_on_three_and_later_failures_take_priority(self):
+        steps = ["outbound", "pivot", "pour", "return", "place"]
+        for step, code in (("outbound", 3), ("pivot", 3), ("return", 3), ("place", 3),
+                           ("return", 1), ("place", 2)):
+            with self.subTest(step=step, code=code):
+                result, calls = self.run_automatic(POUR_CODE="3", **{f"{step.upper()}_CODE": str(code)})
+                self.assertEqual(calls, steps[:steps.index(step) + 1])
+                self.assertEqual(result.returncode, code)
+                self.assertIn(f"执行失败，退出码 {code}。", result.stderr)
+                self.assertNotIn("已完成返程和放瓶", result.stderr)
