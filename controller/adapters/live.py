@@ -137,7 +137,7 @@ def build_live_controller(
     else:
         pour = AdaptivePourController(pour_config, aligner=aligner, sleep_fn=sleep_fn, progress=log.progress)
     controller = TaskController(
-        robot=RuntimeSession(runtime, measured_only=policy.measured_only),
+        robot=RuntimeSession(runtime, policy=policy),
         grasp_factory=grasp_factory or (lambda devices: GraspAdapter(
             ExampleGrasp(devices, provider, progress=log.progress))),
         executor_factory=pour_executor,

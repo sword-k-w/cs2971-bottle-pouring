@@ -2,14 +2,24 @@
 
 import json
 from contextlib import nullcontext, redirect_stdout
+from dataclasses import asdict, replace
 from io import StringIO
+from math import radians
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from controller.adapters.live_trip import VisualTravel
 from controller.adapters.vision import Vision
 from controller.live_status import LiveOutput
+from controller.drive_resume import read_resume
+from controller.live_runner import LiveConfig
+from controller.tests.test_live_runner import EXAMPLE
+from controller.types import PourResult, Task
+from grab_and_move.pick_gpt import BottleDetection
+from grab_and_move.prepare_pour import pour_targets
 from grab_and_move import HeldBottle, load_standard_route
 from grab_and_move.console_feedback import CarryMonitor
 from grab_and_move.test import live_pivot
@@ -54,6 +64,7 @@ class TripRecoveryTests(TestCase):
         def synchronized():
             status = readings()
             status.update(job=r.job.copy(), time=r.now, owned=bool(r._token))
+            status["readings"]["lift"]["position"] = r.height
             status["reading_times"] = dict.fromkeys(status["readings"], r.now)
             for side in ("left", "right"):
                 status["readings"][side + "_joints"]["position"] = r.angles[side]
@@ -175,6 +186,660 @@ class TripRecoveryTests(TestCase):
             self.assertTrue(row["ok"])
             self.assertEqual(row["map_interruptions"][0]["attempt"], 1)
             self.assertEqual(row["feedback_errors"][0]["source"], "get_map_pose")
+
+    def interrupted_drive(self, returning=False, *, at_goal=False):
+        self.task = Task("red", 40.)
+        self.config = replace(LiveConfig.load(EXAMPLE), server=self.travel.server, site_module="pouring.site_pour")
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "live.jsonl"
+        detection = BottleDetection(1, "red", "left", (1, 2), (1, 0), (1, 3), "left_near")
+        self.held = replace(self.held, initial_detection=detection)
+        self.pick.grips.update(left=.533, right=0.)
+        r = self.rig
+        if returning:
+            r.p = load_standard_route("return_home").start
+        if at_goal:
+            from grab_and_move.test import live_round_trip
+
+            check = live_round_trip.check_pose
+
+            def check_until_arrival(*args, **kwargs):
+                if r.commands and r._token is None:
+                    raise RobotError("action_interrupted")
+                return check(*args, **kwargs)
+
+            fault = patch.object(live_round_trip, "check_pose", check_until_arrival)
+        else:
+            r.drop_map = lambda: r.mode == 2 and sum(v > 0 for v, w in r.commands) >= 12
+            fault = nullcontext()
+        expected = "action_interrupted" if at_goal else "连续 3 次恢复失败"
+        with fault, self.assertRaisesRegex(RobotError, expected) as failure, self.runtime:
+            self.returning() if returning else self.outbound()
+        r.drop_map = None
+        row = json.loads(self.route_stream.getvalue())
+        meta = dict(mode="live", run_id=row["run_id"], task=asdict(self.task), scenario="test",
+                    manual_pour=False, volume_source="operator")
+        start = dict(meta, kind="start", server=self.config.server, console_port=self.config.console_port,
+                     calibration_id=self.config.runtime.calibration_id, site_module=self.config.site_module,
+                     expected_position="left_near")
+        end = dict(meta, kind="result", failed_step=row["route"], error=str(failure.exception),
+                   failed_at="RETURNING" if returning else "GRASPING", session_id=self.held.session_id,
+                   completed=False, stop=dict(reason=self.runtime.stop_result.reason),
+                   route_stopped=row["stopped"], route_released=row["released"],
+                   pour=asdict(PourResult(True, 40., 40., 3)) if returning else None)
+        self.rows = [start, row, end]
+        if returning:
+            self.rows.insert(1, dict(meta, kind="route_feedback", route="to_tray_2", ok=True))
+        if at_goal:
+            self.feedback_failure(end)
+        return self.load_interruption()
+
+    @staticmethod
+    def feedback_failure(end):
+        end.update(error="action_interrupted", stop=dict(
+            reason="feedback_failed", session_id=end["session_id"], scope="robot", request_status="no_lease"))
+
+    def settled_in_new_session(self):
+        # The preceding run acknowledged zero. Only the restart verified the end pose.
+        self.interrupted_drive(at_goal=True)
+        start, row, end = self.rows
+        drive = row["drive"]
+        last = drive["samples"][-1]
+        final = drive["stages"].pop()
+        drive["read_interruptions"] = [dict(stage=last["stage"], reference=last["pose"],
+                                            progress_m=last["progress_m"], t=last["t"] + .1)]
+        pose = final["actual"]
+        retry = dict(drive, samples=[], stages=[final], resume_stage=last["stage"],
+                     resume_progress_m=last["progress_m"], stop_probe_ok=True, stop_probe_ms=32.,
+                     origin=pose, resume_pose=pose, projected_progress_m=last["progress_m"],
+                     precheck=dict(samples=[dict(pose=pose) for _ in range(3)]), read_interruptions=[])
+        next_end = dict(end, run_id="second", session_id="next")
+        self.feedback_failure(next_end)
+        self.rows.extend([dict(start, run_id="second", resume_run_id=start["run_id"]),
+                          dict(row, run_id="second", sample_count=0, drive=retry,
+                               held=dict(row["held"], session_id="next")), next_end])
+        end.update(stop=dict(reason="route_failed"), error="控制台反馈连续 3 次恢复失败，保持停车。超时")
+        return self.load_interruption()
+
+    def load_interruption(self):
+        self.path.write_text("".join(json.dumps(row) + "\n" for row in self.rows))
+        return read_resume(self.path, self.config, self.task, position="left_near", scenario="test", source="operator")
+
+    def alignment_timeout(self, *, first_run=False):
+        # Old arrival-only logs inherit the original bottle from a preceding drive.
+        previous = self.settled_in_new_session()
+        start = dict(self.rows[0], run_id="alignment", resume_run_id=previous.run_id)
+        row = dict(kind="route_feedback", route="to_tray_2", ok=True, stopped=True, released=True,
+                   arrival_recheck=True, stop_probe_ok=True, sample_count=0,
+                   precheck=self.rows[-2]["drive"]["precheck"])
+        if first_run:
+            self.rows.clear()
+            start["resume_run_id"] = None
+            row.update(arrival_recheck=False, sample_count=25, held=asdict(previous.bind("aligned")),
+                       seen_contact=False)
+        r = self.rig
+        r.height = .40
+        r.angles = {side: list(map(radians, q)) for side, q in pour_targets("left").items()}
+        r.job = dict(kind="joints", state="succeeded", progress=1., finished=r.now-1.)
+        feedback = dict(health="OK", arms={side: dict(positions_rad=q) for side, q in r.angles.items()},
+                        lift=dict(height_m=.40), grippers={
+                            side: dict(opening_rad=self.pick.grips[side], contact="UNKNOWN") for side in r.angles})
+        sample = dict(kind="sample", session_id="aligned", feedback=feedback,
+                      status=dict(motion="VALIDATING", phase="grasp", device="left_arm", request_id="wait"))
+        stop = dict(reason="module_stop", request_status="sent", confirmed=False, scope="robot",
+                    session_id="aligned", request_id="wait")
+        events = [dict(progress=p, state="GRASPING") for p in (
+            "picked position=left_near", "to_tray_2", "prepare_pour_pose", "observe_hold", "approach")]
+        end = dict(start, kind="result", failed_step="approach", failed_at="GRASPING", session_id="aligned",
+                   completed=False, events=events, stop=stop, error="Request timed out.", pour=None)
+        self.rows.append(start)
+        for item in (row, dict(kind="event", progress="approach"), sample,
+                     dict(sample, status=dict(motion="FAULT"), stop_reason="module_stop"), end):
+            self.rows.append(dict(item, run_id="alignment", mode="live"))
+        self.enterContext(patch("controller.drive_resume.PickHTTP", return_value=self.pick))
+        return self.load_interruption()
+
+    def test_alignment_timeout_reads_legacy_parent_and_skips_outbound_jobs(self):
+        resume = self.alignment_timeout()
+        self.assertTrue(resume.approach)
+        self.assertEqual(resume.held.initial_detection.position, "left_near")
+        self.assertEqual(resume.held.session_id, "aligned")
+        self.runtime = build(self.connection)
+        self.held = resume.bind(self.runtime.session_id)
+        self.travel = replace(self.travel, resume=resume)
+        r = self.rig
+        r.calls.clear()
+        commands, jobs = list(r.commands), list(r.jobs)
+        request = r._request_once
+
+        def reply(path, body):
+            return {"ok": True} if path == "stop" else request(path, body)
+
+        with patch.object(r, "_request_once", reply), self.runtime:
+            self.outbound()
+            self.pour_view()
+            self.runtime.reset()
+            self.runtime.finish()
+        self.assertNotIn("sdk_mode", r.calls)
+        self.assertEqual((r.commands, r.jobs), (commands, jobs))
+        self.assertNotIn("prepare_pour_pose", self.events)
+        row = json.loads(self.route_stream.getvalue().splitlines()[-1])
+        self.assertTrue(row["ok"] and row["stop_probe_ok"] and row["released"])
+        self.assertEqual(row["held"]["session_id"], self.runtime.session_id)
+
+        # Another timeout before the first adjustment must remain resumable.
+        start, _, event, sample, final, end = self.rows[-6:]
+        row["run_id"] = "retry"
+        end = dict(end, events=[e for e in end["events"] if e["progress"] != "prepare_pour_pose"],
+                   stop=dict(end["stop"], session_id=self.runtime.session_id))
+        self.rows.extend([dict(start, run_id="retry", resume_run_id=resume.run_id), row])
+        self.rows.extend(dict(item, run_id="retry", session_id=self.runtime.session_id)
+                         for item in (event, sample, final, end))
+        self.assertTrue(self.load_interruption().approach)
+
+    def test_alignment_timeout_checks_prepared_pose_without_acquiring(self):
+        from controller.run import main
+
+        self.alignment_timeout(first_run=True)
+        r = self.rig
+        r.calls.clear()
+        before = self.path.read_bytes()
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("controller.live_runner._execute") as execute, \
+                patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            args = self.resume_args() + ["--check"]
+            self.assertEqual(main(args), 0)
+            r.height = .50
+            self.assertEqual(main(args), 1)
+            r.height = .40
+            r.angles["right"][1] += radians(5)
+            self.assertEqual(main(args), 1)
+            r.angles["right"][1] -= radians(5)
+            self.pick.grips["left"] = 0.
+            self.assertEqual(main(args), 1)
+            execute.assert_not_called()
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_alignment_rejects_motion_bad_grip_missing_evidence_and_pour(self):
+        self.alignment_timeout()
+        _, route, _, sample, final, end = self.rows[-6:]
+        for item, key, value in [
+            (route, "released", False), (route, "stop_probe_ok", False),
+            (end, "pour", {}), (end, "before_pour", {}), (end, "error", "hold_changed"),
+            (end["stop"], "request_status", "unknown"), (end["stop"], "reason", "feedback_failed"),
+            (sample["status"], "motion", "EXECUTING"), (sample, "session_id", "different"),
+            (final["feedback"]["grippers"]["left"], "contact", "NONE"),
+            (final["feedback"]["lift"], "height_m", .5),
+            (final["feedback"]["arms"]["right"], "positions_rad", [0.] * 6),
+        ]:
+            with self.subTest(key=key), patch.dict(item, {key: value}), self.assertRaises(ValueError):
+                self.load_interruption()
+
+    def resume_args(self):
+        site = self.path.with_suffix(".json")
+        site.write_text(json.dumps(asdict(self.config)))
+        return ["--mode", "live", "--config", str(site), "--manual-volume", "--color", "red",
+                "--target-ml", "40", "--scenario", "test", "--position", "left_near",
+                "--resume-drive", str(self.path)]
+
+    def test_offline_drive_resume_and_cancel_never_acquire(self):
+        from controller.run import main
+
+        self.interrupted_drive()
+        args = self.resume_args()
+        leases = list(self.leases)
+        commands = list(self.rig.commands)
+        with patch("controller.live_runner.X1SdkConnection") as sdk, \
+                patch("grab_and_move.test.live_trip.TripConsole", return_value=self.rig) as console, \
+                patch("builtins.input", return_value="NO"):
+            self.assertEqual(main(args), 0)
+            console.assert_not_called()
+            self.assertEqual(main(args + ["--check"]), 0)
+            self.assertEqual(main(args + ["--execute"]), 1)
+            sdk.assert_not_called()
+        self.assertEqual(self.leases, leases)
+        self.assertEqual(self.rig.commands, commands)
+
+    def test_missing_map_check_and_cancel_do_not_acquire_or_append(self):
+        from controller.run import main
+
+        self.settled_in_new_session()
+        args = self.resume_args()
+        before = self.path.read_bytes()
+        r = self.rig
+        r.calls.clear()
+        r.drop_map = lambda: True
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", return_value="NO") as confirm, \
+                patch("controller.live_runner._execute") as execute:
+            self.assertEqual(main(args + ["--check"]), 1)
+            confirm.assert_not_called()
+            self.assertEqual(main(args + ["--execute"]), 1)
+            confirm.assert_called_once()
+            execute.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.restarts)
+
+    def test_arrival_restarts_only_after_two_new_empty_probes_under_confirmation(self):
+        from controller.run import main
+
+        resume = self.settled_in_new_session()
+        r = self.rig
+        r.calls.clear()
+        commands, jobs = list(r.commands), list(r.jobs)
+        missing = r.drop_map = Mock(return_value=True)
+
+        def confirm(_):
+            self.assertEqual(missing.call_count, 3)
+            self.assertNotIn("control/acquire", r.calls)
+            missing.reset_mock()
+            return "RESUME"
+
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", side_effect=confirm), \
+                patch("controller.live_runner._execute", return_value=0) as execute:
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 0, self.output.getvalue())
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[-1].run_id, resume.run_id)
+        self.assertEqual(missing.call_count, 6)
+        self.assertEqual(r.restarts, [len(commands)])
+        self.assertEqual(r.calls.count("control/acquire"), 1)
+        self.assertIsNone(r._token)
+        self.assertEqual((r.commands, r.jobs), (commands, jobs))
+
+    def test_changed_checkpoint_blocks_localization_before_acquire(self):
+        from controller.run import main
+
+        self.interrupted_drive()
+        r = self.rig
+        r.calls.clear()
+        r.drop_map = lambda: True
+
+        def confirm(_):
+            for row in self.rows:
+                row["run_id"] = "other"
+            self.load_interruption()
+            return "RESUME"
+
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", side_effect=confirm) as prompt, \
+                patch("controller.live_runner._execute") as execute:
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 1)
+            prompt.assert_called_once()
+            execute.assert_not_called()
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.restarts)
+
+    def test_one_empty_round_after_confirmation_does_not_restart(self):
+        from controller.run import main
+
+        self.interrupted_drive(True)
+        r = self.rig
+        r.calls.clear()
+        drops = iter([True] * 6)
+        r.drop_map = lambda: next(drops, False)
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", return_value="RESUME"), \
+                patch("controller.live_runner._execute", return_value=0) as execute:
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 0)
+            execute.assert_called_once()
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.restarts)
+
+    def test_localization_timeout_is_not_reported_as_log_failure(self):
+        from controller.run import main
+
+        self.interrupted_drive()
+        before = self.path.read_bytes()
+        self.rig.drop_map = lambda: True
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=self.rig), \
+                patch("builtins.input", return_value="RESUME"), \
+                patch("grab_and_move.test.live_compare.start_localization",
+                      side_effect=TimeoutError("GetMapList")) as start, \
+                patch("sys.stderr", new_callable=StringIO) as errors:
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 1)
+            start.assert_called_once()
+        self.assertIn("续跑现场复核失败，TimeoutError GetMapList", errors.getvalue())
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_relocalized_pose_outside_checkpoint_preserves_log(self):
+        from controller.run import main
+
+        resume = self.settled_in_new_session()
+        before = self.path.read_bytes()
+        r = self.rig
+        r.drop_map = lambda: True
+        r.on_restart = lambda: setattr(r, "p", load_standard_route(resume.route).start)
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", return_value="RESUME"), \
+                patch("controller.live_runner._execute") as execute:
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 1)
+            execute.assert_not_called()
+        self.assertEqual(len(r.restarts), 1)
+        self.assertIsNone(r._token)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_return_cli_appends_original_volume_after_success_and_rejects_replay(self):
+        from controller.live_runner import LiveBindings
+        from controller.run import main
+        from controller.tests.test_live import fake_fk, fake_ik, upright_round
+        from controller.tests.test_live_runner import fake_build
+
+        resume = self.interrupted_drive(True)
+        fake = FakeX1(upright_round())
+        fake.set_gripper("left", .533, 1.)
+        fake.set_gripper("right", 0., 1.)
+        forbidden = Mock(side_effect=AssertionError("unexpected stage"))
+        finish = Mock()
+        hooks = LiveBindings(fake_fk, fake_ik, forbidden, forbidden, forbidden, resume_return=finish)
+        args = self.resume_args() + ["--execute"]
+        with patch("controller.live_runner.X1SdkConnection", return_value=fake) as sdk, \
+                patch("controller.live_runner.build_live_controller", side_effect=fake_build), \
+                patch("controller.live_runner._bindings", return_value=(hooks, self.config.adapter)), \
+                patch("grab_and_move.test.live_trip.TripConsole", return_value=self.rig), \
+                patch("builtins.input", side_effect=["RESUME"]):
+            self.assertEqual(main(args), 0, self.output.getvalue())
+            self.assertEqual(main(args), 1)
+            sdk.assert_called_once()
+        finish.assert_called_once()
+        forbidden.assert_not_called()
+        rows = [json.loads(line) for line in self.path.read_text().splitlines()][len(self.rows):]
+        self.assertEqual(rows[0]["resume_run_id"], resume.run_id)
+        self.assertNotEqual(rows[-1]["session_id"], resume.held.session_id)
+        self.assertTrue(rows[-1]["completed"] and rows[-1]["goal_reached"])
+        self.assertEqual(rows[-1]["pour"], asdict(resume.pour))
+
+    def test_readonly_resume_rejects_wrong_grip_and_arm_pose_before_motion(self):
+        resume = self.interrupted_drive()
+        count = len(self.rig.commands)
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=self.rig):
+            self.pick.grips["left"] += .05
+            with self.assertRaisesRegex(RobotError, "偏离断点"):
+                resume.preview(self.config)
+            self.pick.grips["left"] = .533
+            self.rig.angles["right"][1] = .1
+            with self.assertRaisesRegex(RobotError, "未回零"):
+                resume.preview(self.config)
+        self.assertEqual(count, len(self.rig.commands))
+
+    def mode_preview(self, *, sdk_mode=1, fault="missing", error=None):
+        from unittest.mock import Mock
+        from grab_and_move.test import live_compare
+
+        resume = self.settled_in_new_session()
+        rig = self.rig
+        request = rig._request_once
+        calls = []
+
+        def read_mode(*, timeout):
+            calls.append(timeout)
+            if fault == "timeout":
+                raise TimeoutError()
+            if fault == "slow":
+                rig.sleep(2.1)
+            return NS(mode=sdk_mode)
+
+        def reply(path, body, *, timeout_s):
+            self.assertIn(path, ("status?page=lift-head", "status?page=arms", "status", "rpc"))
+            status = request(path, body, timeout_s=timeout_s)
+            if "readings" in status:
+                if fault == "wrong" or (fault == "conflict" and calls):
+                    status["readings"]["mode"]["mode"] = 2
+                elif fault == "stale":
+                    status["reading_times"]["mode"] -= 3.
+                else:
+                    status["readings"].pop("mode")
+                if fault == "other":
+                    status["readings"].pop("right_joints")
+                if fault == "drift" and calls:
+                    status["readings"]["lift"]["position"] = .42
+            return status
+
+        _, sdk = live_compare.require_sdk()
+        stub = Mock(return_value=NS(get_manipulator_control_mode=read_mode))
+        commands = list(rig.commands)
+        before = self.path.read_bytes()
+        failure = self.assertRaisesRegex(RobotError, error) if error else nullcontext()
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=rig), \
+                patch.object(rig, "_request_once", reply), \
+                patch.object(sdk, "RobotControlStub", stub, create=True), failure:
+            resume.preview(self.config)
+        self.assertEqual(calls, [] if fault in ("other", "wrong") else [1.])
+        self.assertEqual(rig.commands, commands)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_missing_mode_on_arrival_uses_read_only_sdk(self):
+        self.mode_preview()
+
+    def test_stale_mode_on_arrival_uses_read_only_sdk(self):
+        self.mode_preview(fault="stale")
+
+    def test_sdk_wrong_mode_blocks_arrival(self):
+        self.mode_preview(sdk_mode=0, error="SDK 实测机械臂模式 0")
+
+    def test_sdk_timeout_blocks_arrival(self):
+        self.mode_preview(fault="timeout", error="只读复核机械臂模式失败")
+
+    def test_sdk_stale_mode_blocks_arrival(self):
+        self.mode_preview(fault="slow", error="模式反馈过期")
+
+    def test_fresh_wrong_mode_does_not_use_sdk(self):
+        self.mode_preview(fault="wrong", error="请先切换至关节位置模式")
+
+    def test_missing_mode_and_joints_do_not_use_sdk(self):
+        self.mode_preview(fault="other", error="缺失或过期项 mode, right_joints")
+
+    def test_sdk_conflict_with_new_console_sample_blocks_arrival(self):
+        self.mode_preview(fault="conflict", error="模式不一致")
+
+    def test_pose_is_rechecked_after_sdk_mode_read(self):
+        self.mode_preview(fault="drift", error="升降高度不符")
+
+    def test_changed_grip_during_confirmation_never_acquires(self):
+        from controller.run import main
+
+        self.interrupted_drive()
+        def confirm(_):
+            self.pick.grips["left"] = 0.
+            return "RESUME"
+
+        with patch("controller.live_runner.X1SdkConnection") as sdk, \
+                patch("grab_and_move.test.live_trip.TripConsole", return_value=self.rig), \
+                patch("builtins.input", side_effect=confirm):
+            self.assertEqual(main(self.resume_args() + ["--execute"]), 1)
+            sdk.assert_not_called()
+        self.assertEqual(len(self.path.read_text().splitlines()), len(self.rows))
+
+    def test_reject_missing_ack_release_wrong_slot_and_stale_run(self):
+        self.interrupted_drive()
+        for mapping, key, value in [(self.rows[-2]["drive"]["samples"][-1], "write_ms", None),
+                                    (self.rows[-2]["drive"], "released", False),
+                                    (self.rows[-2]["held"]["initial_detection"], "position", "left_far"),
+                                    (self.rows[-1], "failed_step", "pour"),
+                                    (self.rows[-1], "error", "unknown velocity delivery")]:
+            original = mapping[key]
+            mapping[key] = value
+            with self.assertRaises((RobotError, ValueError)):
+                self.load_interruption()
+            mapping[key] = original
+        self.rows.append(dict(self.rows[0], run_id="new"))
+        with self.assertRaises(ValueError):
+            self.load_interruption()
+
+    def test_resume_requires_positive_stop_response_before_velocity(self):
+        resume = self.interrupted_drive()
+        self.runtime = build(self.connection)
+        self.travel = replace(self.travel, resume=resume)
+        self.held = resume.bind(self.runtime.session_id)
+        commands = list(self.rig.commands)
+        with self.assertRaisesRegex(RobotError, "独立停车请求未明确成功"), self.runtime:
+            self.outbound()
+        self.assertEqual(self.rig.commands, commands)
+
+    def resume_drive(self, returning, *, interrupt_again=False):
+        resume = self.interrupted_drive(returning)
+        self.assertEqual(resume.checkpoint.stage, 2)
+        self.assertEqual(bool(resume.pour), returning)
+        self.rig.jobs.clear()
+        self.events.clear()
+        self.route_stream.seek(0)
+        self.route_stream.truncate()
+        self.travel = replace(self.travel, resume=resume, route_log=LiveOutput(self.route_stream).route_feedback)
+        request = self.rig._request_once
+
+        def reply(path, body):
+            if path == "stop":
+                return {"ok": True}
+            return request(path, body)
+
+        self.runtime = build(self.connection)
+        self.held = resume.bind(self.runtime.session_id)
+        failure = self.assertRaisesRegex(RobotError, "连续 3 次恢复失败") if interrupt_again else nullcontext()
+        if interrupt_again:
+            start = len(self.rig.commands)
+            self.rig.drop_map = lambda: self.rig.mode == 2 and len(self.rig.commands) > start + 10
+        with patch.object(self.rig, "_request_once", reply), failure as exc, self.runtime:
+            if returning:
+                self.returning()
+            else:
+                self.outbound()
+                self.pivot.assert_called_once()
+                self.pour_view()
+                self.runtime.reset()
+            self.runtime.finish()
+        self.assertNotIn("prepare_move", self.events)
+        if interrupt_again:
+            row = json.loads(self.route_stream.getvalue())
+            self.rows.extend([dict(self.rows[0], run_id=row["run_id"], resume_run_id=resume.run_id),
+                              row, dict(self.rows[-1], run_id=row["run_id"], error=str(exc.exception),
+                                        session_id=self.runtime.session_id)])
+            latest = self.load_interruption()
+            self.assertEqual(latest.run_id, row["run_id"])
+            self.assertGreater(latest.checkpoint.progress_m, resume.checkpoint.progress_m)
+            self.assertEqual(latest.pour, resume.pour)
+            self.rows[-2]["drive"]["stop_probe_ok"] = False
+            with self.assertRaisesRegex(ValueError, "停车验证"):
+                self.load_interruption()
+            return
+        self.assertIn("finish_move", self.events)
+        self.assertEqual(len(self.rig.jobs), 1 if returning else 3)
+        self.assertLess(self.rig.p.distance(load_standard_route(resume.route).goal), .02)
+        self.assertTrue(any("断点复核通过" in e for e in self.events))
+
+    def test_new_session_finishes_remaining_outbound_and_prepares_pour(self):
+        self.resume_drive(False)
+
+    def test_new_session_finishes_remaining_return_and_lowers_lift(self):
+        self.resume_drive(True)
+
+    def test_second_interruption_requires_verified_previous_checkpoint_and_stop_probe(self):
+        self.resume_drive(True, interrupt_again=True)
+
+    def test_feedback_failure_during_released_route_retry_needs_matching_read(self):
+        prior = self.interrupted_drive()
+        self.feedback_failure(self.rows[-1])
+        self.assertEqual(self.load_interruption(), prior)
+        self.rows[-2]["drive"]["map_interruptions"] = []
+        with self.assertRaises(ValueError):
+            self.load_interruption()
+
+    def test_arrival_rejects_incomplete_or_inconsistent_evidence(self):
+        self.assertTrue(self.settled_in_new_session().arrived)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        for mapping, key, value in [
+            (self.rows[1]["drive"]["samples"][-1], "write_ms", None),
+            (drive, "stop_probe_ok", False), (drive, "released", False),
+            (drive, "stages", []), (drive["stages"][0], "actual", [0., 0., 0.]),
+            (drive["precheck"], "samples", []), (end["stop"], "request_status", "unknown"),
+            (end, "error", "unverified_motion"), (end["stop"], "reason", "lease_expired"),
+        ]:
+            original = mapping[key]
+            mapping[key] = value
+            with self.subTest(key=key), self.assertRaises((RobotError, ValueError)):
+                self.load_interruption()
+            mapping[key] = original
+
+    def resume_at_goal(self, returning=False, *, moved=False, stop_ok=True, lose_map=False):
+        resume = self.interrupted_drive(True, at_goal=True) if returning else self.settled_in_new_session()
+        self.assertTrue(resume.arrived)
+        self.runtime = build(self.connection)
+        self.held = resume.bind(self.runtime.session_id)
+        self.travel = replace(self.travel, resume=resume)
+        r = self.rig
+        r.jobs.clear()
+        r.calls.clear()
+        commands = list(r.commands)
+        request = r._request_once
+
+        def reply(path, body):
+            if path == "stop":
+                if lose_map:
+                    r.drop_map = lambda: True
+                if moved:
+                    r.p = load_standard_route(resume.route).start
+                return {"ok": stop_ok}
+            return request(path, body)
+
+        error = "独立停车请求未明确成功" if not stop_ok else "停稳后位置或航向超差" if moved else None
+        failure = self.assertRaisesRegex(RobotError, error) if error else nullcontext()
+        with patch.object(r, "_request_once", reply), failure, self.runtime:
+            if returning:
+                self.returning()
+            else:
+                self.outbound()
+                self.pivot.assert_called_once()
+                self.pour_view()
+                self.runtime.reset()
+            self.runtime.finish()
+        self.assertEqual(r.commands, commands)
+        self.assertNotIn("sdk_mode", r.calls)
+        if error:
+            self.assertFalse(r.jobs)
+        else:
+            self.assertEqual(r.jobs[0]["target"], .4)
+            self.assertEqual(len(r.jobs), 1 if returning else 3)
+            self.assertTrue(json.loads(self.route_stream.getvalue().splitlines()[-1])["ok"])
+
+    def test_outbound_arrival_across_two_sessions_skips_velocity_and_prepares_pour(self):
+        self.resume_at_goal()
+
+    def test_return_arrival_skips_velocity_and_lowers_lift(self):
+        self.resume_at_goal(returning=True)
+
+    def test_arrival_loses_map_after_stop_recovers_before_lowering_lift(self):
+        self.resume_at_goal(lose_map=True)
+        self.assertEqual(len(self.rig.restarts), 1)
+
+    def test_arrival_pose_changed_after_stop_blocks_lift(self):
+        self.resume_at_goal(moved=True)
+
+    def test_arrival_requires_stop_probe_before_lift(self):
+        self.resume_at_goal(stop_ok=False)
+
+    def test_interrupted_arrival_recheck_keeps_verified_terminal_checkpoint(self):
+        resume = self.settled_in_new_session()
+        self.runtime = build(self.connection)
+        self.held = resume.bind(self.runtime.session_id)
+        self.travel = replace(self.travel, resume=resume, route_log=LiveOutput(self.route_stream).route_feedback)
+        request = self.rig._request_once
+
+        def reply(path, body):
+            return {"ok": True} if path == "stop" else request(path, body)
+
+        with patch.object(self.rig, "_request_once", reply), \
+                patch.object(type(resume), "probe_position", side_effect=RobotError("action_interrupted")), \
+                self.assertRaisesRegex(RobotError, "action_interrupted"), self.runtime:
+            self.outbound()
+        row = json.loads(self.route_stream.getvalue().splitlines()[-1])
+        end = dict(self.rows[-1], session_id=self.held.session_id, run_id=row["run_id"])
+        self.feedback_failure(end)
+        self.rows.extend([dict(self.rows[0], run_id=row["run_id"], resume_run_id=resume.run_id), row, end])
+        self.assertEqual(self.load_interruption(), replace(resume, run_id=row["run_id"], held=self.held))
+        row["drive"]["arrival_recheck"] = False
+        with self.assertRaisesRegex(ValueError, "终点复核"):
+            self.load_interruption()
 
     def test_unconfirmed_release_never_acquires_or_moves_again(self):
         self.fail_release = True

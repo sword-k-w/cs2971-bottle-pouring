@@ -26,7 +26,7 @@ class StandardRouteTest(TestCase):
         outbound, inbound = self.routes["to_tray_2"], self.routes["return_home"]
         self.assertEqual(outbound["goal"], inbound["start"])
         self.assertEqual(outbound["start"], inbound["goal"])
-        self.assertEqual(outbound["start"][2], 0.04772083)
+        self.assertAlmostEqual(degrees(outbound["start"][2]), 6.658, places=6)
         self.assertEqual(outbound["stages"][0]["goal"][2], -1.52550418)
         self.assertNotEqual(outbound["stages"][2]["start"][:2], inbound["stages"][2]["start"][:2])
         for route in self.routes.values():

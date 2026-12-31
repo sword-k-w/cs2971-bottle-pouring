@@ -55,6 +55,11 @@ class CarryMonitor:
         self._warned = False
 
     @property
+    def seen_contact(self) -> bool:
+        with self._lock:
+            return self._seen
+
+    @property
     def arm(self) -> Arm:
         if self._arm is None:
             raise RobotError("尚未识别持瓶臂")
@@ -69,6 +74,13 @@ class CarryMonitor:
     def start(self, status):
         """抓取完成后先读控制台，再启用后台 SDK 持瓶检查。"""
         self.console(status)
+        self._transporting.set()
+
+    def resume(self, arm: Arm, *, seen_contact: bool):
+        """Restore the contact requirement before the new session's first SDK read."""
+        self.bind(arm)
+        if seen_contact:
+            self.contact(True)
         self._transporting.set()
 
     def hand_to_place(self, status):

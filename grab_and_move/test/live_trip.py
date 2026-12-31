@@ -219,9 +219,9 @@ def pick(console, http, args, cal, step, *, resume=None):
     step.update(ok=True, duration_s=monotonic()-step["start"])
 
 
-def check_carry_pose(console, *, for_drive=False):
+def check_carry_pose(console, *, for_drive=False, mode_server=None):
     # 独立启动时没有本次回零任务，按最新实测值核对移动姿态。
-    pose = trip.check_pose(console, held=console.arm, height=.50, for_drive=for_drive)
+    pose = trip.check_pose(console, held=console.arm, height=.50, for_drive=for_drive, mode_server=mode_server)
     for side, angles in pose["joints_deg"].items():
         error = max(map(abs, angles))
         if error > trip.JOINT_TOL_DEG:

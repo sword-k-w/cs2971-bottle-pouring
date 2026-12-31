@@ -86,6 +86,16 @@ class SupervisionPolicy:
     measured_only: bool = False
     # Optional in-memory site check on each fresh sample. Must not perform I/O.
     check_load: Callable[[RobotFeedback], None] | None = None
+    # A verified transport checkpoint starts loaded. All normal tasks start empty.
+    check_initial_load: Callable[[RobotFeedback], None] | None = None
+
+    def verify_initial_load(self, state: RobotFeedback) -> None:
+        if self.check_initial_load is not None:
+            self.check_initial_load(state)
+            if self.check_load is not None:
+                self.check_load(state)
+        elif not self.accepts_empty(state):
+            raise RobotError("unverified_initial_state")
 
     def accepts_health(self, state: RobotFeedback) -> bool:
         if state.health != "UNKNOWN" or not self.measured_only:
@@ -220,8 +230,9 @@ class SupervisedSession:
             raise RobotError("not_in_preflight")
         state = self._backend.feedback(self._limits.io_timeout_s)
         self._accept(state)
-        if not self._policy.accepts_idle(state) or not self._policy.accepts_empty(state):
+        if not self._policy.accepts_idle(state):
             raise RobotError("unverified_initial_state")
+        self._policy.verify_initial_load(state)
         return state
 
     def acquire(self) -> ControlManager:

@@ -30,6 +30,10 @@ class ControlLost(RobotError):
     """查询状态时发现本会话不再持有控制权。"""
 
 
+class ModeFeedbackTimeout(RobotTimeout):
+    """Only the manipulator mode was unavailable in the final status snapshot."""
+
+
 class ReleaseDenied(ConsoleHTTPError):
     """释放返回 403。由姿态联测核对最后已应答的任务，其余调用方仍按异常处理。"""
 
@@ -120,23 +124,28 @@ class PourConsole:
             expired = monotonic() >= deadline
             if status.get("connected") is True and not status.get("telemetry_paused"):
                 pending = []
+                mode_error = None
                 for key in (*required, *optional):
                     if key.endswith("_joints") and status.get("arm_poll_paused"):
                         pending.append(key)
                         continue
                     try:
                         fresh_stamp(status, key)
-                    except RobotError:
+                    except RobotError as exc:
                         pending.append(key)
+                        if key == "mode":
+                            mode_error = exc
                 if not pending:
                     return status
                 # 只缺一类反馈时直接唤醒对应页面，同时缺两类时沿用上面的交替轮询。
                 if pending == ["lift"]:
                     lift = True
-                elif all(key.endswith(("_grip", "_joints")) for key in pending):
+                elif all(key == "mode" or key.endswith(("_grip", "_joints")) for key in pending):
                     lift = False
                 if expired:
                     missing = [key for key in pending if key in required]
+                    if missing == ["mode"] and mode_error is not None:
+                        raise ModeFeedbackTimeout(f"等待控制台反馈超时，{mode_error}") from mode_error
                     if missing:
                         raise RobotTimeout(f"等待控制台反馈超时，缺失或过期项 {', '.join(missing)}")
                     return status

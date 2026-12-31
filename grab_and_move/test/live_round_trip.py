@@ -10,9 +10,10 @@ import sys
 from time import monotonic, sleep
 
 from grab_and_move import BaseGoal, finish_move, load_standard_route, prepare_move, prepare_pour_pose
-from grab_and_move.console_feedback import finite_number, pose_observer
+from grab_and_move.console_feedback import (MAX_READING_AGE_S, TelemetryUnavailable, finite_number,
+                                            fresh_stamp, pose_observer)
 from grab_and_move.pick_confirmation import HumanConfirmation
-from grab_and_move.pour_console import ReleaseDenied
+from grab_and_move.pour_console import ModeFeedbackTimeout, ReleaseDenied
 from grab_and_move.prepare_pour import POUR_POSE_DEG, RIGHT_POUR_POSE_DEG, pour_targets, joint_degrees
 from grab_and_move.route_execution import verify_start
 from grab_and_move.test import live_compare
@@ -62,8 +63,38 @@ def joint_arrival(status, angles, targets, *, allow_pose=None):
     return fresh and error <= JOINT_TOL_DEG, error
 
 
+def _pose_feedback(console, required, mode_server):
+    try:
+        status = console.ready(required=required)
+        return status, status["readings"]["mode"].get("mode")
+    except ModeFeedbackTimeout as exc:
+        if mode_server is None:
+            raise
+        console.report(f"{exc}，通过 SDK 只读复核机械臂模式。")
+
+    started = monotonic()
+    mode = live_compare.read_manipulator_mode(mode_server)
+    if mode != 1:
+        raise RobotError(f"SDK 实测机械臂模式 {mode}，续跑要求关节位置模式 1")
+    # Discard the entire expired snapshot. A newly available console reading
+    # must agree with the SDK before the original pose checks can proceed.
+    status = console.ready(required=tuple(key for key in required if key != "mode"))
+    if monotonic() - started > MAX_READING_AGE_S:
+        raise RobotTimeout("复核姿态期间 SDK 机械臂模式反馈过期")
+    try:
+        fresh_stamp(status, "mode")
+    except TelemetryUnavailable:
+        pass
+    else:
+        current = status["readings"]["mode"]["mode"]
+        if type(current) is not int or current != mode:
+            raise RobotError("控制台与 SDK 机械臂模式不一致")
+    console.report("SDK 已确认机械臂处于关节位置模式 1，未切换模式。")
+    return status, mode
+
+
 def check_pose(console, *, height=None, targets=None, held=None, for_drive=False,
-               verified_warnings=None, release_job_id=None):
+               verified_warnings=None, release_job_id=None, mode_server=None):
     """每次交接都在释放控制权后读取反馈，等待动作结束后的关节采样。"""
     observe = pose_observer(held, logging.getLogger(__name__))
     required = ("health", "lift", "mode", "left_joints", "right_joints")
@@ -72,13 +103,13 @@ def check_pose(console, *, height=None, targets=None, held=None, for_drive=False
     warnings = None
     deadline = monotonic() + 5.
     while True:
-        status = console.ready(required=required)
+        status, mode = _pose_feedback(console, required, mode_server)
         observe(status)
         job = status.get("job") or {}
         if status.get("owned") is not False or job.get("state") in ("running", "pending"):
             raise RobotError("控制权未释放或仍有任务")
         readings = status["readings"]
-        if readings["mode"].get("mode") != 1:
+        if type(mode) is not int or mode != 1:
             raise RobotError("请先切换至关节位置模式")
         actual = readings["lift"].get("position")
         if not finite_number(actual) or (height is not None and abs(actual - height) > .005):

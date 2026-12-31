@@ -52,7 +52,7 @@ class TaskState(str, Enum):
 
 _NEXT = {
     TaskState.IDLE: (TaskState.INITIALIZING,),
-    TaskState.INITIALIZING: (TaskState.GRASPING,),
+    TaskState.INITIALIZING: (TaskState.GRASPING, TaskState.RETURNING),
     TaskState.GRASPING: (TaskState.VALIDATING,),
     TaskState.VALIDATING: (TaskState.POURING,),
     TaskState.POURING: (TaskState.RETURNING, TaskState.PAUSED, TaskState.ABORTED),
