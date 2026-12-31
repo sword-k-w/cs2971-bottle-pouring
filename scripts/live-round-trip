@@ -6,6 +6,7 @@ usage() {
     echo '用法: COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip [--manual-pour | --manual-volume] [--execute]'
     echo '--manual-pour 在粗调后等待控制台手动倾倒，输入 DONE 才返程。'
     echo '--manual-volume 保留自动倾倒，在终端输入量筒当前总量（mL）。'
+    echo '自动倾倒未达标但交接复核通过时，进入返程检查。成功归位后仍返回 3。'
     echo '默认只预览。COLOR 默认 red，可选 red、green、blue、yellow。'
     echo 'POSITION 为抓取前的原瓶位，可选 left_near、left_far、right_near、right_far。'
     echo 'TARGET_ML 为目标液量，默认 40，可选 5 至 50 mL。'
@@ -78,13 +79,20 @@ else
     echo '仅预览，不连接设备。确认原瓶位、量筒已清空、路径净空和急停值守后再加 --execute。'
 fi
 
+pour_code=0
 run_step() {
-    local label=$1
-    shift
+    local step=$1 label="$1/5 $2"
+    shift 2
     echo "[$label]"
     if (( execute )); then
         "$@" || {
             local code=$?
+            # 只有 pouring.live_cli 的 3 表示未达标且交接复核通过。
+            if (( step == 3 && code == 3 )); then
+                pour_code=$code
+                echo "[$label] 液量未达标，倾倒交接复核通过。返程程序将独立检查持瓶状态和起点。" >&2
+                return 0
+            fi
             echo "[$label] 执行失败，退出码 ${code}。已中止后续步骤，请现场核实设备和持瓶状态。" >&2
             exit "$code"
         }
@@ -94,9 +102,9 @@ run_step() {
     fi
 }
 
-run_step '1/5 抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outbound \
+run_step 1 '抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outbound \
     --server "$robot_ip:50051" --color "$color" --position "$position" --execute
-run_step '2/5 倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
+run_step 2 '倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
     --server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free
 if (( manual )); then
     echo "[3/5 控制台手动倾倒，持瓶侧 ${arm}，无液量读数]"
@@ -112,9 +120,14 @@ if (( manual )); then
         echo '执行时等待 DONE 后再返程。'
     fi
 else
-    run_step "3/5 定量倾倒 $target_ml mL" "$pour_python" -B -m pouring.live_cli "${pour_args[@]}"
+    run_step 3 "定量倾倒 $target_ml mL" "$pour_python" -B -m pouring.live_cli "${pour_args[@]}"
 fi
-run_step '4/5 持瓶返程' "$python" -B -m grab_and_move.test.live_trip return \
+run_step 4 '持瓶返程' "$python" -B -m grab_and_move.test.live_trip return \
     --server "$robot_ip:50051" --arm "$arm" --execute
-run_step '5/5 原位放瓶' "$python" -B -m grab_and_move.test.live_place \
+run_step 5 '原位放瓶' "$python" -B -m grab_and_move.test.live_place \
     --server "$robot_ip:8088" --color "$color" --position "$position" --execute --confirmation-mode free
+
+if (( pour_code == 3 )); then
+    echo '已完成返程和放瓶，液量未达标，退出码 3。' >&2
+fi
+exit "$pour_code"
