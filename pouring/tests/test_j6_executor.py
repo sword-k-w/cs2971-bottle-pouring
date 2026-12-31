@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from controller.examples.site_pour import bind_pulses, build_pulses
+from controller.interfaces import PourStopError
 from controller.types import PourState, Task, VolumeReading
 from pouring.controller import PourProfile
 from pouring.integration import (
@@ -16,7 +17,9 @@ from pouring.integration import (
     VolumeAngleSearcher,
 )
 from pouring.j6_executor import J6PourExecutor
+from pouring.pulse import VolumePulse
 from pouring.source_level import FixedStartAnglePlanner
+from pouring.volume_policy import VolumePlan
 from pouring_api import J6Result
 
 
@@ -26,8 +29,11 @@ class J6ExecutorTests(TestCase):
         self.ready = NS(arm="left", preparation=NS(opening_rad=.4),
                         robot=NS(mode="live", session_id="s", handoff_id="h"),
                         bottle=NS(axis_local=(0., 0., 1.), color="red"))
-        self.feedback = NS(arms={"left": NS(positions_rad=[0.] * 5 + [radians(10)])},
-                           grippers={"left": NS(opening_rad=.4)})
+        stationary = dict(is_moving=False, health="OK")
+        self.feedback = NS(arms={"left": NS(positions_rad=[0.] * 5 + [radians(10)], **stationary)},
+                           grippers={"left": NS(opening_rad=.4, contact="UNKNOWN", **stationary)},
+                           session_id="s", health="OK", lift=NS(**stationary), head=NS(**stationary),
+                           base=NS(is_navigating=False, **stationary))
         self.devices.get_state.return_value = self.feedback
         self.wrist = Mock(ready_deg=10.)
         self.wrist.rotate_j6_to.side_effect = self.move
@@ -41,7 +47,7 @@ class J6ExecutorTests(TestCase):
             False, True, True,
         )
 
-    def move(self, target, speed):
+    def move(self, target, speed, *, pulse_outbound=False):
         joints = self.feedback.arms[self.ready.arm].positions_rad
         start = degrees(joints[5])
         joints[5] = radians(target)
@@ -52,6 +58,146 @@ class J6ExecutorTests(TestCase):
     def bind(self):
         # Direct callers retain the absolute bottle-tilt API.
         return J6PourExecutor(self.devices, self.ready, self.result, self.wrist)
+
+    def run_tracking(self, peaks, volumes, *, limit=55., budget=20):
+        plan = VolumePlan.round_trip()
+        plan.planner.max_angle_deg = limit
+        plan = replace(plan, config=replace(plan.config, max_attempts=budget))
+        self.result.sweep = NS(end_j6_deg=10. + limit)
+        executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
+        peaks = iter(peaks)
+        self.commands = []
+        self.log = []
+
+        def outbound(target, speed, *, pulse_outbound):
+            self.assertTrue(pulse_outbound)
+            self.assertTrue(executor.get_state().upright)
+            self.commands.append(target - 10.)
+            peak = next(peaks)
+            # A higher in-flight sample than the stationary endpoint matters.
+            actual = 10. + peak - .3
+            start = degrees(self.feedback.arms["left"].positions_rad[5])
+            self.feedback.arms["left"].positions_rad[5] = radians(actual)
+            future = Future()
+            future.set_result(J6Result(start, target, actual, speed, 1., 1, 10. + peak))
+            return future
+
+        def progress(message):
+            if message.startswith("pour returned"):
+                self.assertTrue(executor.get_state().upright)
+                self.log.append(message)
+
+        self.wrist.rotate_j6_to.side_effect = outbound
+        reader = Mock()
+        reader.read.side_effect = [VolumeReading("ok", v) for v in volumes]
+        policy = plan.build(progress, sleep_fn=lambda _: None)
+        return policy.run(Task("red", 40.), self.ready, executor, reader)
+
+    def test_peak_corrections_keep_original_and_reset_for_formal_pour(self):
+        result = self.run_tracking([18.666, 19.166, 19.666, 21.5, 22.1],
+                                   [0., 0., 0., 2., 2., 2., 40.])
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.attempts, 5)
+        self.assertEqual(self.commands, [20., 20.5, 21., 22., 22.5])
+        self.assertEqual(self.wrist.return_to_ready.call_count, 5)
+        self.assertIn("target_deg=20 command_deg=21 correction=2/3 peak_deg=19.6660", self.log[2])
+        self.assertIn("target_deg=22 command_deg=22 correction=0/3", self.log[3])
+
+    def test_three_corrections_max_even_at_exact_half_degree_shortfall(self):
+        result = self.run_tracking([19.5] * 4, [0.] * 4)
+        self.assertIn("j6_corrections_exhausted", result.error)
+        self.assertEqual(self.commands, [20., 20.5, 21., 21.5])
+        self.assertEqual(self.wrist.return_to_ready.call_count, 4)
+        self.devices.stop.assert_called_once()
+
+    def test_over_peak_is_checked_after_return_and_never_retried(self):
+        result = self.run_tracking([20.5], [0.])
+        self.assertIn("j6_peak_overshoot", result.error)
+        self.wrist.return_to_ready.assert_called_once()
+        self.assertEqual(self.commands, [20.])
+
+    def test_no_correction_after_reaching_volume(self):
+        result = self.run_tracking([18.7], [0., 40., 40.])
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(self.commands, [20.])
+
+    def test_unknown_motion_and_revoked_grant_preserve_first_error(self):
+        self.wrist.rotate_j6_to.side_effect = TimeoutError("receipt lost")
+        self.devices.stop.side_effect = RuntimeError("inactive_grant")
+        executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
+        policy = VolumePlan.round_trip().build(Mock(), sleep_fn=lambda _: None)
+        reader = Mock()
+        reader.read.return_value = VolumeReading("ok", 0.)
+        with self.assertRaises(PourStopError) as caught:
+            policy.run(Task("red", 40.), self.ready, executor, reader)
+        self.assertEqual(caught.exception.result.error, "receipt lost")
+        self.assertEqual(caught.exception.result.last_known_ml, 0.)
+        self.assertEqual(str(caught.exception.stop_error), "inactive_grant")
+        self.wrist.rotate_j6_to.assert_called_once()
+        self.wrist.return_to_ready.assert_not_called()
+
+    def test_no_correction_on_missing_motion_or_regressed_reading(self):
+        result = self.run_tracking([.4], [0.])
+        self.assertIn("j6_motion_unverified", result.error)
+        self.assertEqual(self.commands, [20.])
+        result = self.run_tracking([19.], [5., 4.])
+        self.assertIn("j6_correction_reading_regressed", result.error)
+        self.assertEqual(self.commands, [20.])
+
+    def test_no_correction_past_limits(self):
+        result = self.run_tracking([19.], [0.], limit=20.)
+        self.assertIn("j6_correction_exceeds_limit", result.error)
+        self.assertEqual(self.commands, [20.])
+        result = self.run_tracking([19.], [0., 0.], budget=1)
+        self.assertEqual(result.attempts, 1)
+        self.assertEqual(self.commands, [20.])
+
+    def test_failed_return_prevents_peak_decision(self):
+        self.wrist.return_to_ready.side_effect = lambda speed: self.move(11., speed)
+        result = self.run_tracking([19.], [0.])
+        self.assertIn("unverified_j6_receipt", result.error)
+        self.assertEqual(self.commands, [20.])
+        self.assertEqual(self.log, [])
+
+    def return_with_offset(self, offset):
+        def back(speed):
+            start = degrees(self.feedback.arms["left"].positions_rad[5])
+            self.feedback.arms["left"].positions_rad[5] = radians(10. + offset)
+            future = Future()
+            future.set_result(J6Result(start, 10., 10. + offset, speed, 3., 2))
+            return future
+        self.wrist.return_to_ready.side_effect = back
+
+    def test_verified_return_uses_two_degrees_but_peak_stays_strict(self):
+        for offset in (2., -2., .6994):
+            self.feedback.arms["left"].positions_rad[5] = radians(10.)
+            self.return_with_offset(offset)
+            result = self.run_tracking([19.5, 20.1], [0., 0., 40., 40.])
+            self.assertTrue(result.success, result.error)
+            self.assertEqual(self.commands, [20., 20.5])
+        self.feedback.arms["left"].positions_rad[5] = radians(10.)
+        self.return_with_offset(2.001)
+        result = self.run_tracking([20.], [0.])
+        self.assertIn("unverified_j6_receipt", result.error)
+
+    def test_pulse_drift_does_not_abort_feedback_or_next_pulse(self):
+        def back(speed):
+            self.feedback.arms["left"].positions_rad[3] = radians(.6776)
+            return self.move(10., speed)
+
+        self.wrist.return_to_ready.side_effect = back
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            result = self.run_tracking([19.5, 20.1], [0., 0., 40., 40.])
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(self.commands, [20., 20.5])
+        self.assertTrue(any("stage=after_return J4" in line for line in log.output))
+        self.devices.stop.assert_not_called()
+
+    def test_return_offset_alone_does_not_prove_next_tilt(self):
+        self.return_with_offset(1.5)
+        result = self.run_tracking([19., 1.5], [0., 0.])
+        self.assertIn("j6_motion_unverified", result.error)
+        self.assertEqual(self.commands, [20., 20.5])
 
     def test_site_targets_match_calibrated_forward_kinematics(self):
         self.check_site_targets("left")
@@ -136,6 +282,11 @@ class J6ExecutorTests(TestCase):
         executor = bind_pulses(self.devices, self.ready, short, self.wrist)
         self.assertFalse(executor.tilt_to(41., 14.).success)
         self.assertEqual(self.wrist.rotate_j6_to.call_count, 5)
+        executor = bind_pulses(self.devices, self.ready, short, self.wrist)
+        pulse = VolumePulse(plan.probe, correction=1)
+        self.assertTrue(pulse.run(executor, lambda _: None).success)
+        self.assertAlmostEqual(pulse.peak_deg, 20.5)
+        self.assertTrue(executor.get_state().upright)
 
     def test_formal_pulses_continue_past_onset_up_to_policy_limit(self):
         from grab_and_move.pivot_control import J6Sweep
@@ -211,7 +362,10 @@ class J6ExecutorTests(TestCase):
         grip.contact = "CANDIDATE"
         self.assertTrue(executor.return_upright().success)
         grip.contact = "UNKNOWN"
-        self.assertFalse(executor.tilt_to(35., 10.).success)
+        failed = executor.tilt_to(35., 10.)
+        self.assertIn("hold_changed stage=before_tilt", failed.error)
+        self.assertIn("持物反馈丢失", failed.error)
+        self.assertIn("contact=UNKNOWN", failed.error)
         self.wrist.rotate_j6_to.assert_called_once()
 
     def test_paused_or_changed_hold_blocks_motion(self):
@@ -221,8 +375,35 @@ class J6ExecutorTests(TestCase):
         self.devices.phase = "pour"
         executor = self.bind()
         self.feedback.grippers["left"].opening_rad += .1
-        self.assertFalse(executor.tilt_to(35., 10.).success)
+        failure = executor.tilt_to(35., 10.)
+        self.assertIn("hold_changed stage=before_tilt", failure.error)
+        self.assertIn("baseline=0.4 drift=0.1 limit=0.04 rad", failure.error)
+        self.assertIn("opening_rad=0.5", failure.error)
         self.wrist.rotate_j6_to.assert_not_called()
+
+    def test_trip_reports_failing_base_sample_and_last_reading_before_return(self):
+        from controller.adapters.vision import physical_hold
+
+        executor = bind_pulses(self.devices, self.ready, self.result, self.wrist)
+
+        def settle(seconds):
+            if self.wrist.rotate_j6_to.call_count == 2:
+                self.feedback.base.is_moving = True
+                self.hold.side_effect = lambda state, ready: physical_hold(
+                    state, ready.robot.session_id, ready.bottle.axis_local, ready.arm)
+
+        reader = Mock()
+        reader.read.side_effect = [VolumeReading("ok", v) for v in (0., 24., 24.)]
+        policy = VolumePlan.round_trip().build(Mock(), sleep_fn=settle)
+        result = policy.run(Task("red", 30.), self.ready, executor, reader)
+        self.assertIn("hold_changed stage=before_return", result.error)
+        self.assertIn("failed=idle", result.error)
+        self.assertIn("J6=31.0000°", result.error)
+        self.assertIn("base_moving=True navigating=False", result.error)
+        self.assertEqual(result.last_known_ml, 24.)
+        self.assertIsNone(result.measured_ml)
+        self.wrist.return_to_ready.assert_called_once()
+        self.devices.stop.assert_called_once()
 
     def test_unknown_future_result_does_not_retry_or_return(self):
         future = Future()
@@ -276,6 +457,7 @@ class J6ExecutorTests(TestCase):
         preview.pour_tilt_deg = 70.
         preview.end_j6_deg = self.wrist.ready_deg + (preview.pour_tilt_deg - self.result.angle_deg)
         monitor = J6Hold(self.devices, self.ready)
+        self.return_with_offset(.6994)
         reader = Mock()
         reader.read.side_effect = [VolumeReading("ok", v) for v in (0., 2., 2., 40.)]
         policy = volume_pour(

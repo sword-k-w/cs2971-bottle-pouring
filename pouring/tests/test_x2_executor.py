@@ -23,9 +23,11 @@ from pouring.integration import (
     AdaptivePourConfig,
     AdaptivePourController,
     ExecutorFlowAligner,
+    X2HoldSample,
     X2PourExecutor,
 )
 from pouring.robot import X2JointConfig, X2JointPourer
+from pouring.pulse import VolumePulse
 
 
 class RpcError(Exception):
@@ -87,6 +89,126 @@ class X2ExecutorTests(unittest.TestCase):
         self.assertFalse(self.executor.return_upright().success)
         self.assertFalse(self.executor.update_upright_reference().success)
         self.assertEqual(self.pourer.upright, (0.0,) * 6)
+
+    def test_volume_j6_tracks_turnaround_then_verifies_all_joints_at_home(self):
+        pulse = VolumePulse(PourProfile(20., .5, 3.))
+        commands = []
+
+        def follow(command, *, timeout):
+            commands.append(math.degrees(command.positions[5]))
+            self.reading.position = list(command.positions)
+            if commands[-1] == 20.:
+                self.reading.position[5] = math.radians(18.666)
+
+        def hold(seconds):
+            self.assertAlmostEqual(commands[-1], 20.)
+            self.assertAlmostEqual(pulse.peak_deg, 18.666)
+            self.reading.position[5] = math.radians(19.7)
+
+        self.arm.set_joint_positions.side_effect = follow
+        result = pulse.run(self.executor, hold)
+        self.assertTrue(result.success, result.error)
+        self.assertAlmostEqual(commands[-1], 0.)
+        self.assertAlmostEqual(pulse.peak_deg, 19.7)
+        self.assertIsNone(pulse.after_return(35., None))
+
+    def test_pulse_drift_warns_through_reversal_and_next_pulse(self):
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+            self.reading.position[0] = math.radians(1.)
+            self.reading.position[3] = math.radians(.6776)
+
+        self.arm.set_joint_positions.side_effect = follow
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            for _ in range(2):
+                result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
+                self.assertTrue(result.success, result.error)
+                self.assertTrue(result.state.upright)
+        self.assertEqual(self.pourer.upright, (0.,) * 6)
+        for stage in ("before_tilt", "after_tilt", "before_return", "after_return"):
+            self.assertTrue(any(f"stage={stage} J1" in line and "J4" in line and
+                                "error=+0.6776°" in line for line in log.output))
+
+    def test_volume_j6_still_rejects_failed_home(self):
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+            if abs(command.positions[5]) < 1e-8:
+                self.reading.position[5] += math.radians(2.001)
+
+        self.arm.set_joint_positions.side_effect = follow
+        result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
+        self.assertFalse(result.success)
+        self.assertIn("joint_target_unverified stage=after_return", result.error)
+        self.assertIn("J6 target=0.0000° actual=2.0010° error=+2.0010° tolerance=2°", result.error)
+
+    def test_return_uses_first_sample_without_waiting_or_resending(self):
+        home = math.radians(52.7954)
+        self.reading.position[5] = home
+        self.pourer.upright = tuple(self.reading.position)
+        readings = []
+
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+
+        def feedback(*, timeout):
+            if self.arm.set_joint_positions.called and abs(self.reading.position[5] - home) < 1e-8:
+                readings.append(timeout)
+                return SimpleNamespace(position=[0.] * 5 + [home + math.radians(.6994)])
+            return self.reading
+
+        self.arm.set_joint_positions.side_effect = follow
+        self.arm.get_joint_states.side_effect = feedback
+        result = VolumePulse(PourProfile(20., 0., 3.)).run(self.executor, lambda _: None)
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(result.state.upright)
+        self.assertEqual(len(readings), 1)
+        self.assertEqual(self.arm.set_joint_positions.call_count, 90)
+
+    def test_two_degree_return_does_not_shift_next_pulse(self):
+        home = math.radians(52.7954)
+        self.reading.position[5] = home
+        self.pourer.upright = tuple(self.reading.position)
+        errors = iter([2., -2., .6994])
+
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+            if abs(command.positions[5] - home) < 1e-9:
+                self.reading.position[5] += math.radians(next(errors))
+
+        self.arm.set_joint_positions.side_effect = follow
+        for _ in range(3):
+            pulse = VolumePulse(PourProfile(20., 0., 3.))
+            result = pulse.run(self.executor, lambda _: None)
+            self.assertTrue(result.success, result.error)
+            self.assertTrue(self.executor.get_state().upright)
+            self.assertAlmostEqual(pulse.peak_deg, 20.)
+            self.assertEqual(self.pourer.upright[5], home)
+
+    def test_pulse_reports_drift_before_dispatch_and_before_reversal(self):
+        profile = PourProfile(20., .5, 3.)
+        self.reading.position[5] = math.radians(-.7)
+        result = VolumePulse(profile).run(self.executor, lambda _: None)
+        self.assertIn("stage=before_tilt", result.error)
+        self.assertIn("J6 target=0.0000° actual=-0.7000° error=-0.7000°", result.error)
+        self.arm.set_joint_positions.assert_not_called()
+
+        def follow(command, *, timeout):
+            self.reading.position = list(command.positions)
+
+        def drift(_seconds):
+            self.reading.position[0] = math.radians(.6)
+            self.reading.position[3] = math.radians(-.8)
+
+        self.reading.position[5] = 0.
+        self.arm.set_joint_positions.side_effect = follow
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            result = VolumePulse(profile).run(self.executor, drift)
+        self.assertTrue(result.success, result.error)
+        self.assertIn("stage=before_return", log.output[0])
+        self.assertIn("J1 target=", log.output[0])
+        self.assertIn("J4 target=", log.output[0])
+        self.assertNotIn("J6 ", log.output[0])
+        self.assertAlmostEqual(math.degrees(self.reading.position[5]), 0.)
 
     def test_malformed_feedback_and_out_of_range_targets_do_not_dispatch(self):
         self.assertFalse(self.executor.tilt_to(110, 10).success)
@@ -170,8 +292,27 @@ class X2ExecutorTests(unittest.TestCase):
 
     def test_lost_grip_still_blocks_return(self):
         self.executor.hold_probe = lambda: (False, True)
-        self.assertEqual(self.executor.return_upright().error, "hold_changed")
+        self.assertEqual(self.executor.return_upright().error,
+                         "hold_changed stage=before_return grip_verified=False base_stopped=True")
         self.arm.set_joint_positions.assert_not_called()
+
+    def test_grip_diagnostics_use_existing_samples_at_each_stage(self):
+        ok = X2HoldSample(0., .1, .1, (-.001, 0., .001))
+        bad = X2HoldSample(.5, .601, .1, (0., 0., 0.))
+        for index, stage in enumerate(("before_tilt", "after_tilt", "before_return", "after_return")):
+            with self.subTest(stage=stage):
+                executor = self.bind()
+                executor.hold_probe = Mock(side_effect=[ok] * index + [bad])
+                with patch.object(self.pourer, "pour_pulse", return_value=(0.,) * 5 + (math.radians(19.),)), \
+                        patch.object(self.pourer, "return_upright", return_value=(0.,) * 6) as back:
+                    result = VolumePulse(PourProfile(20., 0., 3.)).run(executor, lambda _: None)
+                self.assertIn(f"hold_changed stage={stage}", result.error)
+                self.assertIn("gripper=FAILED baseline=0.5 current=0.601 drift=0.101 limit=0.1", result.error)
+                self.assertIn("chassis=OK", result.error)
+                if stage == "before_return":
+                    self.assertIn("last_J6=19.0000°", result.error)
+                self.assertEqual(executor.hold_probe.call_count, index + 1)
+                self.assertEqual(back.call_count, int(stage == "after_return"))
 
     def test_standalone_partial_tilt_holds_actual_angle_and_exits(self):
         def move(command, *, timeout):

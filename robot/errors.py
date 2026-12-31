@@ -42,6 +42,13 @@ class ConsoleJointConflict(RobotError):
     """The console explicitly rejected a joint task with HTTP 409."""
 
 
+class ConsolePose502(RobotError):
+    """The pose POST returned 502. Its execution status is unknown."""
+
+    def __init__(self) -> None:
+        super().__init__("控制台 pose HTTP 502")
+
+
 class ConnectionLost(RobotError):
     """The robot connection was lost."""
 

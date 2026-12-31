@@ -158,6 +158,10 @@ class X1Runtime:
         return self._session.stop_result
 
     @property
+    def rejected_hold(self) -> tuple[RobotFeedback, Arm] | None:
+        return self._session.rejected_hold
+
+    @property
     def latest_sample(self) -> OfflineFeedback | None:
         """Last adapter report for display, including warnings and rejected rounds."""
         return self._backend.latest_sample

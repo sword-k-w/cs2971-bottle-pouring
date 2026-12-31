@@ -96,8 +96,9 @@ class VolumePlan:
 
     def build(self, progress: Callable[[str], None], *,
               sleep_fn: Callable[[float], None] = sleep) -> AdaptivePourController:
+        search = replace(self.search, max_attempts=min(self.search.max_attempts, self.config.max_attempts))
         searcher = VolumeAngleSearcher(
-            self.planner, self.probe, self.search, sleep_fn=sleep_fn, progress=progress,
+            self.planner, self.probe, search, sleep_fn=sleep_fn, progress=progress,
         )
         return AdaptivePourController(
             formal_config(self.planner, self.probe, self.config),

@@ -159,9 +159,15 @@ MOVE = """
 estimated_tilt_deg 是本次夹持估算的瓶轴与竖直向上夹角，竖直为 0°，水平为 90°，不是腕部角度。
 另留 gap_margin_m，注意夹爪和筒口尖嘴。
 last_move 是已执行的动作。按最新实测位姿规划，若 tracking_note 提示实测超过规划限额，
-缩短下一步，不要重发旧指令。预留净空，不得触碰量筒或提前出液。"""
+缩短下一步，不要重发旧指令。对比 last_move.actual 与 target 的高度和朝向偏差，
+按偏差可能再次出现预留净空，不得触碰量筒或提前出液。"""
+REVIEW_CLEARANCE = """
+上一步已经执行，last_move.clearance_error 是实测终点的净空错误。不要重复上次目标。
+根据当前四图独立复核瓶身与量筒。若仍有碰撞风险或无法确认安全，返回 stop。
+仅在当前姿态净空充足时，从最新实测位置重新规划，优先抬高或拉开距离，再分步接近。
+不得通过改报观测或虚报完成绕过本地检查。"""
 REPLAN = """
-上次规划被本地检查拒绝。rejected_plans 中的目标均未下发，error 记录具体原因和限制。
+上次规划被本地检查或控制台拒绝。rejected_plans 中的目标均已确认未下发运动，error 记录具体原因和限制。
 请结合最新四图和 current 重新规划，避开已拒绝目标，减小平移或转角，必要时分步完成。
 若候选路径净空不足，结合出错位置和截面尺寸，优先考虑先抬高或拉开水平距离，再分步接近。
 检查整段路径，不能通过改报观测、虚报完成绕过检查。无法可靠规划时返回 stop。"""
@@ -263,6 +269,8 @@ class PivotPlanner:
             data["limits"] = asdict(PLAN_LIMITS[stage])
             if last_move is not None:
                 data["last_move"] = last_move
+                if last_move.get("clearance_error"):
+                    prompt += REVIEW_CLEARANCE
             if rejections:
                 data["rejected_plans"] = [dict(asdict(r), motion_sent=False) for r in rejections]
                 prompt += REPLAN

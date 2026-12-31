@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from ._checks import finite, vector
 from .control import budget
-from .errors import ConsoleJointConflict, RobotError
+from .errors import ConsoleJointConflict, ConsolePose502, RobotError
 from .interfaces import ArmRobot, Robot
 from .results import Device
 from .types import ActionContext, Arm, JointPositions
@@ -320,15 +320,23 @@ class X1VisionConsole(_ConsoleJobs):
         if ctx is None or (self._device is not None and device != self._device):
             raise RobotError("unauthorized_vision_action")
 
-        def submit() -> dict[str, Any]:
-            return send(min(self._io, self._runtime._action_remaining(ctx)))
+        def submit() -> dict[str, Any] | ConsolePose502:
+            try:
+                return send(min(self._io, self._runtime._action_remaining(ctx)))
+            except ConsolePose502 as exc:
+                # Keep the same reservation for read-only reconciliation. Other
+                # failures still escape the worker and stop the supervised step.
+                return exc
 
-        def enqueue() -> Future[dict[str, Any]]:
+        def enqueue() -> Future[dict[str, Any] | ConsolePose502]:
             if self._device is None:
                 self._control.select_console_device(ctx, device)
             return self._runtime._pool.submit(submit)
 
-        return self._runtime._session.run_step(ctx, enqueue)
+        reply = self._runtime._session.run_step(ctx, enqueue)
+        if isinstance(reply, ConsolePose502):
+            raise reply
+        return reply
 
     def pose(self, side: Arm, xyz: tuple[float, ...], rpy: tuple[float, ...]) -> dict[str, Any]:
         vector(xyz, 3, "xyz")

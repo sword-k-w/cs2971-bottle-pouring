@@ -151,6 +151,7 @@ class SupervisedSession:
         self._ready = False
         self._lease_until = self._feedback_until = 0.0
         self._feedback: RobotFeedback | None = None
+        self._rejected_hold: tuple[RobotFeedback, Arm] | None = None
         # Serialize acquisition through acceptance. The watchdog and stop path never wait on this lock.
         self._feedback_lock = Lock()
         self._quit = Event()
@@ -177,6 +178,17 @@ class SupervisedSession:
                 self._leased and self._lease_gap is None and not self._quit.is_set() and now < self._lease_until,
                 None if self._last_pulse is None else max(0.0, now - self._last_pulse),
             )
+
+    @property
+    def rejected_hold(self) -> tuple[RobotFeedback, Arm] | None:
+        """Diagnostic only. Keep rejected samples separate from accepted feedback."""
+        with self._control.lock:
+            return self._rejected_hold
+
+    def _record_hold_failure(self, state: RobotFeedback) -> None:
+        grant = self._control.grant
+        if self._rejected_hold is None and grant.phase in ("pour", "paused") and grant.arm is not None:
+            self._rejected_hold = (state, grant.arm)
 
     @property
     def stop_result(self) -> StopResult | None:
@@ -339,17 +351,24 @@ class SupervisedSession:
                     if state.base.is_navigating is True or any(
                         d.is_moving is True and name != moving for name, d in devices.items()
                     ):
+                        self._record_hold_failure(state)
                         raise RobotError("unverified_motion")
                 elif state.base.is_navigating is not False or any(
                     d.is_moving is None or (d.is_moving and name != moving) for name, d in devices.items()
                 ):
+                    self._record_hold_failure(state)
                     raise RobotError("unverified_motion")
                 grant = self._control.grant
                 if (grant.phase in ("paused", "pour") and grant.arm is not None
                         and not self._policy.accepts_contact(state, grant.arm)):
+                    self._record_hold_failure(state)
                     raise RobotError("hold_lost")
                 if self._policy.check_load is not None:
-                    self._policy.check_load(state)
+                    try:
+                        self._policy.check_load(state)
+                    except RobotError:
+                        self._record_hold_failure(state)
+                        raise
             self._feedback, self._feedback_until = state, until
             return state
 

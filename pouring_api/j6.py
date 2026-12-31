@@ -14,6 +14,7 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
 from robot.errors import RobotError, RobotTimeout, TransientReadError
+from robot.j6_limits import J6_RETURN_TOL_DEG, warn_pulse_drift, within_j6_return
 from robot.types import Arm
 from robot.x1_offline import REFERENCE_JOINT_LOWER, REFERENCE_JOINT_UPPER
 
@@ -42,12 +43,25 @@ class J6Result:
     speed_deg_s: float
     elapsed_s: float
     job_id: str | int | None
+    # Absolute joint angle farthest from ready among observed samples.
+    peak_deg: float | None = None
 
 
-def _check_pose(actual, expected):
+def _check_joint(i, q, goal, *, returning=False):
+    allowed = within_j6_return(q - goal) if returning else abs(q - goal) <= _TOL_DEG
+    if not finite_number(goal) or not allowed:
+        tolerance = J6_RETURN_TOL_DEG if returning else _TOL_DEG
+        raise RobotError(f"J{i} 实测 {q:.3f}°，预期 {goal:.3f}°，容差 {tolerance}°")
+
+
+def _check_pose(actual, expected, *, pulse_home=False):
     for i, (q, goal) in enumerate(zip(actual, expected, strict=True), 1):
-        if not finite_number(goal) or abs(q - goal) > _TOL_DEG:
-            raise RobotError(f"J{i} 实测 {q:.3f}°，预期 {goal:.3f}°，容差 {_TOL_DEG}°")
+        _check_joint(i, q, goal, returning=i == 6 and pulse_home)
+
+
+def _check_limits(q):
+    if any(not lo <= radians(x) <= hi for x, lo, hi in zip(q, REFERENCE_JOINT_LOWER, REFERENCE_JOINT_UPPER)):
+        raise RobotError("实测关节角超出参考限位")
 
 
 def _retry_io(operation, retryable=_READ_FAILURES):
@@ -109,6 +123,8 @@ class J6Controller:
                 raise RobotError("预览路径超出 J6 关节限位")
             self._limits = lo, hi
         self._last_deg = self.ready_deg
+        self._pulse_outbound = False
+        self._pulse_returned = False
 
     @property
     def carry_monitor(self) -> CarryMonitor | None:
@@ -123,22 +139,46 @@ class J6Controller:
         """Move by a signed increment from the latest measurement."""
         return self._schedule(delta_deg, speed_deg_s, relative=True)
 
-    def rotate_j6_to(self, target_deg: float, speed_deg_s: float) -> Future[J6Result]:
-        """Move to an absolute J6 angle."""
-        return self._schedule(target_deg, speed_deg_s, relative=False)
+    def rotate_j6_to(self, target_deg: float, speed_deg_s: float, *,
+                     pulse_outbound: bool = False) -> Future[J6Result]:
+        """Move to an absolute J6 angle. Only paired pulses defer outbound J6 accuracy."""
+        return self._schedule(target_deg, speed_deg_s, relative=False, pulse_outbound=pulse_outbound)
 
     def return_to_ready(self, speed_deg_s: float) -> Future[J6Result]:
         """Return J6 to this grasp's starting angle."""
         return self.rotate_j6_to(self.ready_deg, speed_deg_s)
 
-    def _monitor(self, status, *, before_control=False):
-        self._observe(status)
-        healthy(status, warnings=self._warnings, before_control=before_control)
+    def _monitor(self, status, *, before_control=False, stage="console_poll"):
+        try:
+            self._observe(status)
+            healthy(status, warnings=self._warnings, before_control=before_control)
+        except TransientReadError:
+            raise  # Preserve the existing read retry policy.
+        except RobotError as exc:
+            raise RobotError(f"{exc} {self._diagnosis(status, stage)}") from exc
         if not before_control and status.get("mine") is not True:
             raise RobotError("控制台控制权已丢失")
-        if (self._opening is not None
-                and abs(status["readings"][self._arm + "_grip"]["position"] - self._opening) > .04):
-            raise RobotError("持瓶侧夹爪开度变化超过 0.04 rad")
+        if self._opening is not None:
+            drift = abs(status["readings"][self._arm + "_grip"]["position"] - self._opening)
+            if drift > .04:
+                raise RobotError(f"持瓶侧夹爪开度变化超过 0.04 rad baseline={self._opening:.8g} "
+                                 f"drift={drift:.8g} {self._diagnosis(status, stage)}")
+
+    def _diagnosis(self, status, stage):
+        readings = status.get("readings") or {}
+        health = readings.get("health") or {}
+        motion = health.get("motion") or {}
+        contact = (health.get("execution") or {}).get("is_holding_object")
+        opening = (readings.get(self._arm + "_grip") or {}).get("position")
+        joint = "unknown"
+        if not status.get("arm_poll_paused"):
+            try:
+                joint = f"{joint_degrees(status, self._arm)[5]:.4f}°"
+            except (RobotError, KeyError, TypeError, ValueError, IndexError):
+                pass  # Never mask the monitor failure with missing joint data.
+        return (f"stage={stage} arm={self._arm} J6={joint} opening_rad={opening} "
+                f"contact={contact} moving={motion.get('is_moving')} "
+                f"navigating={motion.get('is_navigating')} drive_enabled={(status.get('drive') or {}).get('enabled')}")
 
     def _stationary(self, status):
         readings = status["readings"]
@@ -151,7 +191,8 @@ class J6Controller:
                 and max(map(abs, speeds)) < .05)
 
     def _at_rest(self, status, *, before_control=False):
-        self._monitor(status, before_control=before_control)
+        self._monitor(status, before_control=before_control,
+                      stage="console_bind" if before_control else "console_before_motion")
         job = status.get("job") or {}
         if ((job and (job.get("state") != "succeeded" or job.get("error")))
                 or status.get("arm_poll_paused") or not self._stationary(status)):
@@ -161,15 +202,14 @@ class J6Controller:
             if not finite_number(finished) or min(fresh_stamp(status, k) for k in self._required) <= finished:
                 raise RobotError("缺少上一任务完成后的持瓶与关节反馈")
         q = joint_degrees(status, self._arm)
-        if any(not lo <= radians(x) <= hi for x, lo, hi in zip(q, REFERENCE_JOINT_LOWER, REFERENCE_JOINT_UPPER)):
-            raise RobotError("实测关节角超出参考限位")
+        _check_limits(q)
         return q
 
     def _range_error(self, target):
         lo, hi = self._limits
         return ValueError(f"J6 目标 {target:g}° 超出允许区间 [{lo:g}, {hi:g}]°")
 
-    def _schedule(self, angle, speed, *, relative):
+    def _schedule(self, angle, speed, *, relative, pulse_outbound=False):
         if not finite_number(angle) or not finite_number(speed) or not 5 <= speed <= 20:
             raise ValueError("角度须为有限数值，角速度须在 5–20°/s")
         with self._lock:
@@ -180,37 +220,49 @@ class J6Controller:
             lo, hi = self._limits
             if not relative and not lo <= angle <= hi:
                 raise self._range_error(angle)
-            self._active = self._worker.submit(self._move, angle, speed, relative)
+            self._active = self._worker.submit(self._move, angle, speed, relative, pulse_outbound)
             return self._active
 
-    def _start_pose(self):
+    def _start_pose(self, pulse_action):
         status = _retry_io(lambda: self._console.ready(required=(*self._required, "mode")))
         q = self._at_rest(status)
         if (status.get("job") or {}).get("id") != self._last_id:
             raise RobotError("两次调用之间出现其他控制台任务")
-        _check_pose(q, (*self._ready[:5], self._last_deg))
+        if pulse_action:
+            warn_pulse_drift(q, self._ready, stage="before_" + pulse_action)
+            _check_joint(6, q[5], self._last_deg, returning=self._pulse_returned)
+        else:
+            _check_pose(q, (*self._ready[:5], self._last_deg), pulse_home=self._pulse_returned)
         return status, q
 
-    def _move(self, angle, speed, relative):
+    def _move(self, angle, speed, relative, pulse_outbound):
         # The same worker owns acquisition, dispatch, supervision and release.
         self._valid = False
         lo, hi = self._limits
         with ExitStack() as stack:
             # Never reacquire an ambiguous lease or restart a motion on release failure.
             _retry_io(lambda: stack.enter_context(self._console.control()), _NOT_CONNECTED)
-            status, q = self._start_pose()
+            returning = self._pulse_outbound and not relative and angle == self.ready_deg
+            pulse_action = "return" if returning else "tilt" if pulse_outbound else None
+            status, q = self._start_pose(pulse_action)
             target = q[5] + angle if relative else angle
-            result = self._execute(status, q, target, speed) if lo <= target <= hi else None
+            if pulse_outbound:
+                _check_joint(6, q[5], self.ready_deg, returning=self._pulse_returned)
+                if relative or abs(target - self.ready_deg) <= _TOL_DEG:
+                    raise RobotError("无效的试倒起点或目标")
+            result = self._execute(status, q, target, speed, pulse_action) if lo <= target <= hi else None
         if result is None:
             self._valid = True
             raise self._range_error(target)
-        self._last_deg = result.actual_deg
+        self._pulse_outbound = pulse_outbound
+        self._pulse_returned = returning
+        self._last_deg = self.ready_deg if returning else result.actual_deg
         if result.job_id is not None:
             self._last_id = result.job_id
         self._valid = True
         return result
 
-    def _submit(self, before, q, target, speed, deadline):
+    def _submit(self, before, q, target, speed, deadline, pulse_action):
         # The absolute J6 target is fixed once, even when the original request
         # was relative. A refused submission may be reissued after revalidation.
         for attempt in range(len(RETRY_DELAYS) + 1):
@@ -225,7 +277,7 @@ class J6Controller:
                 delay = RETRY_DELAYS[attempt]
                 _LOG.warning("J6 请求未受理，%g 秒后重连并复核后重发，%s", delay, exc)
                 sleep(delay)
-                before, measured = self._start_pose()
+                before, measured = self._start_pose(pulse_action)
                 _check_pose(measured, q)
             except _TRANSPORT as exc:
                 if isinstance(exc, ConsoleHTTPError) and exc.status not in (502, 503, 504):
@@ -238,16 +290,21 @@ class J6Controller:
     def _poll(self):
         status = self._console.status()
         self._monitor(status)
+        if not status.get("arm_poll_paused"):
+            # Let the existing read retry handle stale feedback on the same job.
+            fresh_stamp(status, self._arm + "_joints")
         return status
 
-    def _execute(self, before, q, target, speed):
+    def _execute(self, before, q, target, speed, pulse_action):
         delta = abs(target - q[5])
         if delta < 1e-9:
             return J6Result(q[5], target, q[5], speed, 0., None)
         started = monotonic()
         deadline = started + delta / speed + 10.
         goal = (*q[:5], target)
-        job_id = self._submit(before, q, target, speed, deadline)
+        key = self._arm + "_joints"
+        peak = q[5]
+        job_id = self._submit(before, q, target, speed, deadline, pulse_action)
         while True:
             sleep(.2)
             status = _retry_io(self._poll)
@@ -261,6 +318,16 @@ class J6Controller:
             state = job.get("state")
             if state not in ("pending", "running", "succeeded") or job.get("error"):
                 raise RobotError(f"J6 任务 {state} {job.get('error') or ''}")
+            if not status.get("arm_poll_paused"):
+                if status["reading_times"][key] > before["time"]:
+                    sample = joint_degrees(status, self._arm)[5]
+                    lo, hi = self._limits
+                    leaving_home = self._pulse_returned and within_j6_return(sample - self.ready_deg)
+                    if (pulse_action == "tilt" and not lo - _TOL_DEG <= sample <= hi + _TOL_DEG
+                            and not (leaving_home and _J6_LIMITS[0] <= sample <= _J6_LIMITS[1])):
+                        raise RobotError("J6 实测超出已核验的倾倒范围")
+                    if abs(sample - self.ready_deg) > abs(peak - self.ready_deg):
+                        peak = sample
             if state != "succeeded" or status.get("arm_poll_paused"):
                 continue
             finished = job.get("finished")
@@ -269,6 +336,15 @@ class J6Controller:
             if min(fresh_stamp(status, k) for k in self._required) <= finished or not self._stationary(status):
                 continue
             actual = joint_degrees(status, self._arm)
-            _check_pose(actual, goal)
-            _check_pose(actual[:5], self._ready[:5])
-            return J6Result(q[5], target, actual[5], speed, monotonic() - started, job_id)
+            if pulse_action:
+                _check_limits(actual)
+                stage = "after_" + pulse_action
+                warn_pulse_drift(actual, self._ready, stage=stage)
+                if goal[:5] != self._ready[:5]:
+                    warn_pulse_drift(actual, goal, stage=stage + "_command")
+                if pulse_action == "return":
+                    _check_joint(6, actual[5], target, returning=True)
+            else:
+                _check_pose(actual, goal)
+                _check_pose(actual[:5], self._ready[:5])
+            return J6Result(q[5], target, actual[5], speed, monotonic() - started, job_id, peak)

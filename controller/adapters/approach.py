@@ -16,6 +16,7 @@ from pouring.integration import (
     VolumeAngleSearchConfig,
 )
 from pouring.source_level import FixedStartAnglePlanner
+from pouring.pulse import PulseExecutor, VolumePulse
 from pouring.volume_policy import VolumePlan
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
@@ -64,7 +65,7 @@ Progress = Callable[[str], None]
 
 
 @dataclass
-class _Cycle:
+class _Cycle(PulseExecutor):
     """Only the pulse policy sees the relative reference established by the binding."""
 
     outer: ArmRobotPourExecutor | J6Hold
@@ -110,6 +111,14 @@ class _Cycle:
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         return self.bind().tilt_to(angle_deg, speed_deg_s)
+
+    def volume_pulse(self, pulse: VolumePulse, sleep: Callable[[float], None]) -> MotionResult:
+        executor = self.bind()
+        self.progress("pour")
+        result = pulse.run(executor, sleep)
+        if isinstance(self.outer, J6Hold) and pulse.peak_deg is not None:
+            self.outer.reference.pulse_returned = result.success and result.state.upright
+        return result
 
     def return_upright(self) -> MotionResult:
         if self.prepared is None:

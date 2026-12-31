@@ -273,6 +273,8 @@ class LiveRecoveryTests(ConsoleCase):
         self.assertEqual(len(self.executors), 1)
         self.assertEqual(self.trace[-1], "prompt")
         self.assertEqual(result["stop"]["reason"], "hold_lost")
+        self.assertIn("stage=supervision", result["rejected_hold"])
+        self.assertIn("contact=NONE", result["rejected_hold"])
 
     def test_hold_loss_blocks_early_return(self):
         self.on_prompt = self.lose_hold

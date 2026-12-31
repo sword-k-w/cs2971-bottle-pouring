@@ -76,7 +76,7 @@ class LiveCliTests(unittest.TestCase):
 
     def test_manual_volume_runs_probe_and_reread_after_move_confirmation(self):
         robot, pourer = self.fake_hardware("left")
-        pourer.pour_pulse.side_effect = lambda profile: (0.,) * 5 + (radians(profile.angle_deg),)
+        pourer.pour_pulse.side_effect = lambda profile, *, pulse: (0.,) * 5 + (radians(profile.angle_deg),)
         pourer.return_upright.return_value = pourer.upright
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
                 patch("pouring.live_cli.connect_x2robot", return_value=robot), \
@@ -95,6 +95,39 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(prompt.call_count, 4)
         pourer.pour_pulse.assert_called_once()
         pourer.return_upright.assert_called_once()
+
+    def test_hold_failure_keeps_last_volume_and_failing_sample(self):
+        robot, pourer = self.fake_hardware("right")
+        twist = robot.chassis.get_odometry.return_value.twist.twist
+        twist.linear.x = .001  # Inclusive boundary remains accepted.
+
+        def tilt(profile, *, pulse):
+            if pourer.pour_pulse.call_count == 2:
+                twist.linear.y = -.0014
+            return (0.,) * 5 + (radians(-profile.angle_deg),)
+
+        pourer.pour_pulse.side_effect = tilt
+        pourer.return_upright.return_value = pourer.upright
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as stdout, \
+                patch("pouring.live_cli.connect_x2robot", return_value=robot), \
+                patch("pouring.live_cli.X2JointPourer", return_value=pourer), \
+                patch("builtins.input", side_effect=["MOVE", "0", "24", "24"]):
+            output = Path(folder) / "result.json"
+            code = main(["--arm", "right", "--output", str(output), "pour", "--target-ml", "30",
+                         "--color", "red", "--onset-mode", "volume", "--manual-volume",
+                         "--probe-hold", "0", "--probe-settle", "0"])
+            report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["stop_status"], "hold_requested")
+        self.assertEqual(report["last_known_ml"], 24.)
+        self.assertIsNone(report["measured_ml"])
+        for detail in ("hold_changed stage=after_tilt", "arm=right J6=-21.0000°", "gripper=OK",
+                       "chassis=FAILED", "vx=0.001 vy=-0.0014", "wz=0 rad/s limit=0.001"):
+            self.assertIn(detail, report["error"])
+            self.assertIn(detail, stdout.getvalue())
+        self.assertIn("last_known_ml=24", stdout.getvalue())
+        pourer.return_upright.assert_called_once()
+        pourer.hold.assert_called_once()
 
     def run_result(self, result, *, feedback=PourState(0., True, True, True), stopped=False):
         robot = Mock()

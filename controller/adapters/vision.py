@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from math import radians
+from math import degrees, radians
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -33,7 +33,9 @@ from grab_and_move.test.pick_console import (
 )
 from pouring.arm_executor import ArmRobotPourExecutor
 from robot.errors import RobotError, StopUnconfirmed
+from robot.feedback import hold_feedback
 from robot.interfaces import ArmRobot, Robot, RobotView
+from robot.j6_limits import warn_pulse_drift, within_j6_return
 from robot.supervision import SupervisionPolicy
 from robot.x1_console import X1VisionConsole
 
@@ -281,9 +283,12 @@ def physical_hold(state, session_id, axis_local, arm) -> PourState:
     from scipy.spatial.transform import Rotation  # type: ignore[import-untyped]
 
     policy = SupervisionPolicy(measured_only=True)
-    require(state.session_id == session_id and policy.accepts_health(state) and policy.accepts_idle(state)
-            and policy.accepts_contact(state, arm) and holding_opening(state.grippers[arm].opening_rad, arm),
-            "未确认停稳或持瓶")
+    checks = {"session": state.session_id == session_id, "health": policy.accepts_health(state),
+              "idle": policy.accepts_idle(state), "contact": policy.accepts_contact(state, arm),
+              "opening": holding_opening(state.grippers[arm].opening_rad, arm)}
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise RobotError(f"未确认停稳或持瓶 failed={','.join(failed)} {hold_feedback(state, arm)}")
     q = state.arms[arm].tcp_pose.quaternion_xyzw
     x, y, z = Rotation.from_quat(q).apply(axis_local)
     tilt = degrees(atan2(hypot(x, y), z))
@@ -296,6 +301,7 @@ class J6Reference:
     """Keep the latest alignment across stage changes, without retaining device grants."""
 
     joints_rad: tuple[float, ...] | None = None
+    pulse_returned: bool = False
 
     def measure(self, devices: RobotView, ready: PourReady) -> PourState:
         feedback = devices.get_state(timeout_s=1)
@@ -303,8 +309,12 @@ class J6Reference:
         if ready.preparation is not None:
             expected = self.joints_rad or ready.preparation.joints_rad
             actual = feedback.arms[ready.arm].positions_rad
-            require(all(abs(a-b) <= radians(.5) for a, b in zip(actual, expected, strict=True)),
-                    "持瓶臂偏离粗调参考位")
+            if self.pulse_returned:
+                warn_pulse_drift(tuple(map(degrees, actual)), tuple(map(degrees, expected)), stage="handoff")
+                require(within_j6_return(degrees(actual[5] - expected[5])), "持瓶臂偏离粗调参考位")
+            else:
+                for a, b in zip(actual, expected, strict=True):
+                    require(abs(a-b) <= radians(.5), "持瓶臂偏离粗调参考位")
         return state
 
 
@@ -326,6 +336,7 @@ class J6Hold:
         feedback = self.devices.get_state(timeout_s=1)
         physical_hold(feedback, self.ready.robot.session_id, self.ready.bottle.axis_local, self.ready.arm)
         self.reference.joints_rad = tuple(feedback.arms[self.ready.arm].positions_rad)
+        self.reference.pulse_returned = False
 
     def relative_state(self) -> PourState:
         """The policy can reread at its verified zero before deciding to realign."""

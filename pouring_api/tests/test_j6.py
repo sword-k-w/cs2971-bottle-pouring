@@ -58,6 +58,85 @@ class WristTests(ConsoleCase):
             self.assertFalse(self.owned)
         self.assertEqual(len(self.jobs), 3)
 
+    def test_paired_j6_shortfall_preserves_peak_and_can_return_from_actual(self):
+        def feedback(status):
+            holding_status(status)
+            if len(self.jobs) == 1 and self.polls >= 4:
+                actual = 51.8 if self.polls == 4 else 50.666
+                status["readings"]["left_joints"]["position"] = [
+                    *self.positions["left"][:5], radians(actual),
+                ]
+
+        self.hook = feedback
+        wrist = J6Controller("offline")
+        result = wrist.rotate_j6_to(52, 10, pulse_outbound=True).result(timeout=2)
+        self.assertAlmostEqual(result.peak_deg, 51.8)
+        self.assertAlmostEqual(result.actual_deg, 50.666)
+        returned = wrist.return_to_ready(10).result(timeout=2)
+        self.assertAlmostEqual(returned.start_deg, 50.666)
+        self.assertAlmostEqual(returned.actual_deg, 32.)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_return_decides_on_first_stationary_sample_without_repolling(self):
+        wrist = J6Controller("offline")
+        wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        samples = []
+
+        def feedback(status):
+            holding_status(status)
+            if len(self.jobs) == 2 and self.polls >= 7:
+                samples.append(self.t)
+                status["readings"]["left_joints"]["position"] = [
+                    *self.positions["left"][:5], radians(32.6994),
+                ]
+
+        self.hook = feedback
+        returned = wrist.return_to_ready(10.).result(timeout=2)
+        self.assertAlmostEqual(returned.actual_deg, 32.6994)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(len(self.jobs), 2)
+        self.hook = holding_status
+        self.positions["left"][5] = radians(34.)
+        second = wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        self.assertAlmostEqual(second.start_deg, 34.)
+        self.assertAlmostEqual(second.target_deg, 52.)
+
+    def test_pulse_reference_drift_warns_and_next_pulse_keeps_original_reference(self):
+        self.positions["left"][3] = radians(-28.5124)
+        wrist = J6Controller("offline")
+
+        def drift(status):
+            holding_status(status)
+            if self.polls == 7:
+                self.positions["left"][3] = radians(-28.0124 if len(self.jobs) == 1 else -27.8348)
+
+        self.hook = drift
+        with self.assertNoLogs("robot.j6_limits", "WARNING"):
+            wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+        with self.assertLogs("robot.j6_limits", "WARNING") as log:
+            wrist.return_to_ready(10.).result(timeout=2)
+            wrist.rotate_j6_to(53., 10., pulse_outbound=True).result(timeout=2)
+            wrist.return_to_ready(10.).result(timeout=2)
+        for stage in ("after_return", "before_tilt"):
+            self.assertTrue(any(f"stage={stage} J4 target=-28.5124° actual=-27.8348° error=+0.6776°"
+                                in line for line in log.output))
+        self.assertEqual(len(self.jobs), 4)
+        self.assertNotIn("/api/stop", self.posts)
+
+    def test_return_beyond_two_degrees_fails_without_resend(self):
+        wrist = J6Controller("offline")
+        wrist.rotate_j6_to(52., 10., pulse_outbound=True).result(timeout=2)
+
+        def offset(status):
+            holding_status(status)
+            if len(self.jobs) == 2 and self.polls >= 7:
+                status["readings"]["left_joints"]["position"][5] = radians(34.001)
+
+        self.hook = offset
+        with self.assertRaisesRegex(RobotError, "J6 实测.*容差 2.0"):
+            wrist.return_to_ready(10.).result(timeout=2)
+        self.assertEqual(len(self.jobs), 2)
+
     def test_refused_submission_rechecks_and_replays_fixed_absolute_angle(self):
         wrist = J6Controller("offline")
         submissions = []
@@ -276,8 +355,10 @@ class WristTests(ConsoleCase):
     def test_drift_or_grip_loss_prevents_dispatch(self):
         wrist = J6Controller("offline")
         self.grip += .05
-        with self.assertRaisesRegex(RobotError, "开度"):
+        with self.assertRaisesRegex(RobotError, "开度") as caught:
             wrist.rotate_j6(3, 5).result(timeout=2)
+        self.assertIn("baseline=0.501 drift=0.05", str(caught.exception))
+        self.assertIn("stage=console_before_motion arm=left J6=32.0000°", str(caught.exception))
         self.grip -= .05
         wrist = J6Controller("offline")
         self.positions["left"][4] += .02
@@ -323,6 +404,13 @@ class WristTests(ConsoleCase):
 
     def test_expired_gripper(self):
         self.assert_abort(lambda s: s["reading_times"].update(left_grip=self.t - 3), "过期")
+
+    def test_poll_reports_lost_grip_and_missing_joint_without_other_requests(self):
+        def lose_contact(status):
+            status["readings"]["health"]["execution"]["is_holding_object"] = False
+            status["arm_poll_paused"] = True
+
+        self.assert_abort(lose_contact, r"夹持未确认.*stage=console_poll arm=left J6=unknown.*contact=False")
 
     def test_timeout_waiting_for_new_feedback(self):
         self.assert_abort(lambda s: s.update(arm_poll_paused=True), "超时", RobotTimeout)

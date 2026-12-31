@@ -49,7 +49,7 @@ GAP_MARGIN_M = .004  # 1 mm half slice + 3 mm nominal clearance
 
 
 class BottleClearanceError(RobotError):
-    """Only a future, unsent alignment sample may be replanned."""
+    """Bottle envelope failed the cylinder clearance check for this pose."""
 
 
 def check(condition, reason):
