@@ -243,7 +243,7 @@ class J6ExecutorTests(TestCase):
         self.result = aligned.with_j6_sweep(model, limit)
         self.assertIs(self.result.preview, aligned.preview)
         self.assertEqual(self.result.preview.pour_tilt_deg, 70.)
-        expected_travel = -21.27 if side == "right" else 21.27
+        expected_travel = -21.17 if side == "right" else 21.27
         self.assertAlmostEqual(self.result.preview.end_j6_deg - q[5], expected_travel, places=2)
         at_onset = joints[:5] + [radians(self.result.preview.end_j6_deg)]
         self.assertAlmostEqual(bottle.angle(model.fk(at_onset)), 70.)

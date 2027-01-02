@@ -60,9 +60,9 @@ class PivotTests(TestCase):
                     xyz = arm.fk(np.deg2rad((-3.9, 125.7, -73.7, -58.8, .2, 22.9))).position_m
                     rpy = (50., 0., 0.)
                 else:
-                    # Match the recorded gripper_base position, with the requested axis-aligned wrist.
+                    self.assertEqual(targets[side], view.right_joints_deg)
                     xyz = view.right.position_m
-                    rpy = (-50., 0., 0.)
+                    rpy = view.right.rpy_deg
                 np.testing.assert_allclose(actual.position_m, xyz, atol=1e-9, rtol=0)
                 np.testing.assert_allclose(actual.rpy_deg, rpy, atol=1e-9, rtol=0)
 
@@ -83,10 +83,10 @@ class PivotTests(TestCase):
             expected = getattr(ref.view, side)
             np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
             np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
-        np.testing.assert_allclose(ref.view.right.position_m, (.358730536749, .021909860645, .037514806065))
-        np.testing.assert_allclose(ref.view.right.rpy_deg, (-50.042092744047, 1.391340890219, .953884885742))
-        np.testing.assert_allclose(ref.view.left.position_m, (.301719325607, -.221088791519, .148602529415))
-        self.assertAlmostEqual(ref.bottle.angle(ref.view.pose), 48.79, places=2)
+        np.testing.assert_allclose(ref.view.right.position_m, (.358538729949, .021609378586, .030475061251))
+        np.testing.assert_allclose(ref.view.right.rpy_deg, (-50.086187708923, 1.528171067147, -.445087116953))
+        np.testing.assert_allclose(ref.view.left.position_m, (.482008146468, -.070742298868, .016121731425))
+        self.assertAlmostEqual(ref.bottle.angle(ref.view.pose), 48.84, places=2)
         with patch.object(View, "load", wraps=View.load) as load:
             main(["--arm", "right", "--approach-only"])
             self.assertEqual(load.call_args.args[0], directory)

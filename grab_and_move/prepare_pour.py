@@ -30,12 +30,11 @@ def mirror_joints(q: JointPositions) -> JointPositions:
 
 
 RIGHT_POUR_POSE_DEG: dict[Arm, JointPositions] = {
-    # IK at the right_zero XYZ recorded in calibration/pour_right, with RPY (-50°, 0°, 0°).
-    "right": (2.865451829076361, 117.10749170815528, -69.90083456566508,
-              -47.206657142490194, -2.865451829076361, -50.),
-    # Measured observer joints from the same four-camera capture.
-    "left": (-27.740075653576426, 114.53085230482158, -107.06026459822843,
-             21.102880308751555, -0.12021132939222441, 4.07631153817697),
+    # Both targets use the measured joints from the same calibration/pour_right capture.
+    "right": (2.867422696598073, 117.5410532758296, -69.55340092212728,
+              -46.456924998432406, -3.311330351135542, -49.99774970568038),
+    "left": (-3.1530338869313264, 158.73916974545907, -142.50162442780436,
+             -9.868421237374504, -72.18253197896196, 9.278292893085402),
 }
 
 
