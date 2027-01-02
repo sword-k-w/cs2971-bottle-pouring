@@ -2,22 +2,27 @@
 
 import json
 import unittest
-from io import BytesIO
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import BytesIO, StringIO
 from math import radians
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from controller.adapters.console import RuntimeConsoleAdapter
+from controller.adapters.console import RuntimeConsoleAdapter, RuntimeJ6Adapter
 from controller.adapters.grasp import GraspAdapter
 from controller.examples.module_fixtures import TASK
+from controller.live_status import LiveOutput
 from controller.tests.test_live import LiveGrasp, upright_round
 from controller.tests.test_live import build as build_controller
 from grab_and_move import HeldBottle, finish_move, prepare_move, prepare_pour_pose
 from grab_and_move.pour_console import JointJobConflict
 from grab_and_move.prepare_pour import POUR_POSE_DEG
+from pouring_api import J6Controller
+from pouring_api.tests.test_j6 import holding_status
 from robot.errors import RobotError, RobotTimeout
-from robot.tests.test_x1_offline import make_round
-from robot.tests.test_x1_runtime import FakeX1, build
+from robot.tests.test_x1_offline import device, make_round
+from robot.tests.test_x1_runtime import LIMITS, FakeX1, build
 from robot.tests.test_x1_sdk import build as sdk_build
 
 
@@ -160,6 +165,37 @@ class ConsoleTests(ConsoleCase):
         self.runtime.reset()
         self.runtime.finish()
 
+    def test_lift_skew_resamples_once_without_replaying_motion(self):
+        self.runtime = build(self.connection, limits=replace(LIMITS, sample_s=2.))
+        self.connection.read_lift_pair = Mock(return_value=make_round(100.25))
+
+        def during_lift(status):
+            if self.job.get("kind") == "lift" and self.polls == 1:
+                bad = make_round(lift=device({"position": .786}, 100.12))
+                with patch.object(self.connection, "read_state", return_value=bad):
+                    state = self.runtime._session.sample(.5)
+                self.assertEqual(state.lift.height_m, .78)
+                self.assertEqual(state.head.sampled_at_s, bad["head"]["received"])
+
+        self.hook = during_lift
+        stream = StringIO()
+        with self.runtime, redirect_stdout(StringIO()):
+            prepare_move(RuntimeConsoleAdapter(self.runtime.grasp()), "left")
+            self.assertIsNone(self.runtime._lift_request())
+            self.runtime._session.sample(.5)
+            output = LiveOutput(stream)
+            output.sample(self.runtime, "grasp")
+            output.sample(self.runtime, "grasp")
+            self.finish()
+        self.assertEqual(self.requests.count("/api/lift"), 1)
+        self.connection.read_lift_pair.assert_called_once()
+        event, = [e for e in map(json.loads, stream.getvalue().splitlines()) if e["kind"] == "lift_check"]
+        self.assertEqual(event["outcome"], "resampled")
+        self.assertAlmostEqual(event["original"]["skew_ms"], 120.)
+        self.assertAlmostEqual(event["retry"]["skew_ms"], 20.)
+        self.assertEqual(event["original"]["lift_m"], .786)
+        self.assertEqual(event["retry"]["joint_m"], .78)
+
     def test_move_and_pour_poses_share_one_lease_through_reset(self):
         self.ack_only = True
         with self.runtime:
@@ -202,6 +238,9 @@ class ConsoleTests(ConsoleCase):
                 active.append(self.runtime.status.device)
                 if self.job["kind"] == "lift" and self.polls == 3:
                     data["reading_times"]["lift"] -= 1.0
+                if self.job["kind"] == "lift" and self.polls == 4:
+                    # The reservation remains active while waiting for measured arrival.
+                    self.assertIsNone(self.runtime._lift_request())
                 if self.job["state"] == "succeeded":
                     del data["job"]["progress"]  # Success does not require a progress value.
                 result = devices.gripper.open("left", 0.5, context=ctx)
@@ -394,6 +433,83 @@ class ConsoleTests(ConsoleCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.requests.count("/api/stop"), 1)
         self.assertEqual(self.requests[-1], "/api/control/release")
+
+    def test_pour_j6_reuses_lease_and_waits_for_actual_success(self):
+        def feedback(status):
+            holding_status(status)
+            if self.job and self.job["state"] == "succeeded":
+                status["readings"]["left_joints"]["position"] = self.posts[-1]["targets"][0]
+
+        self.hook = feedback
+        self.ack_only = True
+        with self.runtime, patch("pouring_api.j6.sleep", self.advance):
+            with self.assertRaisesRegex(RobotError, "requires_pour"):
+                RuntimeJ6Adapter(self.runtime.grasp())
+            adapter = RuntimeJ6Adapter(self.handoff())
+            with self.assertRaisesRegex(RobotError, "持瓶侧"):
+                J6Controller(adapter, arm="right")
+            wrist = J6Controller(adapter)
+            self.assertAlmostEqual(wrist.rotate_j6(10, 5).result(timeout=2).actual_deg, 10)
+            self.assertGreater(self.polls, 3)
+            self.assertAlmostEqual(wrist.return_to_ready(10).result(timeout=2).actual_deg, 0)
+            self.assertNotIn("/api/control/release", self.requests)
+            self.runtime.reset()
+            with self.assertRaisesRegex(RobotError, "inactive_grant"):
+                adapter.status()
+            self.runtime.finish()
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.requests.count("/api/control/acquire"), 1)
+        self.assertEqual(self.requests.count("/api/control/release"), 1)
+        self.assertNotIn("/api/stop", self.requests)
+
+    def test_j6_runtime_retries_refusal_then_recovers_lost_ack_under_one_lease(self):
+        def feedback(status):
+            holding_status(status)
+            if self.job and self.job["state"] == "succeeded":
+                status["readings"]["left_joints"]["position"] = self.posts[-1]["targets"][0]
+
+        self.hook = feedback
+        self.lost_reply = True
+        submit = self.connection.submit_joints
+        attempts = []
+
+        def flaky(*args):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise ConnectionRefusedError("connect refused")
+            return submit(*args)
+
+        with self.runtime, patch("pouring_api.j6.sleep", self.advance), \
+                patch.object(self.connection, "submit_joints", side_effect=flaky):
+            wrist = J6Controller(RuntimeJ6Adapter(self.handoff()))
+            self.assertAlmostEqual(wrist.rotate_j6(8, 5).result(timeout=2).actual_deg, 8)
+            self.runtime.reset()
+            self.runtime.finish()
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0][:3], attempts[1][:3])
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.requests.count("/api/control/acquire"), 1)
+        self.assertNotIn("/api/stop", self.requests)
+
+    def test_pour_adapter_rejects_unrelated_commands(self):
+        with self.runtime:
+            adapter = RuntimeJ6Adapter(self.handoff())
+            with adapter.control():
+                status = adapter.status()
+                status["readings"]["left_joints"]["position"][0] = .1
+                with self.assertRaises(RobotError):
+                    adapter.joints("left", (.1, 0., 0., 0., 0., .1), .1)
+                with self.assertRaises(RobotError):
+                    adapter.joints("right", (0.,) * 6, .1)
+                with self.assertRaises(RobotError):
+                    adapter.joints("left", (0.,) * 6, 1.)
+                with self.assertRaises(RobotError):
+                    adapter.joint_home("left")
+                with self.assertRaises(RobotError):
+                    adapter.lift(.5)
+            self.runtime.reset()
+            self.runtime.finish()
+        self.assertFalse(self.posts)
 
     def test_stage_authority_and_reset(self):
         with self.runtime:

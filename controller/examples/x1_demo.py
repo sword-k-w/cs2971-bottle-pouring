@@ -30,8 +30,8 @@ class PreviewX1(FakeX1):
         super().__init__(upright_round())
         self.command_hook.side_effect = lambda *_: sleep(delay_s)
 
-    def read_state(self, timeout_s):
-        data = deepcopy(super().read_state(timeout_s))
+    def read_state(self, timeout_s, devices=None):
+        data = deepcopy(super().read_state(timeout_s, devices))
         now = monotonic()
         for entry in data.values():
             entry.update(start=now, received=now)

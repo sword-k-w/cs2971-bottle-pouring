@@ -65,13 +65,13 @@ class PouringControllerTests(unittest.TestCase):
     def test_selects_coarse_medium_fine_and_stops(self):
         readings = [
             VolumeReading("ok", 0.0),
-            VolumeReading("ok", 35.0),
-            VolumeReading("ok", 44.0),
-            VolumeReading("ok", 48.5),
-            VolumeReading("ok", 49.5),
+            VolumeReading("ok", 20.0),
+            VolumeReading("ok", 30.0),
+            VolumeReading("ok", 33.0),
+            VolumeReading("ok", 33.25),
         ]
         controller, robot = self.make_controller(readings)
-        result = controller.run(50.0)
+        result = controller.run(35.0)
 
         pulse_profiles = [value for event, value in robot.events if event == "pulse"]
         self.assertEqual(len(pulse_profiles), 4)
@@ -79,8 +79,14 @@ class PouringControllerTests(unittest.TestCase):
         self.assertEqual(pulse_profiles[1], controller.config.profiles[PourLevel.COARSE])
         self.assertEqual(pulse_profiles[2], controller.config.profiles[PourLevel.MEDIUM])
         self.assertEqual(pulse_profiles[3], controller.config.profiles[PourLevel.FINE])
-        self.assertEqual(result.final_volume_ml, 49.5)
+        self.assertEqual(result.final_volume_ml, 33.25)
         self.assertEqual(result.pulse_count, 4)
+
+    def test_explicit_stop_margin_overrides_default_percentage(self):
+        controller, _ = self.make_controller(
+            [VolumeReading("ok", 38), VolumeReading("ok", 39.5)], stop_margin_ml=0.7,
+        )
+        self.assertEqual(controller.run(40).pulse_count, 1)
 
     def test_unreadable_retries_then_recovers(self):
         readings = [
@@ -130,14 +136,18 @@ class PouringControllerTests(unittest.TestCase):
         controller.run(11.5)
         self.assertEqual(planner.deltas, [1.0])
 
-    def test_repeated_decreasing_readings_have_a_finite_limit(self):
+    def test_decreasing_readings_are_clamped_to_last_confirmed_volume(self):
         controller, robot = self.make_controller(
-            [VolumeReading("ok", 20.0)] + [VolumeReading("ok", 10.0)] * 4,
+            [
+                VolumeReading("ok", 20.0),
+                VolumeReading("ok", 10.0),
+                VolumeReading("ok", 30.0),
+            ],
             max_unreadable_retries=2,
         )
-        with self.assertRaisesRegex(PouringError, "non-monotonic"):
-            controller.run(30.0)
-        self.assertIn(("hold", None), robot.events)
+        result = controller.run(30.0)
+        self.assertEqual(result.final_volume_ml, 30.0)
+        self.assertTrue(any(event[0] == "pulse" for event in robot.events))
 
 
 if __name__ == "__main__":

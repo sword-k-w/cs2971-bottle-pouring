@@ -50,7 +50,7 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(failed["pour"]["attempts"], 1)
 
     def test_default_uses_adaptive_pours_beyond_the_two_step_demo(self) -> None:
-        self.assertEqual(self.invoke("--readings", "34", "39", "40"), 0)
+        self.assertEqual(self.invoke("--readings", "34", "37", "38"), 0)
         record = json.loads(self.log.read_text())
         self.assertEqual(record["pour"]["attempts"], 3)
         self.assertTrue(record["goal_reached"])

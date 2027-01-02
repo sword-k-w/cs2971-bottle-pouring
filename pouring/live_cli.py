@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from controller.adapters.volume import ManualVolumeReader
 from controller.interfaces import PourStopError
-from controller.models.wall_oss import load_api_key
+from controller.validation import validate_hold
+from controller.models.wall_oss import EMBODIMENT, MODEL_VERSION, load_api_key
 from controller.types import (
     BottleState,
     CylinderState,
@@ -18,14 +21,14 @@ from controller.types import (
     Task,
 )
 
-from .controller import DEFAULT_PROFILES, PourProfile
+from .controller import PourProfile
 from .flow_alignment import FlowAlignmentConfig, FlowHttpClient
 from .integration import (
-    AdaptivePourConfig,
     AdaptivePourController,
     AlignmentRequest,
     ExecutorFlowAligner,
     VlaAlignmentCorrector,
+    X2HoldSample,
     X2PourExecutor,
 )
 from .robot import (
@@ -34,11 +37,18 @@ from .robot import (
     X2JointConfig,
     X2JointPourer,
     connect_x2robot,
+    pour_direction,
 )
 from .source_level import FixedStartAnglePlanner
 from .standalone_motion import describe_failure
 from .vla_wall_oss import WallOssApiClient, WallOssVlaBackend
 from .volume_client import VolumeHttpClient
+from .volume_policy import (
+    VolumePlan,
+    add_policy_arguments,
+    formal_config,
+    policy_config,
+)
 from .x2_wall_oss import X2WallOssRuntime
 
 
@@ -89,18 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_vla_args(pour)
     pour.add_argument("--target-ml", type=float, required=True)
     pour.add_argument("--color", choices=("red", "green", "blue", "yellow"), required=True)
-    pour.add_argument("--flow-url", required=True)
-    pour.add_argument("--volume-url", required=True)
+    pour.add_argument("--onset-mode", choices=("flow", "volume"), default="flow")
+    pour.add_argument("--flow-url")
+    volume = pour.add_mutually_exclusive_group(required=True)
+    volume.add_argument("--volume-url")
+    volume.add_argument("--manual-volume", action="store_true",
+                        help="Enter the current total in mL on the terminal at each reading")
     pour.add_argument("--joint-index", type=int, default=5)
-    pour.add_argument("--direction", type=int, choices=(-1, 1), default=1)
-    pour.add_argument("--start-angle", type=float, default=20.0)
-    pour.add_argument("--angle-step", type=float, default=1.0)
-    pour.add_argument("--max-angle", type=float, default=35.0)
-    pour.add_argument("--probe-hold", type=float, default=0.2)
-    pour.add_argument("--motion-time", type=float, default=1.0)
+    pour.add_argument("--direction", type=int, choices=(-1, 1), help="default -1 for right J6, +1 otherwise")
+    add_policy_arguments(pour)
+    pour.add_argument("--trajectory-hz", type=float, default=20.0)
     pour.add_argument("--action-hz", type=float, default=5.0)
     pour.add_argument("--execute-steps", type=int, default=1)
-    pour.add_argument("--max-attempts", type=int, default=8)
     pour.add_argument("--gripper-drift", type=float, default=0.1)
     return parser
 
@@ -109,6 +119,10 @@ def _add_vla_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--error-x-mm", type=float, default=0.0)
     parser.add_argument("--error-y-mm", type=float, default=0.0)
     parser.add_argument("--max-translation-mm", type=float, default=3.0)
+    parser.add_argument(
+        "--vla-trace", type=Path,
+        help="append VLA request metadata and raw/filtered actions to this JSONL file",
+    )
 
 
 def _ready(arm: str, color: str = "blue") -> PourReady:
@@ -139,7 +153,7 @@ def _request(args: argparse.Namespace, ready: PourReady) -> AlignmentRequest:
 
 
 def _api() -> WallOssApiClient:
-    return WallOssApiClient(load_api_key())
+    return WallOssApiClient(load_api_key(), model_version=os.environ.get("WALL_OSS_MODEL", MODEL_VERSION))
 
 
 def _save(path: Path, value: object) -> None:
@@ -176,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
             chunks: list[dict] = []
             backend = WallOssVlaBackend(
                 _api(), runtime.observe, lambda chunk: chunks.append(chunk) or True,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
                 execute_steps=1,
+                trace_path=args.vla_trace,
             )
             backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, chunks[0])
@@ -184,11 +200,14 @@ def main(argv: list[str] | None = None) -> int:
 
         _confirm("MOVE")
         robot = connect_x2robot(args.server, enable_control=True)
-        runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
-        backend = WallOssVlaBackend(
-            _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
-        )
+        backend = None
         if args.command == "adjust":
+            runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
+            backend = WallOssVlaBackend(
+                _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
+                trace_path=args.vla_trace,
+            )
             moved = backend.adjust_pour_pose(request=_request(args, ready))
             _save(args.output, {"success": moved, "mode": "adjust"})
             return 0 if moved else 1
@@ -196,11 +215,15 @@ def main(argv: list[str] | None = None) -> int:
         gripper = getattr(robot, f"{args.arm}_gripper")
         baseline = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
         session = _LiveSession(ready)
+        direction = pour_direction(args.arm, args.joint_index, args.direction)
         pourer = X2JointPourer(
-            robot, X2JointConfig(args.arm, args.joint_index, args.direction)
+            robot,
+            X2JointConfig(args.arm, args.joint_index, direction),
+            trajectory_hz=args.trajectory_hz,
+            return_motion_s=args.motion_time,
         )
 
-        def hold_probe() -> tuple[bool, bool]:
+        def hold_probe() -> X2HoldSample:
             current = float(gripper.get_position(timeout=X2_RPC_TIMEOUT_S).position)
             odometry = robot.chassis.get_odometry(timeout=X2_RPC_TIMEOUT_S)
             twist = getattr(getattr(odometry, "twist", None), "twist", None)
@@ -209,29 +232,46 @@ def main(argv: list[str] | None = None) -> int:
             if linear is None or angular is None:
                 raise RuntimeError("missing chassis velocity feedback")
             velocity = (float(linear.x), float(linear.y), float(angular.z))
-            base_stopped = all(abs(value) <= 1e-3 for value in velocity)
-            return abs(current - baseline) <= args.gripper_drift, base_stopped
+            return X2HoldSample(baseline, current, args.gripper_drift, velocity)
 
         executor = X2PourExecutor(session, ready, pourer, hold_probe=hold_probe)
-        planner = FixedStartAnglePlanner(args.start_angle, args.angle_step, args.max_angle)
-        aligner = ExecutorFlowAligner(
-            FlowHttpClient(args.flow_url),
-            PourProfile(args.start_angle, args.probe_hold, args.motion_time),
-            corrector=VlaAlignmentCorrector(backend),
-            angle_planner=planner,
-            config=FlowAlignmentConfig(max_attempts=args.max_attempts),
-            progress=print,
-        )
-        controller = AdaptivePourController(
-            AdaptivePourConfig(profiles=planner.formal_profiles(DEFAULT_PROFILES)),
-            aligner=aligner, progress=print,
-        )
+        if args.onset_mode == "flow":
+            planner = FixedStartAnglePlanner(args.start_angle, args.angle_step, args.max_angle)
+            probe = PourProfile(args.start_angle, args.probe_hold, args.motion_time)
+            if not args.flow_url:
+                raise ValueError("flow onset mode requires --flow-url")
+            runtime = X2WallOssRuntime(robot, args.arm, action_hz=args.action_hz)
+            backend = WallOssVlaBackend(
+                _api(), runtime.observe, runtime.execute, execute_steps=args.execute_steps,
+                embodiment=os.environ.get("WALL_OSS_EMBODIMENT", EMBODIMENT),
+                trace_path=args.vla_trace,
+            )
+            aligner = ExecutorFlowAligner(
+                FlowHttpClient(args.flow_url), probe,
+                corrector=VlaAlignmentCorrector(backend),
+                angle_planner=planner,
+                config=FlowAlignmentConfig(
+                    max_attempts=args.max_attempts, settle_s=args.probe_settle,
+                ),
+                progress=print,
+            )
+            controller = AdaptivePourController(
+                formal_config(planner, probe, policy_config(args)), aligner=aligner, progress=print,
+            )
+        else:
+            controller = VolumePlan.from_args(args).build(progress=print)
         task = Task(args.color, args.target_ml)
-        reader = VolumeHttpClient(args.volume_url)
+        reader = ManualVolumeReader(task.target_ml) if args.manual_volume else VolumeHttpClient(args.volume_url)
         stop_error = None
+        exit_code = 1
+        report = {}
         try:
             result = controller.run(task, ready, executor, reader)
             report = vars(result).copy()
+            if not executor.stopped and (result.success or result.issue == "goal_unreached"):
+                # A volume outcome alone cannot authorize a serial handoff.
+                validate_hold(executor.get_state())
+                exit_code = 0 if result.success else 3
         except PourStopError as exc:
             # The controller already requested a stop. Do not dispatch a second hold.
             report = vars(exc.result).copy()
@@ -243,15 +283,25 @@ def main(argv: list[str] | None = None) -> int:
                 executor.stop()
             except (Exception, KeyboardInterrupt) as stop_exc:  # noqa: BLE001 - preserve both errors
                 stop_error = describe_failure(stop_exc)
-            report = {"success": False, "target_ml": task.target_ml, "error": describe_failure(exc)}
+            if report:
+                report["handoff_error"] = describe_failure(exc)
+                report["success"] = False
+            else:
+                report = {"success": False, "target_ml": task.target_ml, "error": describe_failure(exc)}
 
         if executor.stopped or stop_error is not None:
+            exit_code = 1
             report["stop_status"] = "unconfirmed" if stop_error else "hold_requested"
             report["stop_error"] = stop_error
-            print(f"pour failed: {report['error']}")
+            print(f"pour failed: {report.get('handoff_error') or report['error']}")
+            if report.get("last_known_ml") is not None:
+                print(f"last_known_ml={report['last_known_ml']:g} (最后有效读数，非最终液量)")
             print(f"stop unconfirmed: {stop_error}" if stop_error else "hold requested")
+        report["exit_code"] = exit_code
+        if args.manual_volume:
+            report["volume_source"] = "operator"
         _save(args.output, report)
-        return 0 if report["success"] else 1
+        return exit_code
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - CLI reports SDK failures
         print(f"live pouring failed: {describe_failure(exc)}")
         return 2

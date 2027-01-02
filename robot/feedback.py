@@ -1,6 +1,7 @@
 """Measured device samples and explicitly captured planning observations."""
 
 from dataclasses import dataclass
+from math import degrees
 from types import MappingProxyType
 from typing import Literal, Mapping, TypeVar
 
@@ -156,6 +157,21 @@ class RobotFeedback:
     def empty_grippers(self) -> bool:
         """Only explicit absence of contact qualifies in the mock task."""
         return all(g.contact == "NONE" for g in self.grippers.values())
+
+
+def hold_feedback(state: RobotFeedback, arm: Arm) -> str:
+    """Describe the failing SDK sample without requesting another observation."""
+    grip = state.grippers[arm]
+    base = state.base
+    devices = {**{f"{side}_arm": item for side, item in state.arms.items()},
+               **{f"{side}_gripper": item for side, item in state.grippers.items()},
+               "base": base, "head": state.head, "lift": state.lift}
+    moving = [name for name, device in devices.items() if device.is_moving is True]
+    faults = [name for name, device in devices.items() if device.health == "FAULT"]
+    return (f"arm={arm} J6={degrees(state.arms[arm].positions_rad[5]):.4f}° "
+            f"opening_rad={grip.opening_rad:.8g} contact={grip.contact} "
+            f"base_moving={base.is_moving} navigating={base.is_navigating} "
+            f"moving={moving} health={state.health} faults={faults}")
 
 
 @dataclass(frozen=True)

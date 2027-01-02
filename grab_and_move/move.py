@@ -9,14 +9,14 @@ from robot.errors import RobotError
 from robot.feedback import RobotFeedback
 from robot.interfaces import Robot, VelocityControl
 
-from .console_feedback import holding_opening
+from .console_feedback import CarryMonitor, holding_opening
 from .pick import HeldBottle
 from .route_execution import follow_stages
 from .routes import BaseGoal, Route, angle, load_route, load_standard_route
 
 
 def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
-              directory: Path | None = None, timeout_s: float = 180.,
+              directory: Path | None = None, timeout_s: float = 180., carry: CarryMonitor | None = None,
               on_sample: Callable[[RobotFeedback], None] | None = None) -> None:
     """使用现有受监督会话。地图路线须已启动定位，SDK 失败时不切换通道。"""
     route = load_standard_route(goal) if directory is None else None
@@ -25,6 +25,13 @@ def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
     if held is not None and held.session_id != session:
         raise RobotError("wrong_bottle_session")
 
+    if carry is not None and (held is None or carry.arm != held.arm):
+        raise RobotError("wrong_carry_arm")
+    if held is not None:
+        if not holding_opening(held.opening_rad, held.arm):
+            raise RobotError("grip_changed")
+        carry = carry or CarryMonitor(held.arm)
+
     def validate(state: RobotFeedback) -> None:
         base = state.base
         if on_sample is not None:
@@ -32,10 +39,11 @@ def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
         if (state.session_id != session or state.health != "OK" or base.odometry is None
                 or None in base.route_motion):
             raise RobotError("unverified_base")
-        if held is not None:
-            grip = state.grippers[held.arm]
-            if grip.contact != "CANDIDATE" or not holding_opening(grip.opening_rad, held.arm):
-                raise RobotError("grip_changed")
+        if carry is not None:
+            try:
+                carry.feedback(state)
+            except RobotError as exc:
+                raise RobotError(f"grip_changed: {exc}") from exc
         elif any(grip.contact == "CANDIDATE" for grip in state.grippers.values()):
             raise RobotError("unexpected_gripper_contact")
 

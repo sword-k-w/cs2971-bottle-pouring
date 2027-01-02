@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from controller.adapters.mock import build_adaptive_controller
 from controller.examples.module_fixtures import TASK
-from controller.types import MotionResult, VolumeReading
+from controller.types import MotionResult, Task, VolumeReading
 from pouring.arm_executor import ArmRobotPourExecutor
 from pouring.controller import PourProfile
 from pouring.flow_alignment import FlowAlignmentConfig, FlowReading
@@ -15,6 +15,22 @@ from robot.mock import MockRobot
 
 
 class TaskIntegrationTests(unittest.TestCase):
+    def test_35ml_stops_on_first_reading_at_or_above_95_percent(self):
+        for final in (33.25, 34, 35, 36.75, 36.76):
+            with self.subTest(final=final):
+                reader = Mock()
+                reader.read.side_effect = [
+                    VolumeReading("ok", v) for v in (31, 33.24, final, 40)
+                ]
+                controller = build_adaptive_controller(reader=reader, sleep_fn=lambda _: None)
+                result = controller.run(Task("yellow", 35), initial_volume_ml=0)
+                self.assertTrue(result.completed, result.error)
+                self.assertEqual(result.success, final <= 36.75)
+                self.assertEqual(result.pour.error, None if final <= 36.75 else "overshoot")
+                self.assertEqual(result.pour.measured_ml, final)
+                self.assertEqual(result.pour.attempts, 3)
+                self.assertEqual(reader.read.call_count, 3)
+
     def run_task(self, readings, *, limit=20, unconfirmed=(), operator=None, aligner=None):
         self.actions = []
         self.reader = Mock()

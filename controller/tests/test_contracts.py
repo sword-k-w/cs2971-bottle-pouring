@@ -120,7 +120,7 @@ class ContractTests(unittest.TestCase):
     def test_unusable_reading_or_overshoot_ends_demo(self) -> None:
         for sample in (
             {"status": "above_range"}, {"status": "unreadable"},
-            {"status": "error"}, {"status": "ok", "volume_ml": 42},
+            {"status": "error"}, {"status": "ok", "volume_ml": 43},
         ):
             with self.subTest(sample=sample):
                 reader = DemoReader([sample, sample])

@@ -1,4 +1,4 @@
-"""在托盘 1 前将左爪持有的瓶子放回原位。默认仅预览，--check 只读，--execute 才接管。"""
+"""在托盘 1 前将同侧爪持有的瓶子放回原位。默认仅预览，--check 只读，--execute 才接管。"""
 
 import argparse
 import json
@@ -11,12 +11,12 @@ from typing import get_args
 from controller.types import Color
 from grab_and_move import (AutomaticConfirmation, ConfirmationFree, GPTPlacePlanner,
                            HumanConfirmation, PlaceTarget, place_bottle)
-from grab_and_move.console_feedback import finite_number, holding_opening
+from grab_and_move.console_feedback import CarryMonitor, finite_number, holding_opening
 from grab_and_move.pick_check import human_check, planner_check
 from grab_and_move.pick_confirmation import confirm
 from grab_and_move.pick_gpt import POSITION_SIDES, tray_side
 from grab_and_move.place import original_target
-from grab_and_move.place_gpt import TASKS, references
+from grab_and_move.place_gpt import place_tasks, references, vertical_distance_m
 from grab_and_move.prepare_pour import joint_degrees
 from grab_and_move.test.live_pick import (DEFAULT_CALIBRATION_DIR, ReportPlanner, load_calibration,
                                           position_calibration, show_status)
@@ -25,42 +25,43 @@ from grab_and_move.test.pick_console import (LivePick, PickHTTP, SIDES, SITE_WAR
 from robot.errors import RobotTimeout
 
 
-def check_start(status):
+def check_start(status, arm):
     r = status["readings"]
     require(abs(r["lift"]["position"]-.4) <= .005, "移动结束后升降高度应为 40 cm")
     for side in SIDES:
         require(max(map(abs, joint_degrees(status, side))) <= 3., f"{side} 臂未回零")
-    require(holding_opening(opening(status, "left"), "left", status)
-            and r["health"]["execution"].get("is_holding_object") is not False, "左爪未确认持瓶")
-    require(any(abs(opening(status, "right")-limit) <= .04 for limit in grip_limits(status, "right")),
-            "右爪应空载且处于全开或闭合位")
+    other = "right" if arm == "left" else "left"
+    require(holding_opening(opening(status, arm), arm, status)
+            and r["health"]["execution"].get("is_holding_object") is not False, f"{arm} 爪未确认持瓶")
+    require(any(abs(opening(status, other)-limit) <= .04 for limit in grip_limits(status, other)),
+            f"{other} 爪应空载且处于全开或闭合位")
 
 
 class LivePlace(LivePick):
     placing = True
 
-    def __init__(self, http, cal, *, confirmation):
+    def __init__(self, http, cal, *, confirmation, carry: CarryMonitor | None = None):
         super().__init__(http, cal, confirmation=confirmation)
+        self.carry = carry
         self.opened = set()
         self.closed_empty = set()
         self.placed = False
 
     def _check_initial(self, status):
-        check_start(status)
+        check_start(status, tray_side(self.cal["position"]))
 
     def _begin(self, status):
-        check_start(status)
-        confirm(self.confirmation, "确认已在托盘 1 前完成移动，左爪持瓶，右爪空载，现场有人值守急停", "start")
-        self.held["left"] = opening(status, "left")
-
-    def _require_empty(self, status, arm):
-        # 放瓶交接的整机持物信号来自左爪，不能套用抓瓶滑脱后的双爪空载检查。
-        require(arm == "right" and set(self.held) == {"left"}
-                and abs(opening(status, arm)-grip_limits(status, arm)[0]) <= .04,
-                "右爪空闭状态已变化，禁止重新接瓶")
+        arm = tray_side(self.cal["position"])
+        check_start(status, arm)
+        confirm(self.confirmation, f"确认已在托盘 1 前完成移动，{arm} 爪持瓶，另一爪空载，现场有人值守急停", "start")
+        self.held[arm] = opening(status, arm)
+        if self.carry is not None:
+            self.carry.hand_to_place(status)
 
     def _check_held(self, status):
         super()._check_held(status)
+        if self.carry is not None and self.carry.arm in self.held:
+            self.carry.console(status)
         if self.placed:
             require(not self.held and status["readings"]["health"]["execution"].get("is_holding_object") is not True,
                     "撤离后仍有持物反馈")
@@ -74,8 +75,6 @@ class LivePlace(LivePick):
                     f"{arm} 爪未保持张开，禁止继续")
 
     def confirm_scene(self, arm, checkpoint, requirement, sample):
-        if checkpoint == "handoff_retry":
-            print(requirement, flush=True)
         confirm(self.confirmation, requirement, checkpoint, arm=arm)
         if checkpoint == "placed":
             require(arm == tray_side(self.cal["position"]) and arm in self.opened, "未确认放瓶爪张开")
@@ -83,19 +82,15 @@ class LivePlace(LivePick):
         self._fresh(sample)
 
     def release_and_wait(self, arm, site, requirement, sample):
-        expected = {"table": {"left"}, "handoff": {"left", "right"}, "tray": {arm}}
-        release_arm = tray_side(self.cal["position"]) if site == "tray" else "left"
-        require(arm == release_arm and arm in self.held and set(self.held) == expected[site],
+        require(site in ("table", "tray") and arm == tray_side(self.cal["position"]) and set(self.held) == {arm},
                 "持瓶状态不允许松爪")
         super().grip_and_wait(arm, "open", sample, release_requirement=requirement, release_site=site)
+        self.carry = None
         self.opened.add(arm)
 
     def _retraction_context(self, arm):
-        if self.placed:
-            require(not self.held and arm == tray_side(self.cal["position"]), "放瓶后仅允许收回放瓶臂")
-            return "瓶子已放稳，双爪空载"
-        require(arm == "left" and set(self.held) == {"right"}, "交接后须确认右爪独立持瓶才能收回左臂")
-        return "右爪独立夹稳直立瓶"
+        require(self.placed and not self.held and arm == tray_side(self.cal["position"]), "放瓶后仅允许收回放瓶臂")
+        return "瓶子已放稳，双爪空载"
 
     def _confirm_empty_close(self, arm):
         side = "左" if arm == "left" else "右"
@@ -150,19 +145,24 @@ class LivePlace(LivePick):
 
 
 class ReportPlacePlanner(ReportPlanner):
-    tasks = TASKS
+    tasks = staticmethod(place_tasks)
+
+    @staticmethod
+    def lift_distance(task, target, sample, start):
+        return vertical_distance_m(task, references(sample.calibration, target), start, sample.offset(task.arm))
 
 
-def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check):
+def run_place(http, held, cal, planner, *, confirmation=HumanConfirmation(), checker=planner_check,
+              session=None, carry=None):
     target = original_target(held)
     references(cal, target)
     if confirmation is None:
         confirmation = AutomaticConfirmation(lambda point: trial.review(point, planner, target.target_color))
     elif isinstance(confirmation, ConfirmationFree):
-        print("警告：free 跳过全部人工及 GPT 检查点确认，包括常驻误报、夹稳、交接、瓶底支撑和松爪。"
+        print("警告：free 跳过全部人工及 GPT 检查点确认，包括常驻误报、夹稳、瓶底支撑和松爪。"
               "仍执行 GPT 运动规划和本地反馈检查，请现场值守急停。", flush=True)
-    trial = LivePlace(http, cal, confirmation=confirmation)
-    with trial.session():
+    trial = LivePlace(http, cal, confirmation=confirmation, carry=carry)
+    with (trial.session() if session is None else session(trial)):
         place_bottle(trial, target, console=trial, planner=ReportPlacePlanner(planner), checker=checker)
 
 
@@ -176,7 +176,10 @@ def read_target(path, server):
             "去程日志缺少唯一成功且颜色一致的抓瓶记录")
     if log.get("ok") is not True:
         print("去程日志仅确认抓取成功，未记录全程成功。请核实当前瓶子与该记录一致且已完成持瓶回程。")
-    return PlaceTarget(log["color"], picks[0]["position"])
+    target = PlaceTarget(log["color"], picks[0]["position"])
+    require(all(record.get("arm", target.side) == target.side for record in (log, picks[0])),
+            "去程记录持瓶臂与原瓶位不符")
+    return target
 
 
 def main(argv=None):
@@ -215,7 +218,7 @@ def main(argv=None):
         cal = position_calibration(args.calibration_dir, common, target.position)
         references(cal, target)
         print(f"放回 {target.target_color} → {target.position}")
-        for i, task in enumerate(TASKS[target.side], 1):
+        for i, task in enumerate(place_tasks(target), 1):
             print(f"{i:2} [{task.arm}] {task.requirement}")
         if not (args.check or args.execute):
             print("仅预览，未连接设备。")
@@ -226,7 +229,7 @@ def main(argv=None):
             show_status(status, images)
             require(status["owned"] is False, "控制台已被占用")
             stationary(status, cal, warnings=SITE_WARNINGS, before_control=True)
-            check_start(status)
+            check_start(status, target.side)
             print("只读检查通过，未申请控制权。瓶色、原位空闲和支撑情况须另行核实。")
             return 0
         from openai import OpenAI

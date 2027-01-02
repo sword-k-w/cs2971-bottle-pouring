@@ -196,8 +196,8 @@ class ControlManager:
             self._state = "EXECUTING"
 
     def select_console_device(self, ctx: ActionContext, device: Device) -> None:
-        """Keep the same reservation across lift and single-arm console jobs."""
-        allowed = ("lift", "left_arm", "right_arm")
+        """Keep the same reservation across lift, arm and gripper console jobs."""
+        allowed = ("lift", "left_arm", "right_arm", "left_gripper", "right_gripper")
         with self.lock:
             if (self._active is not ctx or self._state != "EXECUTING"
                     or (self._device is not None and self._device not in allowed)

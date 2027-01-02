@@ -23,7 +23,7 @@ no SDK is imported or executed.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import cos, hypot, isfinite, pi, remainder, sin, tau
@@ -118,9 +118,12 @@ class X1Runtime:
         self._ik = ik
         self._limits = supervision_limits
         self._adapter_limits = adapter_limits
-        self._backend = X1Backend(connection, pinch_pose, adapter_limits, clock=clock)
+        self._pending_lift: str | None = None
+        self._backend = X1Backend(connection, pinch_pose, adapter_limits, clock=clock,
+                                  lift_request=self._lift_request, check_load=policy.check_load)
         self._session = SupervisedSession(self._backend, supervision_limits, policy=policy,
-                                          clock=clock)
+                                          clock=clock,
+                                          split_base_reads=adapter_limits.split_base_reads)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="x1-step")
         self._control: ControlManager | None = None
 
@@ -155,9 +158,25 @@ class X1Runtime:
         return self._session.stop_result
 
     @property
+    def rejected_hold(self) -> tuple[RobotFeedback, Arm] | None:
+        return self._session.rejected_hold
+
+    @property
     def latest_sample(self) -> OfflineFeedback | None:
         """Last adapter report for display, including warnings and rejected rounds."""
         return self._backend.latest_sample
+
+    def _lift_request(self) -> str | None:
+        pending = self._pending_lift
+        if pending is not None:
+            state = self.status
+            if (state.motion == "EXECUTING" and state.device == "lift"
+                    and state.request_id == pending and state.lease_active):
+                return pending
+        return None
+
+    def drain_lift_checks(self) -> Iterator[dict[str, object]]:
+        return self._backend.drain_lift_checks()
 
     @property
     def session_id(self) -> str:

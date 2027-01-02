@@ -13,6 +13,7 @@ from robot.supervision import SessionStatus
 from robot.x1_offline import OfflineFeedback
 from robot.x1_runtime import X1Runtime
 
+from .diagnostics import ROUTES, route_evidence
 from .interfaces import VolumeReader
 from .state_machine import TaskEvent, TaskLog, TaskState
 from .types import Mode, VolumeReading
@@ -31,13 +32,16 @@ def _show(value: object) -> str:
 class LiveOutput:
     """Append one timeline per run, even if startup or session cleanup fails."""
 
-    def __init__(self, stream: TextIO, *, mode: Mode = "live") -> None:
+    def __init__(self, stream: TextIO, *, mode: Mode = "live", volume_source: str = "http") -> None:
         self.mode = mode
+        self.volume_source = volume_source
+        self.waiting_for_volume = Event()
         self.stream = stream
         self.run_id = uuid4().hex
         self.lock = Lock()
         self.write_error: OSError | None = None
         self._last_warnings: tuple[str, ...] = ()
+        self.routes: dict[str, dict[str, bool | None]] = {}
 
     def emit(self, kind: str, message: str, **fields: object) -> None:
         with self.lock:
@@ -50,7 +54,7 @@ class LiveOutput:
                 except OSError as exc:
                     self.write_error = exc
                     message += f"  日志写入失败 {exc}"
-            if not message:
+            if not message or (kind == "idle" and self.waiting_for_volume.is_set()):
                 return
             try:
                 print(message, flush=True)
@@ -63,7 +67,29 @@ class LiveOutput:
             message = ""  # ReportingReader already printed the sample.
         self.emit("event", message, state=event.state, progress=event.progress)
 
+    def idle(self, runtime: X1Runtime, message: str) -> None:
+        status = runtime.status
+        report = runtime.latest_sample
+        feedback = "暂无可用反馈"
+        if report and report.feedback:
+            feedback = f"#{report.feedback.sample_seq} {report.feedback.health}"
+        elif report and report.rejections:
+            feedback = "已拒绝 " + " | ".join(report.rejections)
+        message += f"  设备={status.device or '-'} 执行状态={status.motion} 最近反馈={feedback}"
+        self.emit("idle", message, message_text=message)
+
+    def route_feedback(self, record: dict) -> None:
+        try:
+            if record.get("route") in ROUTES:
+                self.routes[record["route"]] = route_evidence(record)
+            self.emit("route_feedback", "", **record)
+        except (TypeError, ValueError) as exc:
+            # A malformed diagnostic must not hide the original route failure.
+            self.emit("route_log_error", "底盘日志格式异常", error=str(exc))
+
     def sample(self, runtime: X1Runtime, log: TaskLog | str) -> None:
+        for check in runtime.drain_lift_checks():
+            self.emit("lift_check", "", session_id=runtime.session_id, **check)
         stop = runtime.stop_result
         self.snapshot(runtime.session_id, log if isinstance(log, str) else log.state.value,
                       runtime.latest_sample, runtime.status, stop.reason if stop else None)
@@ -100,7 +126,7 @@ class LiveOutput:
         self._last_warnings = warnings
         if (changed and warnings) or rejected:
             message += "  " + " | ".join((*warnings, *rejected))
-        elif phase == TaskState.PAUSED and status and status.lease_active:
+        elif (phase == TaskState.PAUSED or self.waiting_for_volume.is_set()) and status and not stop_reason:
             message = ""  # Keep logging without overwriting the operator prompt.
         if stop_reason:
             message += f"  停止原因 {stop_reason}"
@@ -135,9 +161,14 @@ class ReportingReader:
         self.target_ml = target_ml
 
     def read(self) -> VolumeReading:
-        reading = self.reader.read()
+        if self.output.volume_source == "operator":
+            self.output.waiting_for_volume.set()
+        try:
+            reading = self.reader.read()
+        finally:
+            self.output.waiting_for_volume.clear()
         volume = "?" if reading.volume_ml is None else f"{reading.volume_ml:g}"
         self.output.emit("reading", f"液量 {volume} / {self.target_ml:g} mL"
                          f"  {reading.status} {reading.reason or ''}".rstrip(),
-                         target_ml=self.target_ml, **asdict(reading))
+                         target_ml=self.target_ml, volume_source=self.output.volume_source, **asdict(reading))
         return reading

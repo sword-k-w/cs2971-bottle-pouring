@@ -1,4 +1,4 @@
-"""Left-arm X1 lip pivot. Positions in left_zero metres, absolute bottle angles in degrees."""
+"""X1 lip pivot. Positions in holding-arm neutral frame, metres, absolute bottle angles in degrees."""
 from dataclasses import dataclass, replace
 from functools import cached_property
 from math import atan2, ceil, degrees, radians
@@ -20,9 +20,9 @@ PLANE_TOL_M = .002
 LIP_HEIGHT_M = (.005, .15)
 MOUTH_TOL_M = .005
 LIP_TOL_M = .003
-AXIS_TOL_DEG = 2.
 AXIS_PRIOR_TOL_DEG = 15.
-J6_POUR_TILT_DEG = 42.5  # Expected onset of flow, not a joint angle.
+J6_POUR_TILT_DEG = 70  # Expected onset of flow, not a joint angle.
+J6_SAMPLE_DEG = .5
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ GAP_MARGIN_M = .004  # 1 mm half slice + 3 mm nominal clearance
 
 
 class BottleClearanceError(RobotError):
-    """Only a future, unsent alignment sample may be replanned."""
+    """Bottle envelope failed the cylinder clearance check for this pose."""
 
 
 def check(condition, reason):
@@ -71,12 +71,12 @@ def validate_motion(angle_deg, speed_deg_s):
 
 
 def rotation(pose):
-    check(pose.frame == "left_zero", "需要 left_zero 末端位姿")
+    check(pose.frame in ("left_zero", "right_zero"), "需要机械臂零位系末端位姿")
     return Rotation.from_euler("xyz", pose.rpy_deg, degrees=True)
 
 
-def make_pose(position, rot):
-    return EndPose("left_zero", tuple(map(float, position)),
+def make_pose(position, rot, frame="left_zero"):
+    return EndPose(frame, tuple(map(float, position)),
                    tuple(map(float, rot.as_euler("xyz", degrees=True))))
 
 
@@ -129,7 +129,7 @@ class Bottle:
         n = rotation(pose).apply(self.axis_local)
         return degrees(atan2(np.linalg.norm(n[:2]), n[2]))
 
-    def lip_geometry(self, pose, tcp_offset, upright_xy=(0., -1.)):
+    def lip_geometry(self, pose, tcp_offset, upright_xy=None):
         """Return the lowest lip point and the normal of the vertical rotation plane."""
         mouth, n = self.geometry(pose, tcp_offset)
         horizontal = np.linalg.norm(n[:2])
@@ -139,6 +139,8 @@ class Bottle:
             radial = direction*n[2] - horizontal*UP
         else:
             # All points on a level rim are equally low. Select the pouring side.
+            if upright_xy is None:
+                upright_xy = (0., -1. if pose.frame == "left_zero" else 1.)
             direction = np.r_[upright_xy, 0.]
             radial = direction
         return mouth + self.lip_radius_m*radial, np.cross(UP, direction)
@@ -153,7 +155,7 @@ class Bottle:
         check(np.linalg.norm(relative[:2]) <= self.center_tol_m, "瓶口最低点未对准量筒口中心上方")
         check(abs(relative @ normal) <= PLANE_TOL_M, "量筒轴线偏离瓶子旋转平面")
 
-    def check_lip(self, pose, tcp, observed, aligned_rim=None, upright_xy=(0., -1.)):
+    def check_lip(self, pose, tcp, observed, aligned_rim=None, upright_xy=None):
         lip, normal = self.lip_geometry(pose, tcp, upright_xy)
         check(np.linalg.norm(lip-observed) <= LIP_TOL_M, "视觉下沿与本次夹持几何不一致")
         if aligned_rim is not None:
@@ -218,9 +220,6 @@ class GripFit:
         check(n @ self.prior.axis_local >= np.cos(radians(AXIS_PRIOR_TOL_DEG)), "瓶轴与直立先验偏差过大")
         sample = self._bottle(offset, n)
         check(sample.angle(pose) <= 90.000001, "观测瓶身超过水平")
-        # Fit visual position samples without treating pairwise differences as evidence of slip.
-        for _, old_axis in self.samples:
-            check(n @ old_axis >= np.cos(radians(AXIS_TOL_DEG)), "多帧夹持瓶轴不一致")
         if lip_m is not None:
             sample.check_lip(pose, tcp, vector(lip_m), aligned_rim)
         return offset, n
@@ -245,6 +244,7 @@ class Pivot:
     axis: np.ndarray
     upright: Rotation
     lip_local: np.ndarray
+    frame: str = "left_zero"
 
     @classmethod
     def establish(cls, bottle, offset, pose, *, direction_xy, pivot_m, rim_m, mouth_m):
@@ -252,7 +252,7 @@ class Pivot:
         direction = np.r_[vector(direction_xy, 2), 0.]
         check(abs(np.linalg.norm(direction)-1) < .01, "倾倒方向须为水平单位向量")
         direction /= np.linalg.norm(direction)
-        check(direction[1] < -.7, "左臂应从量筒左侧向右倾倒")
+        check(direction[1] < -.7 if pose.frame == "left_zero" else direction[1] > .7, "持瓶臂须向内倾倒")
         mouth, _ = bottle.geometry(pose, tcp)
         check(np.linalg.norm(mouth-vector(mouth_m)) <= MOUTH_TOL_M, "视觉瓶口与本次夹持估计不一致")
         angle = bottle.angle(pose)
@@ -261,14 +261,14 @@ class Pivot:
         check(np.cross(axis, UP) @ direction >= np.cos(radians(5)), "倾倒平面与瓶轴不一致")
         upright = Rotation.from_rotvec(-axis*radians(angle))*rotation(pose)
         local = rotation(pose).inv().apply(point-pose.position_m)
-        return cls(bottle, tcp, rim, point, axis, upright, local)
+        return cls(bottle, tcp, rim, point, axis, upright, local, pose.frame)
 
     def pose_at(self, angle_deg):
         # Measured starts and interpolated poses can be below the minimum command.
         if not finite_number(angle_deg) or not 0 <= angle_deg <= 90:
             raise ValueError("几何倾角须在 0–90°")
         rot = Rotation.from_rotvec(self.axis*radians(angle_deg))*self.upright
-        return make_pose(self.point-rot.apply(self.lip_local), rot)
+        return make_pose(self.point-rot.apply(self.lip_local), rot, self.frame)
 
     def verify(self, measured, expected_angle):
         actual = self.bottle.angle(measured)
@@ -286,20 +286,22 @@ class ArmModel:
     tcp: np.ndarray
     lift: float
     head: tuple[float, float]
+    side: str = "left"
 
     def fk(self, joints):
-        tf = arm_chain_tfs("left", joints, self.lift)["gripper_base"]
-        return make_pose(tf[:3, 3]-self.origin, Rotation.from_matrix(tf[:3, :3]))
+        tf = arm_chain_tfs(self.side, joints, self.lift)["gripper_base"]
+        return make_pose(tf[:3, 3]-self.origin, Rotation.from_matrix(tf[:3, :3]), self.side+"_zero")
 
     def check_joints(self, joints):
-        check(np.all((joints >= JOINT_LOWER) & (joints <= JOINT_UPPER)), "左臂关节超出参考限位")
-        check(clearance("left", joints, self.lift, self.head)[0] >= REQUIRED, "左臂与机身净空不足")
+        check(np.all((joints >= JOINT_LOWER) & (joints <= JOINT_UPPER)), "持瓶臂关节超出参考限位")
+        check(clearance(self.side, joints, self.lift, self.head)[0] >= REQUIRED, "持瓶臂与机身净空不足")
 
     def solve(self, pose, seed):
+        check(pose.frame == self.side+"_zero", "逆解坐标系与持瓶臂不匹配")
         roll, pitch, yaw = pose.rpy_deg
         # The existing X1 solver's pinch offset is fixed, not the site's measured TCP.
         pinch = self.origin + pose.position_m + rotation(pose).apply(GRASP_CENTER_M)
-        q, _ = solve_arm_ik("left", pinch, pitch, yaw, self.lift, seed_q=seed,
+        q, _ = solve_arm_ik(self.side, pinch, pitch, yaw, self.lift, seed_q=seed,
                             roll_deg=roll, pos_tol_m=.0005, ang_tol_deg=.1)
         check(q is not None, "支点轨迹不可达")
         self.check_joints(q)
@@ -317,7 +319,7 @@ class J6Preview:
 
 
 def preview_j6(model, bottle, joints_deg, rim=None):
-    """Hold measured J1–J5 fixed and trace the left wrist up to the expected flow angle."""
+    """Hold measured J1–J5 fixed and trace the holding wrist up to the expected flow angle."""
     start = np.deg2rad(vector(joints_deg, 6))
     model.check_joints(start)
     initial = bottle.angle(model.fk(start))
@@ -338,11 +340,11 @@ def preview_j6(model, bottle, joints_deg, rim=None):
         end = brentq(residual, start[5], limit)
         final = model.fk(at(end))
         _, axis = bottle.geometry(final, model.tcp)
-        if axis[1] >= -.7*np.linalg.norm(axis[:2]):
+        if axis[1] * (1 if final.frame == "left_zero" else -1) >= -.7*np.linalg.norm(axis[:2]):
             continue  # Wrong side of the cylinder.
         previous = initial
         problem = None
-        samples = ceil(abs(degrees(end-start[5]))/.5)
+        samples = ceil(abs(degrees(end-start[5]))/J6_SAMPLE_DEG)
         for j6 in np.linspace(start[5], end, samples+1):
             q = at(j6)
             model.check_joints(q)
@@ -366,7 +368,7 @@ def preview_j6(model, bottle, joints_deg, rim=None):
                 elif not LIP_HEIGHT_M[0] <= -delta[2] <= LIP_HEIGHT_M[1]:
                     problem = f"预计出液点相对筒口高度 {-delta[2]*1000:.1f} mm 超限"
             return J6Preview(degrees(start[5]), degrees(end), tuple(lip.tolist()), problem)
-    raise RobotError("固定 J1–J5 后无法在关节限位内仅转 J6 向右增倾至预计出液角")
+    raise RobotError("固定 J1–J5 后无法在关节限位内仅转 J6 向内增倾至预计出液角")
 
 
 @dataclass(frozen=True)

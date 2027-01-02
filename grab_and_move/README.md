@@ -1,16 +1,19 @@
 # 抓放瓶与底盘移动
 
+现场测试请先看[真机测试命令](真机测试命令.md)。可按机器人当前状态查找完整流程、分项测试、人工读数和[断点续跑](真机测试命令.md#日志与断点)。
+
 已实现移动前后姿态调整、底盘示教与回放、双臂倒液姿态调整。[视觉抓瓶](PICK.md)提供逐轮规划和[逐瓶真机测试入口](test/live_pick.py)，实机运动待现场标定和验证。[视觉放瓶](PLACE.md)从托盘 1 前的移动结束状态开始，按抓瓶时的原瓶位放回。
 
 | 动作 | 调用 | 完成条件 |
 | --- | --- | --- |
-| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶的初始瓶位，Python 选择标定与流程，最终由左爪持瓶并保留首帧关键点 |
+| [抓取指定瓶子](pick.py) | `held = pick_bottle(devices, color, console=console, planner=planner)` | GPT 识别目标瓶的初始瓶位，Python 选择标定与流程，最终由原瓶位同侧爪持瓶并保留首帧关键点 |
 | [准备移动](move_pose.py) | `prepare_move("HOST:8088", held)` | 机身升至 50 cm，右臂、左臂依次完成关节回零任务 |
 | [底盘移动](move.py) | `move_base(devices, "to_tray_2", held=held)` 或 `move_base(devices, "return_home", held=held)` | 到达示教终点并停稳，持瓶时检查夹持反馈 |
 | [移动结束](move_pose.py) | `finish_move("HOST:8088", held)` | 机身降至 40 cm，不发送机械臂或夹爪指令 |
 | [调整为倒液姿态](prepare_pour.py) | `prepare_pour_pose("HOST:8088", held)` | 左右臂控制台任务进度都达到 100% 后返回 `None` |
-| [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(...)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 左臂绕虚拟支点调整瓶身绝对倾角，30–90°、5–20°/s，待真机验证 |
-| [放回原瓶位](PLACE.md) | `place_bottle(devices, held, console=console, planner=planner)` | 左侧桌面换抓或右侧空中交接，落盘松爪、撤离复核后闭合空爪，同侧手臂关节回零 |
+| [单独旋转持瓶臂 J6](../pouring_api/README.md) | `wrist = J6Controller(console, arm=held.arm)` | 相对旋转、绝对定位或返回起点，立即返回 Future，后台复核实测关节角 |
+| [视觉对准与瓶口下沿倾倒](PIVOT.md) | 独立接管 `open_pour(..., side=held.arm)` 后调用 `tilt_to(angle_deg, speed_deg_s)` | 持瓶臂绕虚拟支点调整瓶身绝对倾角，30–90°、5–20°/s，待真机验证 |
+| [放回原瓶位](PLACE.md) | `place_bottle(devices, held, console=console, planner=planner)` | 同侧桌面换抓，落盘松爪、撤离复核后闭合空爪，同侧手臂关节回零 |
 
 ## Python 环境
 
@@ -27,6 +30,12 @@
 python3.11 -m venv .venv
 .venv/bin/python -m pip install ./x2robot-1.1.2-py3-none-any.whl -r grab_and_move/requirements.txt
 ```
+
+## GPT 连接重试
+
+抓瓶、去程抓瓶、放瓶和倒液视觉对准共用 [GPT 请求入口](pick_gpt.py)。遇到 OpenAI SDK 的 `APIConnectionError` 时，只重试当前模型请求，保留原图、帧号和参数。首次失败后最多再试 5 次，依次等待 0.2、0.4、0.8、1、1 秒。连接恢复后，下次请求从零计数。现场入口关闭 SDK 内置重试，避免重复计数。
+
+首次请求沿用客户端超时设置（抓放瓶 35 秒，倒液对准 40 秒）。连接失败或请求超时后，每次重试独立设置 15 秒超时，退避等待不占用下一次请求时间。认证错误、限流、模型回复无效等不触发此重试。重试不重发机械臂或夹爪指令，也不增加重规划次数。原有 60 秒观测有效期保持不变，过期的规划结果不能用于下发动作。连接中断前请求可能已送达服务端，重试可能额外计费。
 
 ## 目录约定
 
@@ -47,7 +56,7 @@ python3.11 -m venv .venv
 .venv/bin/python -m grab_and_move.tools.build_routes
 ```
 
-- 两个方向分别合成。每个托盘的位置取三次抵达与三次出发的平均值。托盘 1 的去程起点和回程终点共用现场标定的航向 2.734°，托盘 2 的航向按示范取圆周平均。每个方向用三次拐角转向前后的平均位置作为固定转心。
+- 两个方向分别合成。每个托盘的位置取三次抵达与三次出发的平均值。托盘 1 的去程起点和回程终点共用现场标定的航向 6.658°，托盘 2 的航向按示范取圆周平均。每个方向用三次拐角转向前后的平均位置作为固定转心。
 - 每段行驶按弧长比例对齐、等权平均，沿全段线性分摊首尾位置修正，使转向时位置不变。阶段间共用边界位姿。对比图按原始定位点到标准折线的最短距离统计偏离。
 - 版本 2 的 `start`、`goal` 和 `reference` 中的位姿依次为 x、y、航向，单位为米、米、弧度。`ROTATE` 在原地转向，`DRIVE` 的参考点间隔约 5 cm。
 
@@ -74,19 +83,19 @@ finish_move("HOST:8088", held)   # 到达后
 保持机器人上的 8088 后台服务运行即可，无需打开网页。首次查询会唤醒遥测，脚本每 0.2 秒查询一次，最多等待 5 秒，仍要求读数在 2 秒内更新。只读检查会标出暂不可用的机械臂信息。执行前若必要反馈持续缺失，程序会报告字段名并中止。准备移动需要机械臂模式，移动结束无需等待模式和关节角。持瓶时还要等指定侧的夹爪反馈。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_move_pose --server 192.168.31.125:8088
+.venv/bin/python -B -m grab_and_move.test.live_move_pose --server 192.168.31.126:8088
 ```
 
 确认已释放其他会话的控制权、双爪空载、底盘停稳、全程净空且有人值守急停。确认机械臂处于关节位置模式后，执行准备移动。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_move_pose prepare --server 192.168.31.125:8088 --execute-empty
+.venv/bin/python -B -m grab_and_move.test.live_move_pose prepare --server 192.168.31.126:8088 --execute-empty
 ```
 
 核对机身高度约 50 cm、双臂已回零。确认停稳和下降路径净空后，单独执行移动结束，核对机身高度约 40 cm。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_move_pose finish --server 192.168.31.125:8088 --execute-empty
+.venv/bin/python -B -m grab_and_move.test.live_move_pose finish --server 192.168.31.126:8088 --execute-empty
 ```
 
 两条命令都不会驾驶底盘。持瓶测试时确认指定侧夹稳、另一爪空载，将 `--execute-empty` 换成 `--execute-held left` 或 `--execute-held right`。省略执行参数时即使指定动作也只读。执行参数会直接启动所选动作，无二次提示。关节读数仅供核对。若提示任务完成后读取状态失败，请先用只读命令核实，避免重复执行。
@@ -98,13 +107,13 @@ finish_move("HOST:8088", held)   # 到达后
 无参数只校验本地路线。`--check` 会读取整机状态、停稳反馈和 3 帧 SDK 定位，核对托盘 1 起点，不接管。控制台会交替查询升降和双臂页面来唤醒遥测。若定位尚未启动，先按下文的定位启动步骤操作。程序无法自动核实实际地图名称。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.125:50051 --check
+.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.126:50051 --check
 ```
 
 确认 `tray_map_01` 定位和起点正确、内置位置规划已停用、关节位置模式、双爪空载、升降和双臂全程无障碍、往返路线净空且有人值守实体急停。运行以下命令后输入 `GO` 才连续执行一次。确认前后均复核起点。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.125:50051 --execute-empty
+.venv/bin/python -B -m grab_and_move.test.live_round_trip --server 192.168.31.126:50051 --execute-empty
 ```
 
 联测要求每臂任务成功后再切换，回零和准备倾倒后读取完成时间之后的双臂反馈，最大关节偏差须在 3° 内。仅准备倾倒交接复核允许上次关节任务为 `cancelled` 且进度 100%、无任务错误、实测到位，日志保留原状态。复核时若提示已知组件 error，按[现场确认说明](PIVOT.md)核实后输入 `verified`。各步骤完成后核对高度、停稳和控制权释放。遇到失败或 Ctrl+C 时中止后续动作，不自动降机身或返程。现场须核实实际停稳和姿态，日志位于 `grab_and_move/test/runs/round_trip/`。
@@ -115,70 +124,124 @@ finish_move("HOST:8088", held)   # 到达后
 
 | 方向 | 动作 | 完成状态 |
 | --- | --- | --- |
-| `outbound` | 按颜色抓瓶 → 升至 50 cm、右臂和左臂依次回零 → 去托盘 2 → 降至 40 cm → 准备倾倒位姿 | 左爪持瓶，不执行倾倒或回程 |
+| `outbound` | 按颜色抓瓶 → 升至 50 cm、右臂和左臂依次回零 → 去托盘 2 → 降至 40 cm → 准备倾倒位姿 | 原瓶位同侧爪持瓶，不执行倾倒或回程 |
 | `carry` | 从托盘 1 的移动准备姿态直接行驶到托盘 2 | 停稳并释放控制权，保持 50 cm 和原夹持姿态 |
 | `return` | 升至 50 cm、右臂和左臂依次回零 → 返回托盘 1 → 降至 40 cm | 不开闭夹爪，不放瓶 |
+
+移动准备、移动结束或倾倒准备期间，若归还控制权收到 `control/release HTTP 403`，联测会只读核对已应答的原任务、控制权、双臂、升降、持瓶反馈和底盘停稳情况。任务须已成功，控制权须已释放，升降误差不超过 5 mm，双臂各关节距阶段目标不超过 3°。复核通过才继续，不再发送刚才的动作。结果记入该阶段的 `release_recovery`。急停、夹持异常、人工中止和任务失败仍中止。行驶时的停车与释放检查保持不变。
+
+旧版若在去程移动准备阶段因上述 403 退出，可从原始联测日志检查续跑条件。仅适用于同一机器人、同一瓶仍由原侧夹持、未再下发任务、已回零且仍在托盘 1 起点的情况。保留日志原始修改时间，用它和准备开始时间核对控制台最后的关节任务。持瓶开度与记录之差须不超过 0.04 rad。
+
+```bash
+.venv/bin/python -B -m grab_and_move.test.live_trip outbound \
+  --server 192.168.31.126:8088 --color blue --resume-prepared LOG_PATH --check
+```
+
+`--check` 只读检查。现场核实原瓶夹稳直立、路线及双臂净空并有人值守急停后，将 `--check` 换成 `--execute`，输入 `RESUME`。程序复核后直接行驶到托盘 2、降至 40 cm、调整到倾倒准备位。无需 GPT 凭据，不重新抓瓶或回零，不执行倾倒。
 
 先确认控制台已释放、机械臂处于关节位置模式、内置导航已停用。抓瓶、暂放、移动准备、移动结束和倾倒姿态准备均不检查充电状态。路线只读检查（`--check`）和底盘行驶仍要求确认已停止充电。直接执行去程时，即使正在充电也可能完成抓瓶和移动准备，随后在底盘行驶前中止。`live_trip --execute` 的去程和回程默认自动恢复 `tray_map_01` 定位，无需额外参数。
 
 - 抓瓶前和底盘行驶前各检查 3 帧地图位姿。初次检查失败后最多重试 3 轮。行驶中断后，每次续跑前最多复核 3 轮，每轮须连续收到 3 帧有效位姿。连续两轮完全没有新位姿时，经控制台发送一次 `Navigation/StartLocalization`，再用 SDK 复核。间歇收到有效位姿时只复读。
+- 仅在中断后已停稳、释放控制权的自动续跑复核中，单帧读取总耗时达到 200 ms（`slow_map_feedback`）按暂时性读取故障处理。整组 3 帧作废，在上述 3 轮上限内重新确认停稳并采样。慢帧本身不会触发定位重启。
 - 联测控制台遇到遥测缺失或过期（如 `left_grip`）、HTTP 502、503、504、连接中断或超时时，首次读取失败后最多只读重试 30 轮。前三轮分别等待 0.1、0.2、0.4 秒，第 4 至 10 轮每轮等待 1 秒，第 11 至 30 轮每轮等待 2 秒，成功后重新计数。停稳检查会重新采集整组状态和里程计，避免混用故障前后的读数。普通查询失败不会触发地图重启。
 - 到位复核时，夹爪或关节读数过期会请求 `arms`，升降读数过期会请求 `lift-head`，两类同时过期时交替请求。持瓶联测在 `lift-head` 读到过期的夹爪反馈时，同一轮会补读一次 `arms`。只有同一份快照中的持瓶和升降反馈都有效才继续，仍沿用 2 秒帧龄上限。
 - [抓瓶动作轮询](PICK.md#遥测恢复)和联测中的升降、持瓶监测也会处理遥测缺失或过期。抓瓶时 `mode` 仍须在 2 秒内更新并为 1。停稳检查保留里程计 0.5 秒时差限制，行驶中持瓶反馈过期则先停车复核。不会根据过期读数推进任务。
-- 行驶中遇到短暂的状态读取异常，SDK 先发零速并在原控制权和速度模式下复核。地图断流或需重新接管时，先退出速度模式，核实停稳和控制权释放。恢复后核对持瓶状态、连续 3 帧位姿与断点的偏差（最多 2.5 cm、3°），再接管并按原阶段和进度继续。首条行驶指令前中断则重新核对起点。不会重复抓瓶或重跑已完成的路段。
-- **单次中断最多连续尝试恢复 3 次**，首个故障不算重试。重新接管后，完成一次有指令应答的路线控制周期或通过阶段验收，即可为下次中断重新计数。尚未恢复行驶时，定位和控制台交替报错共用这 3 次机会。只读复核通过本身不会清零续跑次数。
-- **整趟无累计次数上限**。同一趟行驶中，滚动 30 秒内第 4 次独立断流时保持停车并退出。定位和控制台故障合并统计，同一次中断的重试只计一次。日志分别记录在 `map_interruptions`、`read_interruptions` 和 SDK 的 `recoveries`。阈值见 [route_recovery.py](test/route_recovery.py)。
-- 只读重试不覆盖运动指令、模式切换、控制权操作或定位启动请求。写入应答不明时不会重发原动作。
-- 启动应答不明确、停稳或释放未确认、位姿跳变、夹持异常等情况仍会中止。不会用里程计替代地图定位行驶。抓瓶和升降过程中不轮询定位，若此时断流，会在行驶前处理。
+- 行驶中遇到短暂的状态读取异常，SDK 先发零速并在原控制权和速度模式下复核。地图断流或需重新接管时，先退出速度模式，核实停稳和控制权释放。重新接管前核对持瓶状态和连续 3 帧地图位姿。当前阶段首条运动指令前中断，仍核对该阶段起点。不会重复抓瓶或重跑已验收的阶段。
+- **阶段中途恢复时，只用旧断点确定阶段，按停稳后的地图位姿重新算剩余运动。** 转向取目标航向与当前航向的最短有符号角差，左转为正。直行先在本阶段整条参考线上重新投影，沿线剩余距离为本段长度减去最新进度。允许新进度领先或落后于旧记录。恢复首帧后继续正常闭环跟踪。
+- 不再限制相对中断前最后一帧的距离或航向差。恢复位置须在当前参考线或转向中心 8 cm 范围内，仍检查计划转角、前视点、越过终点等异常。正常起点和终点验收标准不变。
+- **已确认停稳后，恢复首帧又报告移动、或地图位姿超出原停稳点 2.5 cm 或 3° 时，保持零速继续等待。** 不把偏移后的位置当成新起点。每轮重读控制权、模式、运动标志、持瓶反馈、地图和里程计。移动标志须为假，地图须回到原停稳范围，地图和里程计须各自连续至少 4 帧、至少 0.35 秒稳定在 5 mm 和 0.5° 以内。读取中断或仍有移动时重新累计稳定帧，超过 6 秒仍继续等待。日志见 `resume_waits`。有效控制权和安全监测是继续等待的前提。通过后会自动恢复行驶，保持现场值守，按 Ctrl+C 中止。
+- **速度更新中断 250 ms 后会请求停车，复核通过将自动续跑，无需再次确认。** 适用于 `live_trip --execute` 的 `outbound`、`carry` 和 `return`，也适用于输入 `RESUME` 后的人工续跑。停车期间仍须保持行驶和转身范围净空、现场值守急停。要中止请按 Ctrl+C。
+- **每次停车允许丢失一次 SDK 零速应答。** 当前阶段已有运动指令成功应答后，若反馈中断或阶段到点时发送零速遇到超时或断连，程序立即触发看门狗独立停车。若看门狗已经触发，则等待同一停车请求。独立停车必须在 250 ms 内明确应答，之后必须收到新的 SDK 零速应答。若首次丢失发生在看门狗停车后的零速确认步骤，也只补发一次零速。第二次丢失、明确拒绝、非零指令应答不明或模式切换异常都会中止。
+- **看门狗停车和零速丢失的恢复总时限为 10 秒**，包括独立停车、SDK 重连、零速确认和停稳复核。零速应答丢失后，先在原通道只读查询 `GetControlMode`，通信故障持续约 2 秒时重建一次底盘通道。重连期间保持控制权心跳和持瓶监测，预留最后 2 秒给零速确认和停稳复核。查不到速度模式或模式已改变时中止，不主动切换模式。未触发看门狗且已收到零速应答的普通反馈复核仍限 6 秒。
+- **收到零速应答后，停车复核期间的心跳超时可以恢复。** 程序保持停车，作废本轮采样。下一轮先只读查询 `status`，确认 `mine=true`、控制台正常且 SDK 仍在速度模式，再用原会话重试 `control/heartbeat`。状态读取暂时失败时只重读，不补发心跳。心跳成功后重新采集地图和里程计，复核持瓶、健康和停稳。心跳超时累计 3 次即中止，仍受本轮复核总时限约束，不重新接管。心跳被拒绝、失去控制权或超限时中止。行驶中的心跳超时不适用此规则。
+- 可在 `recoveries[].heartbeat_timeouts` 查看心跳超时次数，在 `attempts[].error` 和 `attempts[].heartbeat_ack` 查看每轮异常和补发应答。只有 `verified=true` 才表示整轮复核通过。
+- 标准路线行驶中若地图时间戳间隔超过 250 ms 且位姿无跳变，先发零速，按上次已应答的行驶阶段复核停稳和当前路线，再按新位姿续跑。超时帧记入 `feedback_errors[].map_gap_ms`，不下发对应运动指令。位移与转角判定最多按 250 ms 计算，跳变仍中止。速度看门狗仍为 250 ms。
+- **停车复核期间，相邻地图位姿时间戳间隔超过 250 ms 时，程序保持停车并丢弃本轮采样。** 在原控制权下重新复核，地图位姿须连续至少 4 帧、稳定至少 0.35 秒，随后再核实里程计停稳等条件。断帧与其他故障共用本次中断的复核次数和时限。日志 `recoveries[].attempts[].map_gap_ms` 记录实际超限间隔。
+- 看门狗停车后，程序保留原控制权和速度模式。收到零速应答后，启动新的监测线程，复核控制权、速度模式、健康、避障和负载，分别用地图位姿和里程计确认停稳。通过后按最新位姿重算速度，并报告本阶段剩余转角或沿线距离。若已到达阶段终点，则直接进行停稳和终点验收，不重新追点。复核期间不会重启定位或重新申请控制权。复核失败时中止并尝试停车和释放控制权。
+- 日志 `recoveries` 中带 `watchdog: true` 的事件记录独立停车和 SDK 零速应答状态 `stop_ack`、`zero_ack`，耗时 `stop_ms`、`zero_ms` 和复核结果 `verified`。如有丢失，`zero_errors` 记录出错环节（`feedback`、`stage_end` 或 `watchdog`）、耗时与错误类型。看门狗、定位与控制台故障共享单次中断的恢复次数。
+- `recoveries[].sdk_reconnect` 记录只读检查次数 `probes`、是否重建通道 `rebuilt`、通道和速度模式是否确认 `ready` 及耗时 `elapsed_ms`。最终续跑条件以 `verified` 为准。
+- **零速已应答后的普通只读重连最多 20 次，总时限 6 秒，先到者为准。** 首个故障不算重试，第一次等待 0.1 秒，随后每次等待 0.2 秒。每轮复核都要重新读取状态并验证停稳，超时后不恢复运动。看门狗停车、定位复核和重新接管仍使用原有 3 次上限。重新接管后，完成一次有指令应答的路线控制周期或通过阶段验收，即可为下次中断重新计数。尚未恢复行驶时，定位和控制台交替报错共用计数，切换到重新接管流程不会额外增加次数。只读复核通过本身不会清零续跑次数。
+- **独立断流不设频率或累计次数上限**。即使 30 秒内发生 4 次或更多次断流，每次仍须先停车并通过复核才能继续。日志分别记录在 `map_interruptions`、`read_interruptions` 和 SDK 的 `recoveries`。恢复逻辑见 [route_recovery.py](test/route_recovery.py)。
+- 只读重试不覆盖运动指令、模式切换、控制权操作或定位启动请求。除上述停车时的零速确认外，写入应答不明时不会重发原动作。
+- 启动应答不明确、停稳或释放未确认、行驶中位姿跳变、夹持异常等情况仍会中止。不会用里程计替代地图定位行驶。抓瓶和升降过程中不轮询定位，若此时断流，会在行驶前处理。
 
 若仅需手动启动定位，可单独运行以下命令，也可把去程或回程命令末尾的 `--check` 替换为 `--start-localization`。程序只临时接管控制台启动定位，释放控制权后验证位姿流，不调用 GPT 或执行运动。定位已开启时请勿重复启动。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_trip --server 192.168.31.125:8088 --start-localization
+.venv/bin/python -B -m grab_and_move.test.live_trip --server 192.168.31.126:8088 --start-localization
 ```
 
 定位稳定后确认地图和起点正确。`--check` 只读核对当前负载、停稳状态和三帧地图定位，只有 `outbound` 还会读取四图和公共标定，不调用模型。按机器人实际所在托盘选择一条命令。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:50051 --color red --check
-.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --check
-.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.125:50051 --check
+.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.126:50051 --color red --check
+.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.126:50051 --check
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.126:50051 --check
 ```
 
 **执行命令通过预检后直接连续运行，不再等待终端输入。** 请先核实负载、现场常驻误报、双臂和底盘全程净空，并安排人员值守急停。不要将去程和回程连在一起运行。
 
-去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。右侧交接后会进行[夹持质量检查](PICK.md#右侧交接后的夹持质量检查)。必要时先在左侧桌面重抓并复核，再进入移动准备。
+去程从托盘 1 双爪空载开始。需设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`（也可用 `--model` 指定模型），按 [PICK.md](PICK.md) 准备本地标定。`--color` 支持 `red`、`green`、`blue`、`yellow`。固定使用 `ConfirmationFree`，跳过全部抓瓶人工确认，仍调用 GPT 识别和逐步规划。识别后读取对应瓶位标定。可用 `--position right_near` 等指定预期瓶位，识别不符时在开爪前停止。两侧都在同侧桌面暂放后水平重抓，随后由同一只手持瓶转运、倾倒并放回。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.125:50051 --color red --execute
+.venv/bin/python -B -m grab_and_move.test.live_trip outbound --server 192.168.31.126:50051 --color red --execute
 ```
 
-单独持瓶移动用 `carry`。仅适用于机器人仍在托盘 1 的路线起点、左爪已夹稳直立的瓶子、已完成准备移动的情况。启动时检查实测高度 50 cm（容差 5 mm）和双臂各关节距零位不超过 3°。无需提供颜色、相机或 GPT 凭据。只执行五阶段去程路线，跳过抓取、准备移动、移动结束和倾倒姿态调整。程序退出后重新运行会重新核对路线起点，不能从路途中间启动。
+单独持瓶移动用 `carry`。`carry` 默认左臂，右爪持瓶时加 `--arm right`。仅适用于机器人仍在托盘 1 的路线起点、指定爪已夹稳直立的瓶子、已完成准备移动的情况。启动时检查实测高度 50 cm（容差 5 mm）和双臂各关节距零位不超过 3°。无需提供颜色、相机或 GPT 凭据。只执行五阶段去程路线，跳过抓取、准备移动、移动结束和倾倒姿态调整。程序退出后重新运行会重新核对路线起点，不能从路途中间启动。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --execute
+.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.126:50051 --execute
 ```
 
 #### 持瓶去程中断后的人工恢复
 
-仅当原始 `outbound` 或 `carry` 的独立停车请求失败、日志已记录故障后停稳和控制权释放，且现场排除故障后，才能用 `carry --resume-drive` 继续剩余底盘路线。将 `LOG_PATH` 换成原始联测 JSON 文件路径。省略 `--check` 和 `--execute` 可离线核对日志。
+`carry --resume-drive` 支持以下原始持瓶去程日志（`outbound` 或 `carry`）。均须确认已停稳、控制权已释放，并在现场排除故障。将 `LOG_PATH` 换成原始联测 JSON 文件路径。右爪持瓶加 `--arm right`。省略 `--check` 和 `--execute` 可离线核对日志。
+
+- 旧版 `RobotError 地图位姿跳变或断帧`，同阶段最后两帧仅地图时间间隔超过 250 ms，位置与角度变化在限值内。前一帧的非零指令须在 250 ms 内明确应答，末帧尚未下发指令。
+- 旧版 `RobotError 阶段超时`，最后一条非零速度指令在 250 ms 内明确应答，停车无报错。按最新地图位姿重新计算中断阶段的余程。
+- 独立停车请求失败。
+- 旧版重新接管前的定位复核有且仅有 1 帧报 `RobotError slow_map_feedback`，其余 2 帧有位姿，定位中断记录与最后的行驶断点一致。
+- 旧版看门狗停车复核因地图位姿断帧提前退出，独立停车和零速均已应答，复核记录与最后的行驶断点一致。自动重试耗尽的日志不适用。
 
 ```bash
-exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --resume-drive LOG_PATH --check
-exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.125:50051 --resume-drive LOG_PATH --execute
+exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.126:50051 --resume-drive LOG_PATH --check
+exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.31.126:50051 --resume-drive LOG_PATH --execute
 ```
 
-只读检查核对左爪开度与原记录差值（最多 0.04 rad）、持瓶移动姿态、停稳和三帧地图位姿。直行段将停车期间沿原路线的前移量计入进度，总位移和进度变化各不超过 5 cm，扣除前移后的残差不超过 2.5 cm，航向差不超过 3°。转向段沿用 2.5 cm 和 3° 的断点限制。自动恢复的容差保持不变。
+只读检查核对持瓶爪开度与原记录差值（最多 0.04 rad）、持瓶移动姿态、停稳和三帧地图位姿。与自动恢复共用当前阶段的转角计算和直行投影，显示相对旧记录的位移以及本段剩余转角或距离。
 
-现场目视确认原瓶仍夹稳、地图正确、停车后未移车、余程净空、有人值守实体急停。执行模式下按提示输入 `RESUME` 才会接管。程序先试发独立停车指令，在 250 ms 内收到明确成功应答并复核停稳和定位后继续。再次中断时退出，不自动重新定位、接管或续跑。到托盘 2 后保持持瓶移动姿态，不执行升降、倒液准备或松爪。
+现场目视确认原瓶仍夹稳、地图正确、停车后未移车、余程净空、有人值守实体急停。执行模式下按提示输入 `RESUME` 才会接管。程序先试发独立停车指令，在 250 ms 内收到明确成功应答并复核停稳和定位后继续。每次重新接管后都要再次验证独立停车通道。到托盘 2 后保持持瓶移动姿态，不执行升降、倒液准备或松爪。
 
-回程从托盘 2 开始，默认左爪已夹稳瓶子。若现场已取走瓶子且双爪空载，检查和执行都加 `--empty`。回程不使用相机或 GPT。
+回程从托盘 2 开始。`return` 的 `--check` 和 `--execute` 默认从同一份有效遥测读取双爪开度。仅一爪符合持瓶开度时选中该侧，双爪都符合或都不符合时在接管前中止。选定后全程监测该侧，夹持异常不会切换到另一爪。也可用 `--arm left` 或 `--arm right` 直接指定持瓶侧。若现场已取走瓶子且双爪空载，检查和执行都加 `--empty`。回程不使用相机或 GPT。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.125:50051 --execute
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server 192.168.31.126:50051 --execute
 ```
 
-确认持瓶后，左爪开度 ≥ 0.10 rad 且离全开限位超过 0.10 rad 时，允许继续移动。去程记录抓瓶完成时的开度，回程记录起点开度，两者仅用于日志。开度超出范围、整机明确报告失去持物或已出现的持物信号消失时中止。持物信号一直未知时依赖开度，无法识别开度不变的滑脱。各阶段独立接管，核对停稳和释放后继续。中止不自动松爪、降机身或返程。执行日志在 `grab_and_move/test/runs/trip/`。
+确认持瓶后，持瓶爪开度 ≥ 0.10 rad 且离全开限位超过 0.10 rad 时，允许继续移动。去程记录抓瓶完成时的开度，回程记录起点开度，两者仅用于日志。开度超出范围、整机明确报告失去持物或已出现的持物信号消失时中止。持物信号一直未知时依赖开度，无法识别开度不变的滑脱。各阶段独立接管，核对停稳和释放后继续。中止不自动松爪、降机身或返程。执行日志在 `grab_and_move/test/runs/trip/`。
+
+#### 持瓶回程中断后的人工恢复
+
+适用于符合上述纯地图断帧或阶段超时条件的原始回程日志，也支持旧版看门狗独立停车与零速均已应答、复核旧断点时因“起点不符”退出的原始回程日志。必须已确认停稳和释放控制权，停车后未人工移车，仍由原侧夹爪持瓶。将 `HOST`、`LOG_PATH` 和持瓶侧换成现场值。先只读检查，通过后再执行。
+
+```bash
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server HOST:50051 --arm right --resume-drive LOG_PATH --check
+.venv/bin/python -B -m grab_and_move.test.live_trip return --server HOST:50051 --arm right --resume-drive LOG_PATH --execute
+```
+
+现场核实定位、持瓶、净空及急停值守，按提示输入 `RESUME`。程序跳过移动准备，复核持瓶移动姿态和停车通道，按当前地图位姿完成剩余阶段，到托盘 1 停稳验收后降至 40 cm。
+
+#### 人工续跑期间的自动恢复
+
+`carry` 和 `return` 在输入一次 `RESUME` 后，余程共用正常行驶的自动恢复机制。短暂读取失败时先停车复核。定位断流需要重新接管时，先确认停车、释放控制权，必要时重新启动定位。每次接管后再次验证独立停车通道。程序按本次起跑阶段加上已验收阶段数确定当前阶段，不重做移动准备或已完成的阶段。确认前的 `--check` 和执行预检仍只读。
+
+阶段到点后零速已应答，若停稳验收遇到临时读取故障，程序保持零速重新验收。日志中的 `recoveries[].settle_only` 表示只复核到点停车。恢复次数耗尽、未确认停车、非零指令应答不明或持瓶异常等仍会中止。不要反复用旧日志绕过失败检查。
+
+#### 旧版人工续跑因状态读取 502、纯地图断帧或阶段超时退出
+
+若旧版 `carry` 或 `return` 人工续跑时因 `TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502`、符合上述条件的地图断帧或 `RobotError 阶段超时` 中止，先核实现场停稳、持瓶及控制权释放。将 `--resume-drive` 换成**最新一次中断生成的联测日志**，保持方向、机器人地址和持瓶侧一致，先 `--check`，再 `--execute`。新进程需要再次确认。不要沿用已经跨阶段的旧断点。
+
+从仓库根目录运行，将原始日志与后续日志保留在同一目录。程序沿 `resume_drive` 回溯原始任务，核对每次续跑的停稳、释放、指令应答及已验收阶段。行驶中断时按最新日志中的阶段重新定位。到点已发零速但尚未验收时，仍先复核本阶段。日志缺失、停车或指令应答不明确、其他故障均不适用此入口。
 
 持瓶回程结束后，使用同一瓶的去程日志单独运行 [live_place](PLACE.md)。回程命令本身不会松爪。
 
@@ -188,7 +251,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 
 [move.py](move.py) 默认加载五阶段地图路线，通过 `X1Runtime` 读取 SDK 整机反馈、里程计、夹爪状态和地图位姿，经 SDK 切换速度模式、发速度并恢复原模式。仍需要 8088 后台服务提供控制权、心跳、设备时间、状态核对和独立停车通道，无需打开网页。若会话不支持 SDK 速度控制或执行中断，不会自动改用控制台驾驶或里程计回放。
 
-[route_execution.py](route_execution.py) 与空爪对比脚本共用起点检查、五阶段跟踪、限速、停稳复核和超时监测。对比脚本使用独立的空爪测试会话，整机检查走控制台。正式调用还会在每次采样时核对会话和夹持反馈。显式指定 `directory` 保留旧版 v1 里程计路线接口，供 `test.live_move` 使用。
+[route_execution.py](route_execution.py) 与空爪对比脚本共用起点检查、五阶段跟踪、限速和停稳复核。独立测试和共享总控均记录每阶段耗时，不设单阶段总时长上限。连续 2 秒无进展仍会中止，速度更新看门狗、反馈恢复和停稳复核各自的时限保持不变。对比脚本使用独立的空爪测试会话，整机检查走控制台。正式调用还会在每次采样时核对会话和夹持反馈。显式指定 `directory` 保留旧版 v1 里程计路线接口，供 `test.live_move` 使用。
 
 ## 五阶段跟踪与离线仿真
 
@@ -226,7 +289,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 机器人上的 HTTP 服务（默认端口 8088）需要保持运行。无需打开网页，也不需要在本机启动浏览器。若网页或其他程序仍在接管，先退出速度遥控并释放控制权。确认机器人停稳且没有导航任务后，在尚未启动定位时单独运行以下命令。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --start-localization
+.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.126:50051 --start-localization
 ```
 
 此命令只使用 HTTP。它检查地图列表和停稳状态，临时接管，向 `/api/rpc` 提交一次 `Navigation/StartLocalization`，使用标准路线地图 `tray_map_01` 和 `use_init_pose=false`。提交后释放控制权，等待连续 3 帧时间戳递增的有效 `map` 位姿。不会发出驾驶命令或停止已有定位。
@@ -239,7 +302,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 
 ```bash
 .venv/bin/python -B -m grab_and_move.test.live_compare
-.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --check
+.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.126:50051 --check
 ```
 
 ### 分项空爪试验
@@ -247,7 +310,7 @@ exp/.venv/bin/python -B -m grab_and_move.test.live_trip carry --server 192.168.3
 确认地图、起点和朝向正确，双爪空载、双臂收好、内置位置规划停用，退出网页速度遥控并释放控制权。全程确保行驶及转向范围净空，有人值守实体急停。程序无法核实实际地图名称、规划器设置或现场净空。每次执行都要在终端输入 `GO`，完成一项并核实已停车后再进行下一项。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --execute-empty --backend sdk --trial zero
+.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.126:50051 --execute-empty --backend sdk --trial zero
 ```
 
 输入 `GO` 后，脚本先用所选通道只读检查 3 帧地图位姿。失败时不申请控制权，检查记录保存在日志的 `precheck.samples`，不计入运动统计。接管后重新读取定位，确认停稳和起点再进入速度模式。若两路 `GetPoseStream` 都超时，请核实地图定位，必要时单独运行 `--start-localization`，待 `--check` 通过后再继续。
@@ -274,17 +337,17 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 
 `live_compare` 的 SDK 空爪标准去回程支持短暂的只读通信故障恢复。输入 `GO` 即确认本次行程可能短暂停车后自动继续，停车期间请保持路径和转身范围净空。人工中止请按 Ctrl+C，紧急情况使用实体急停。
 
-行驶或转向中遇到状态查询 HTTP 502、503、504 等短暂通信错误，程序先向 SDK 发零速。收到应答且速度监测未超时后，每次最多尝试 3 轮复核，超过 6 秒不再恢复。恢复行驶后重新计数，滚动 30 秒内第 4 次独立断流时停车退出。每轮使用原控制权和速度模式，重新查询健康状态、运动标志、里程计和实时 `map` 位姿。定位须持续更新并稳定至少 0.35 秒，距离中断前最后位姿不超过 2.5 cm、航向差不超过 3°。通过后按当前位置和原阶段目标重算速度，保留行驶段进度。事件单独记录在 `recoveries` 中。
+行驶或转向中遇到状态查询 HTTP 502、503、504 等短暂通信错误，程序先向 SDK 发零速。收到应答且速度监测未超时后，每次最多尝试 3 轮复核，超过 6 秒不再恢复。收到新的行驶指令应答或完成阶段验收后，下一次断流重新计数。每轮使用原控制权和速度模式，重新查询健康状态、运动标志、里程计和实时 `map` 位姿。定位须持续更新并稳定至少 0.35 秒。通过后用当前地图位姿重算剩余转角或重新投影到本段参考线。事件单独记录在 `recoveries` 中。
 
 控制权丢失、急停、定位过期或跳变、速度指令结果不明、监测超时都将终止执行。不会自动重新接管、启动定位或重发非零速度。控制器只从新鲜地图帧判断定位流是否恢复，无法独立核实地图名称。启动前仍需确认使用原地图。持瓶任务和正式 `move_base` 保持原来的异常停车策略。
 
 已退出并确认停稳和释放控制权的试验，可用 `--resume-from` 指定一次完整行程中途发生只读通信故障的 JSON 日志。先离线核对断点，将 `LOG_PATH` 替换为原始记录路径。
 
 ```bash
-.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.125:50051 --backend sdk --trial return_home --resume-from LOG_PATH
+.venv/bin/python -B -m grab_and_move.test.live_compare --server 192.168.31.126:50051 --backend sdk --trial return_home --resume-from LOG_PATH
 ```
 
-确认机器人仍在中断位置、地图和路线未变、现场满足空爪测试条件后，追加 `--execute-empty`，需要地面测量时再加 `--measure`。脚本在接管前和切换模式前后复核断点，不会从头回放。手动续跑另存为新日志并单独汇总。
+确认机器人仍在中断位置、地图和路线未变、现场满足空爪测试条件后，追加 `--execute-empty`，需要地面测量时再加 `--measure`。脚本在接管前检查当前位姿能否继续原阶段，模式切换后再次确认停稳，从最新位姿计算速度。手动续跑另存为新日志并单独汇总。
 
 ### 对比结果
 
@@ -316,8 +379,8 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 保持网页控制台接管。两段分开执行，使用同一个轮次编号。下一轮将两条命令中的 `--round 1` 改为 `--round 2`，依次递增。
 
 ```bash
-.venv/bin/python -m grab_and_move.tools.record_demo to_tray_2 --server 192.168.31.125:50051 --round 1 --measure
-.venv/bin/python -m grab_and_move.tools.record_demo return_home --server 192.168.31.125:50051 --round 1 --measure
+.venv/bin/python -m grab_and_move.tools.record_demo to_tray_2 --server 192.168.31.126:50051 --round 1 --measure
+.venv/bin/python -m grab_and_move.tools.record_demo return_home --server 192.168.31.126:50051 --round 1 --measure
 .venv/bin/python -m grab_and_move.tools.move_log --manual
 ```
 
@@ -334,7 +397,7 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 在网页启动定位，保持同一张地图和连续的里程计坐标系。由网页接管驾驶，脚本只读。连续记录五轮往返可运行
 
 ```bash
-.venv/bin/python -m grab_and_move.tools.record_demo --with-map --rounds 5 --server 192.168.31.125:50051
+.venv/bin/python -m grab_and_move.tools.record_demo --with-map --rounds 5 --server 192.168.31.126:50051
 ```
 
 每段先在起点停稳，按回车，看到“录制中”再驾驶。终点停稳并等定位稳定后按回车保存。脚本按去程、回程交替提示，每段都需要单独按回车开始。可追加 `--measure` 录入地面偏差。Ctrl+C 只中断记录，当前未完成段不会保存，已保存的路段会保留。
@@ -342,7 +405,7 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 从指定轮次续录时用 `--round 3 --rounds 3` 录第 3 至第 5 轮。也可单独录一段，例如补录第 2 轮回程。以下第二条命令可随时查看本组汇总。
 
 ```bash
-.venv/bin/python -m grab_and_move.tools.record_demo return_home --with-map --round 2 --server 192.168.31.125:50051
+.venv/bin/python -m grab_and_move.tools.record_demo return_home --with-map --round 2 --server 192.168.31.126:50051
 .venv/bin/python -m grab_and_move.tools.move_log --with-map
 ```
 
@@ -355,7 +418,7 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 在网页启动 `tray_map_01` 定位并接管驾驶。在第一托盘出发位停稳后运行下方命令。`demo_01` 已有三轮示范，新录制时请使用未占用的目录。
 
 ```bash
-.venv/bin/python -m grab_and_move.tools.record_demo --server 192.168.31.125:50051 --rounds 3 --demo-dir grab_and_move/test/runs/demo_02
+.venv/bin/python -m grab_and_move.tools.record_demo --server 192.168.31.126:50051 --rounds 3 --demo-dir grab_and_move/test/runs/demo_02
 ```
 
 `--demo-dir` 自动启用双坐标记录。每段按回车开始，看到“录制中”再驾驶。每到一个托盘停稳后都要按回车保存，等下一段提示出现再按一次回车开始。不要将往返合录成一段。
@@ -385,7 +448,7 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 在地面标出底盘初始朝向，确认整圈转动范围净空、双爪空载且有人值守急停。网页接管并启用速度遥控，脚本只读状态和里程计。
 
 ```bash
-.venv/bin/python -m grab_and_move.tools.live_turn both --turns 3 --server 192.168.31.125:50051
+.venv/bin/python -m grab_and_move.tools.live_turn both --turns 3 --server 192.168.31.126:50051
 ```
 
 1. 先左转，再右转。每个方向独立对齐地面标记，在静止时按回车开始。使用相同的低速设置，沿一个方向连续转 3 圈。用地面标记人工数圈，避免反向补转。
@@ -427,14 +490,23 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 
 ## 倒液姿态
 
-目标为绝对关节角，单位为度。无论哪只手持瓶，两臂都调整到各自目标。
+目标为绝对关节角，单位为度，表中保留四位小数。持瓶臂按原准备目标的末端原点（`gripper_base`）XYZ 离线求逆解，左臂持瓶时末端 RPY 为 (50°, 0°, 0°)，右臂持瓶时为 (-50°, 0°, 0°)。每臂仍只执行一次关节任务。指垫中心和瓶口会随姿态变化。
+
+左臂持瓶或空爪测试时，右臂观察目标沿用[左手持瓶参考](calibration/pour/reference.json)的实测值。
 
 | 机械臂 | J1 | J2 | J3 | J4 | J5 | J6 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 左臂 | -3.9 | 125.7 | -73.7 | -58.8 | 0.2 | 22.9 |
-| 右臂 | 25.3231 | 119.6064 | -116.6842 | 21.6493 | 16.5785 | -6.4369 |
+| 左臂持瓶 | -4.2166 | 124.0424 | -74.8973 | -49.1450 | 4.2166 | 50.0000 |
+| 右臂观察 | 25.3231 | 119.6064 | -116.6842 | 21.6493 | 16.5785 | -6.4369 |
 
-右臂目标采用[无盖空瓶视觉参考](calibration/pour/reference.json)的实测关节角，表中保留四位小数。左臂仍使用原准备目标。
+右臂持瓶时，左臂观察目标沿用[右手持瓶参考](calibration/pour_right/reference.json)的实测值。
+
+| 机械臂 | J1 | J2 | J3 | J4 | J5 | J6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 右臂持瓶 | 28.8283 | 141.9916 | -107.0159 | -34.9757 | -28.8283 | -50.0000 |
+| 左臂观察 | 0.5603 | 108.8839 | -103.9182 | 26.5234 | -24.2284 | 17.1249 |
+
+新目标仅做过离线验证。首次真机测试请用空瓶核实接近路径、夹爪和瓶身净空。装液前要核实准备过程中的提前出液风险及[试流起始角](PIVOT.md)。
 
 [prepare_pour_pose](prepare_pour.py) 使用独立的 HTTP 会话。调用前先释放网页或其他程序的控制权。函数通过 8088 的 `/api/control/acquire` 申请控制权，轮询时维持心跳，退出时释放控制权。它不接受 `runtime.grasp()` 返回的设备视图，不连接 SDK，也不启动 X1Runtime 或 SupervisedSession。
 
@@ -442,10 +514,10 @@ SDK 路线执行用地图位姿。控制台复核用里程计，定位启动前�
 from grab_and_move import prepare_pour_pose
 
 # 已人工确认左爪夹稳、另一爪空载、底盘停稳、路径净空且有人值守急停
-prepare_pour_pose("192.168.31.125:8088", held="left")
+prepare_pour_pose("192.168.31.126:8088", held="left")
 ```
 
-通过 `POST /api/joints` **先左臂、后右臂**，每臂提交六关节绝对目标，速度 **5°/s**。接口使用弧度和弧度每秒。单臂超时根据启动前的最大关节角差除以 5°/s，再加 10 秒。左臂任务进度达到 `1.0` 且无异常时立即提交右臂，即使控制台仍显示 `running`。若控制台此时明确拒绝右臂请求并返回 HTTP 409，仅在原左臂任务转为 `succeeded` 后再次提交一次。右臂任务进度达到 `1.0` 后返回。关节角误差仅用于诊断，后续由倒液模块微调。
+通过 `POST /api/joints` **先持瓶臂、后观察臂**（空载时先左臂），每臂提交六关节绝对目标，速度 **5°/s**。接口使用弧度和弧度每秒。单臂超时根据启动前的最大关节角差除以 5°/s，再加 10 秒。第一臂任务进度达到 `1.0` 且无异常时立即提交第二臂，即使控制台仍显示 `running`。若控制台此时明确拒绝第二臂请求并返回 HTTP 409，仅在第一臂任务转为 `succeeded` 后再次提交一次。第二臂任务进度达到 `1.0` 后返回。关节角误差仅用于诊断，后续由倒液模块微调。
 
 本流程不读 `motion.is_moving`，不据此推断底盘是否静止。保留控制台驾驶状态、导航、故障、急停、控制权和持瓶反馈检查。任务被替换、取消、超时或持瓶与健康反馈失效时中止，已接管时请求 `/api/stop`。发送结果不明确时不重发。进度达到 100% 不代表关节角已达标或整机已停稳。现场仍需关注底盘和夹持情况，程序没有碰撞检测，不自动回原位。
 
@@ -469,7 +541,7 @@ prepare_pour_pose("192.168.31.125:8088", held="left")
 .venv/bin/python -m grab_and_move.test.live_prepare --server HOST:8088 --execute-held left
 ```
 
-单测脚本启用 `wait_for_success=True`，每臂达到 100% 且返回 `succeeded` 后才切换或释放控制权。接管后和运动时持续监测持瓶爪开度，要求至少 0.10 rad 且距全开限位超过 0.10 rad。优先读取控制台限位，缺少限位时沿用现场全开值 1.526 rad。持物标志整机共用，明确报告未持物或丢失已有信号会中止。标志从开始就未知时，依赖人工确认和开度监测，无法发现开度不变的滑落。传入 `HeldBottle` 时要求持物信号明确。脚本不验证瓶身是否直立，不执行实际倾倒。退出码 0 表示只读查询成功或双臂任务均成功，1 表示失败，130 表示手动中断。
+单测脚本启用 `wait_for_success=True`，每臂达到 100% 且返回 `succeeded` 后才切换或释放控制权。接管后和运动时持续监测持瓶爪开度，要求至少 0.10 rad 且距全开限位超过 0.10 rad。优先读取控制台限位，缺少限位时沿用现场全开值 1.526 rad。持物标志整机共用，明确报告未持物或丢失已有信号会中止。标志从开始就未知时，依赖人工确认和开度监测，无法发现开度不变的滑落。传入 `HeldBottle` 仅说明已完成抓瓶，不代表传感器曾报告持物。总控在去程、倾倒和返程共用本轮持物信号历史。脚本不验证瓶身是否直立，不执行实际倾倒。退出码 0 表示只读查询成功或双臂任务均成功，1 表示失败，130 表示手动中断。
 
 ## 与总控的分工
 

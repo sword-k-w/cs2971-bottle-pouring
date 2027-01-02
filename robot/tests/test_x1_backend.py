@@ -46,8 +46,8 @@ class FakeX1Connection:
         self.calls.append("connect")
         self.connect_hook(timeout_s)
 
-    def read_state(self, timeout_s: float) -> dict:
-        self.calls.append("read_state")
+    def read_state(self, timeout_s: float, devices=None) -> dict:
+        self.calls.append(f"read_state:{sorted(devices)}" if devices else "read_state")
         self.read_hook(timeout_s)
         return self.round_data
 
@@ -81,6 +81,71 @@ def build(round_data=None, *, limits=BENIGN_LIMITS, clock=lambda: 105.0):
 
 
 class BackendTests(unittest.TestCase):
+    def lift_backend(self, *, request=lambda: "lifting", check_load=None):
+        data = make_round(lift=device({"position": .786}, 100.12))
+        connection = FakeX1Connection(data)
+        connection.read_lift_pair = Mock(return_value=make_round(100.25))
+        backend = X1Backend(connection, synthetic_pinch, BENIGN_LIMITS, clock=lambda: 101.,
+                            lift_request=request, check_load=check_load)
+        backend.connect("session", 1.)
+        return backend, connection
+
+    def test_lift_retry_requires_an_active_job_and_no_other_rejections(self):
+        for active in (False, True):
+            with self.subTest(active=active):
+                request = Mock(return_value="lifting" if active else None)
+                backend, connection = self.lift_backend(request=request)
+                if active:
+                    del connection.round_data["head"]
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                connection.read_lift_pair.assert_not_called()
+                event, = backend.drain_lift_checks()
+                self.assertAlmostEqual(event["original"]["skew_ms"], 120.)
+                self.assertEqual(event["outcome"], "rejected")
+
+    def test_lift_retry_never_discards_a_load_fault(self):
+        check = Mock(side_effect=RobotError("hold_lost"))
+        backend, connection = self.lift_backend(check_load=check)
+        with self.assertRaisesRegex(RobotError, "hold_lost"):
+            backend.feedback(1.)
+        connection.read_lift_pair.assert_not_called()
+
+    def test_emergency_stop_does_not_wait_for_a_second_read(self):
+        backend, connection = self.lift_backend()
+        connection.round_data["start"]["msg"]["safety"]["emergency_stop_active"] = True
+        with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+            backend.feedback(1.)
+        connection.read_lift_pair.assert_not_called()
+
+    def test_lift_retry_must_be_fresh_complete_and_consistent(self):
+        for values in (make_round(100.25, lift=device({"position": .79}, 100.27)),
+                       make_round(100.25, lift=None), make_round(), make_round(102.), {}):
+            with self.subTest(times=values.get("lift")):
+                backend, connection = self.lift_backend()
+                connection.read_lift_pair.return_value = values
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                self.assertFalse(backend.latest_sample.usable)
+                connection.read_lift_pair.assert_called_once()
+
+    def test_lift_retry_cannot_outlive_job_or_io_budget(self):
+        for reason in ("job_changed", "timeout", "read_failed"):
+            with self.subTest(reason=reason):
+                request = Mock(return_value="lift")
+                backend, connection = self.lift_backend(request=request)
+                backend._clock = Mock(side_effect=[101., 101.25, 101.25, 101.25, 101.5,
+                                                   102. if reason == "timeout" else 101.5])
+                if reason == "job_changed":
+                    request.side_effect = ["lift", "lift", None]
+                elif reason == "read_failed":
+                    connection.read_lift_pair.side_effect = TimeoutError
+                with self.assertRaisesRegex(RobotError, "contradictory_lift_readings"):
+                    backend.feedback(1.)
+                connection.read_lift_pair.assert_called_once_with(.75)
+                event, = backend.drain_lift_checks()
+                self.assertEqual(event["outcome"], reason)
+
     def test_connect_and_feedback(self):
         connection = FakeX1Connection(make_round())
         backend = X1Backend(connection, synthetic_pinch, BENIGN_LIMITS, clock=lambda: 105.0)
@@ -120,6 +185,64 @@ class BackendTests(unittest.TestCase):
         backend.connect("session-1", 5.0)
         with self.assertRaisesRegex(RobotError, "read_failed"):
             backend.feedback(2.0)
+
+    def test_partial_round_reuses_accepted_readings(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)  # full round seeds the cache
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        state = backend.feedback(2.0, devices=("start", "odom"))
+        self.assertEqual(state.sample_seq, 2)
+        self.assertEqual(backend.latest_sample.cached, frozenset({"joints", "lift", "head"}))
+        self.assertTrue(any(w.startswith("cached readings")
+                            for w in backend.latest_sample.warnings))
+        self.assertEqual(state.base.sampled_at_s, 101.03)
+        self.assertEqual(state.arms["left"].sampled_at_s, 100.0)
+
+    def test_partial_round_requires_a_seeded_cache(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        with self.assertRaisesRegex(RobotError, "missing_cached_state"):
+            backend.feedback(2.0, devices=("start", "odom"))
+
+    def test_partial_round_rejects_a_missing_requested_entry(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)
+        backend._connection.round_data = {"start": make_round(101.0)["start"]}
+        with self.assertRaisesRegex(RobotError, "missing_requested_state:odom"):
+            backend.feedback(2.0, devices=("start", "odom"))
+
+    def test_rejected_round_never_updates_the_cache(self):
+        backend = build()
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)
+        fresh = make_round(101.0)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        fresh["odom"]["received"] = 106.0  # future sample rejects the round
+        backend._connection.round_data = fresh
+        with self.assertRaisesRegex(RobotError, "future_sample"):
+            backend.feedback(2.0, devices=("start", "odom"))
+        self.assertEqual(backend._last_round["joints"]["received"], 100.0)
+
+    def test_cached_entries_are_exempt_from_stale_checks(self):
+        clock = iter([101.0, 101.5, 106.0, 106.0]).__next__
+        backend = X1Backend(FakeX1Connection(make_round(100.5)), synthetic_pinch, STALE_LIMITS,
+                            clock=clock)
+        backend.connect("session-1", 5.0)
+        backend.feedback(2.0)  # fresh under max_age_s=5 at now=101.5
+        fresh = make_round(101.2)
+        del fresh["joints"], fresh["lift"], fresh["head"]
+        backend._connection.round_data = fresh
+        state = backend.feedback(2.0, devices=("start", "odom"))  # cached joints 5.5 s old
+        self.assertEqual(backend.latest_sample.cached, frozenset({"joints", "lift", "head"}))
+        self.assertIn("cached readings: head, joints, lift", backend.latest_sample.warnings)
+        self.assertEqual(state.arms["left"].sampled_at_s, 100.5)
 
     def test_acquire_release_flow(self):
         connection = FakeX1Connection(make_round())

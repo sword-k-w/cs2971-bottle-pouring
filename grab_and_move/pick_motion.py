@@ -10,7 +10,7 @@ from robot.types import Arm, Vector3
 
 MAX_STEP_M = .15
 MAX_ROTATION_DEG = 20.
-LIFT_M = {"left": .10, "right": .15}
+LIFT_M = {"left": .10, "right": .10}
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,7 @@ class Measurement:
     scene: dict
     arm: Arm = "left"
     other_pose: TcpPose | None = None
-    right_grip_verified: bool | None = None
+    grip_verified: bool | None = None
 
     def __post_init__(self):
         if (type(self.capture_seq) is not int or self.capture_seq < 0
@@ -90,25 +90,19 @@ def _check_path(action: str, start: TcpPose, goal: TcpPose, pose: TcpPose,
 
 def move_to(current: Measurement, goal: TcpPose, send_and_measure: Callable[[TcpPose], Measurement],
             *, planner: PosePlanner, stage: str, action: str, tolerance_m: float,
-            tolerance_deg: float, max_rounds: int = 12,
-            right_hold_pose: TcpPose | None = None) -> Measurement:
+            tolerance_deg: float, max_rounds: int = 12) -> Measurement:
     """每轮先规划、再检查、仅执行一次。回调等待默认速度的动作成功停稳，返回新观测。"""
     if not (0 <= tolerance_m < MAX_STEP_M and 0 <= tolerance_deg < MAX_ROTATION_DEG):
         raise ValueError("到位容差必须小于步长上限")
     if type(max_rounds) is not int or max_rounds < 1:
         raise ValueError("无效的规划轮次上限")
-    arm = "right" if stage in ("right_transfer", "right_retreat") else "left"
+    arm = current.arm
 
     def check_arms(sample):
         if sample.arm != arm:
             raise RobotError("当前动作与反馈的机械臂不一致")
-        if (stage == "right_transfer" and action in ("lift", "translate")
-                and sample.right_grip_verified is not True):
-            raise RobotError("右爪试提后的夹持未确认")
-        if stage == "receive":
-            if (sample.right_grip_verified is not True or sample.other_pose is None
-                    or right_hold_pose is None):
-                raise RobotError("左臂接瓶期间右爪持瓶未确认")
+        if action in ("lift", "translate") and sample.grip_verified is not True:
+            raise RobotError("试提后的夹持未确认")
 
     check_arms(current)
     start = current.pose

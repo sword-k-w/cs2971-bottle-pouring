@@ -1,0 +1,4 @@
+--start-angle 20 --angle-step 1 --max-angle 55
+--probe-hold 0.5 --probe-settle 2.0 --volume-delta-ml 0.5 --empty-baseline-zero
+--no-change-angle-step 1 --no-change-delta-ml 0.1
+--max-attempts 100 --max-pour-attempts 100

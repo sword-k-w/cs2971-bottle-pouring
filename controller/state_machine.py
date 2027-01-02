@@ -28,8 +28,14 @@ from .types import (
     Scenario,
     SessionPhase,
     Task,
+    volume_status,
 )
-from .validation import validate_binding, validate_hold, validate_session
+from .validation import (
+    validate_binding,
+    validate_session,
+    validate_start,
+    validate_stationary_hold,
+)
 
 
 class TaskState(str, Enum):
@@ -47,7 +53,7 @@ class TaskState(str, Enum):
 
 _NEXT = {
     TaskState.IDLE: (TaskState.INITIALIZING,),
-    TaskState.INITIALIZING: (TaskState.GRASPING,),
+    TaskState.INITIALIZING: (TaskState.GRASPING, TaskState.RETURNING),
     TaskState.GRASPING: (TaskState.VALIDATING,),
     TaskState.VALIDATING: (TaskState.POURING,),
     TaskState.POURING: (TaskState.RETURNING, TaskState.PAUSED, TaskState.ABORTED),
@@ -57,6 +63,7 @@ _NEXT = {
 
 OperatorAction = Literal["check", "resume", "finish", "abort"]
 Operator = Callable[[PourResult], OperatorAction]
+ManualPour = Callable[[ArmRobot, PourReady], None]
 
 
 def _error_message(exc: BaseException) -> str:
@@ -74,7 +81,7 @@ def _stop_failure(exc: Exception) -> str:
     return kind if message == kind else f"{kind}: {message}"
 
 
-class _Abort(Exception):
+class TaskAbort(Exception):
     """Stop this run without attempting to restore the initial scene."""
 
 
@@ -139,6 +146,7 @@ class TaskResult:
     failed_at: TaskState | None = None
     error: str | None = None
     stop_error: str | None = None
+    manual_pour: bool = False
 
     @property
     def completed(self) -> bool:
@@ -147,24 +155,27 @@ class TaskResult:
     @property
     def goal_reached(self) -> bool:
         return (self.pour is not None and self.pour.success and self.pour.attempts > 0
-                and self.pour.target_ml == self.task.target_ml == self.pour.measured_ml)
+                and self.pour.target_ml == self.task.target_ml
+                and volume_status(self.task.target_ml, self.pour.measured_ml) == "reached")
 
     @property
     def success(self) -> bool:
-        return self.completed and self.goal_reached
+        return self.completed and (self.manual_pour or self.goal_reached)
 
 
 class TaskController:
     """Supervise one task. Only stage-specific device views go to the skill factories."""
 
     def __init__(
-        self, *, robot: RuntimeSession, pour: PourController, reader: VolumeReader,
+        self, *, robot: RuntimeSession, pour: PourController | None, reader: VolumeReader | None,
         grasp_factory: Callable[[Robot], GraspController],
         executor_factory: Callable[[ArmRobot, PourReady], PourExecutor],
         hold_factory: Callable[[RobotView, PourReady], HoldMonitor],
         reset_factory: Callable[[Robot, PourReady], ResetController],
         log: TaskLog | None = None, scenario: Scenario = "experiment",
         operator: Operator | None = None,
+        confirm_no_flow: Callable[[], bool] | None = None,
+        manual_pour: ManualPour | None = None,
     ) -> None:
         self.robot = robot
         self.grasp_factory = grasp_factory
@@ -178,6 +189,8 @@ class TaskController:
             raise ValueError("unknown_scenario")
         self.scenario = scenario
         self.operator = operator
+        self.confirm_no_flow = confirm_no_flow
+        self.manual_pour = manual_pour
 
     @property
     def state(self) -> TaskState:
@@ -195,7 +208,7 @@ class TaskController:
     ) -> PourState:
         self._check_binding(monitor, ready, phase)
         state = monitor.get_state()
-        validate_hold(state)
+        validate_stationary_hold(ready, state)
         self._check_binding(monitor, ready, phase)
         return state
 
@@ -206,7 +219,7 @@ class TaskController:
         # A session or hold failure takes priority over a missing reading in every scenario.
         self._verify_hold(executor, ready, "pour")
         if self.scenario == "test" or self.operator is None:
-            raise _Abort(pour.error)
+            raise TaskAbort(pour.error)
         view = self.robot.pause()
         self.log.transition(TaskState.PAUSED)
         monitor = self.hold_factory(view, ready)
@@ -216,7 +229,7 @@ class TaskController:
             action = self.operator(pour)
             self.log.progress(f"operator={action}")
             if action == "abort":
-                raise _Abort(pour.error)
+                raise TaskAbort(pour.error)
             if action not in ("check", "resume", "finish"):
                 raise ValueError("invalid_operator_action")
             if action == "resume":
@@ -250,40 +263,63 @@ class TaskController:
 
             self.log.transition(TaskState.VALIDATING)
             ready = grasp.ready
-            executor = self.executor_factory(self.robot.start_pour(ready), ready)
+            pour_devices = self.robot.start_pour(ready)
+            executor = self.executor_factory(pour_devices, ready)
             self._check_binding(executor, ready, "pour")
             before_pour = executor.get_state()
-            validate_hold(before_pour)
+            validate_start(ready, before_pour)
             self._check_binding(executor, ready, "pour")
 
             self.log.transition(TaskState.POURING)
-            pour = self.pour.run(task, ready, executor, self.reader)
-            while pour.issue == "reading_unavailable":
-                if pour.target_ml != task.target_ml:
-                    raise ValueError("inconsistent_pour_result")
-                after_pour = self._intervene(ready, executor, pour)
-                if after_pour is not None:
-                    break
-                if not isinstance(self.pour, ResumablePour):
-                    raise RuntimeError("resume_not_supported")
-                executor = self.executor_factory(self.robot.resume(), ready)
-                self._verify_hold(executor, ready, "pour")
-                self.log.transition(TaskState.POURING)
-                resumed = self.pour.resume_from_hold(task, ready, executor, self.reader, pour)
-                if resumed.attempts < pour.attempts:
-                    raise ValueError("attempt_count_regressed")
-                pour = resumed
+            if self.manual_pour is not None:
+                self.log.transition(TaskState.PAUSED)
+                self.manual_pour(pour_devices, ready)
+                self.log.progress("manual_pour_reclaimed")
+            else:
+                if self.pour is None or self.reader is None:
+                    raise ValueError("missing_pour_policy_or_reader")
+                pour = self.pour.run(task, ready, executor, self.reader)
+                while pour.issue == "reading_unavailable":
+                    if pour.target_ml != task.target_ml:
+                        raise ValueError("inconsistent_pour_result")
+                    after_pour = self._intervene(ready, executor, pour)
+                    if after_pour is not None:
+                        break
+                    if not isinstance(self.pour, ResumablePour):
+                        raise RuntimeError("resume_not_supported")
+                    executor = self.executor_factory(self.robot.resume(), ready)
+                    self._verify_hold(executor, ready, "pour")
+                    self.log.transition(TaskState.POURING)
+                    resumed = self.pour.resume_from_hold(task, ready, executor, self.reader, pour)
+                    if resumed.attempts < pour.attempts:
+                        raise ValueError("attempt_count_regressed")
+                    pour = resumed
 
-            if not pour.success and pour.issue is None:
-                raise RuntimeError(pour.error)
-            if (pour.target_ml != task.target_ml or pour.attempts == 0
-                    or pour.success != (pour.measured_ml == task.target_ml)):
-                raise ValueError("inconsistent_pour_result")
+                if not pour.success and pour.issue is None:
+                    raise RuntimeError(pour.error)
+                if (pour.target_ml != task.target_ml or pour.attempts == 0
+                        or pour.success != (volume_status(task.target_ml, pour.measured_ml) == "reached")):
+                    raise ValueError("inconsistent_pour_result")
             if after_pour is None:
+                # Retain the actual feedback in the result even if validation fails.
                 self._check_binding(executor, ready, "pour")
                 after_pour = executor.get_state()
-                validate_hold(after_pour)
+                validate_stationary_hold(ready, after_pour)
                 self._check_binding(executor, ready, "pour")
+
+            if ready.preparation is not None:
+                if self.confirm_no_flow is not None:
+                    self.log.progress("checking_no_flow")
+                    if self.confirm_no_flow() is not True:
+                        raise ValueError("flow_stop_unverified")
+                    # Re-sample after the camera wait using the current stage grant.
+                    if self.robot.phase == "paused":
+                        monitor = self.hold_factory(self.robot.stage.view, ready)
+                        after_pour = self._verify_hold(monitor, ready, "paused")
+                    else:
+                        after_pour = self._verify_hold(executor, ready, "pour")
+                no_flow = "unchecked" if self.confirm_no_flow is None else "true"
+                self.log.progress(f"reset_handoff no_flow={no_flow} tilt_deg={after_pour.angle_deg:.2f}")
 
             reset_devices = self.robot.start_reset()
             self.log.transition(TaskState.RETURNING)
@@ -300,7 +336,7 @@ class TaskController:
             self.log.transition(TaskState.COMPLETED)
         except (Exception, KeyboardInterrupt) as exc:
             failed_at = self.state
-            aborted = isinstance(exc, _Abort) or (
+            aborted = isinstance(exc, TaskAbort) or (
                 isinstance(exc, KeyboardInterrupt) and failed_at == TaskState.PAUSED
             )
             self.log.transition(TaskState.ABORTED if aborted else TaskState.ERROR)
@@ -321,10 +357,10 @@ class TaskController:
                         stop_error = f"{stop_error} | {detail}"
             return TaskResult(
                 task, session_id, self.log.events, ready, before_pour, after_pour, pour, reset,
-                scenario=self.scenario,
+                scenario=self.scenario, manual_pour=self.manual_pour is not None,
                 failed_at=failed_at, error=error, stop_error=stop_error,
             )
         return TaskResult(
             task, session_id, self.log.events, ready, before_pour, after_pour, pour, reset,
-            scenario=self.scenario,
+            scenario=self.scenario, manual_pour=self.manual_pour is not None,
         )

@@ -22,6 +22,7 @@ from controller.types import (
     PourState,
     Task,
     VolumeReading,
+    volume_status,
 )
 
 
@@ -162,9 +163,10 @@ class DemoPour:
             measured = reading.volume_ml
             if measured is None:
                 raise ValueError("missing_volume")
-            if measured == task.target_ml:
+            status = volume_status(task.target_ml, measured)
+            if status == "reached":
                 return PourResult(True, task.target_ml, measured, attempts)
-            if measured > task.target_ml:
+            if status == "over":
                 return PourResult(False, task.target_ml, measured, attempts, "overshoot",
                                   issue="goal_unreached")
             last_known = measured

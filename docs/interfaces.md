@@ -17,7 +17,7 @@ python -m controller.examples.pour_example
 python -m unittest discover -s controller/tests -v
 ```
 
-倾倒示例从已知空筒开始。第一次读到 28.5 mL，第二次回正后读数被遮挡，保持竖直补读得到 40 mL。预期结果为 `PourResult(True, 40.0, 40.0, 2)`。示例使用固定输入、零模拟等待时间和精确命中判断，角度、速度和判断条件仅供演示。
+倾倒示例从已知空筒开始。第一次读到 28.5 mL，第二次回正后读数被遮挡，保持竖直补读得到 40 mL。预期结果为 `PourResult(True, 40.0, 40.0, 2)`。示例使用固定输入和零模拟等待时间，角度和速度仅供演示。
 
 ## 1. 总控调用方式
 
@@ -93,7 +93,7 @@ assert result.success and result.ready is not None
 
 已知失败返回 `{"error": "transfer_blocked"}` 等带非空原因的 `GraspFailure`。适配器将后端报告的失败或交接校验失败转换成 `GraspResult(False, error=...)`。后端须为通信和动作等待设置超时。异常直接交给总控处理，总控请求停止，不重发抓取指令，也不进入倾倒或归位。
 
-当前只支持 `mock` 会话和 `request.environment == "mock"`。示例中 `executed=True` 表示模拟动作已确认。适配器拒绝 `live`、回放数据和仅记录指令的反馈。可用 `--fault color`、`--fault stale` 或 `--fault grip` 运行 [grasp_handoff_example](../controller/examples/grasp_handoff_example.py)，查看失败原因和空的 `ready`。
+`request.environment` 必须与当前会话的 `mock` 或 `live` 模式一致。示例中 `executed=True` 只表示模拟动作已确认。可用 `--fault color`、`--fault stale` 或 `--fault grip` 运行 [grasp_handoff_example](../controller/examples/grasp_handoff_example.py)，查看失败原因和空的 `ready`。
 
 ### 交接字段
 
@@ -110,11 +110,14 @@ assert result.success and result.ready is not None
 | `robot.mode / session_id / observation_id` | 当前会话模式、会话编号和交接时的 `context.observation_id`，快照中的编号保持不变 |
 | `robot.handoff_id` | 抓取适配器为本次交接生成的唯一编号，抓取后端无需填写。总控接受交接后，会话使用同一编号直至归位完成或停止 |
 | `robot.holding / base_stopped` | `context.scene.holding` 为真，`context.robot_status.motion` 下的 `is_moving` 和 `is_navigating` 均为假 |
-| `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 确认当前夹持稳定且瓶身竖直 |
+| `robot.grip_verified / upright` | `payload.trial_verified` 确认试提通过，`measurements.grip_verified` 和 `measurements.upright` 分别记录当前夹持是否稳定、瓶身是否竖直 |
+| `preparation` | 仅限 X1 视觉粗调交接。`measurements.preparation` 使用 `J6Preparation` 的子类 `AlignedPreparation`，包含粗调结束时的观测编号、瓶身倾角（度）、持瓶爪开度和持瓶臂六关节读数（弧度）。`approach` 保存同一次粗调结果及 J6 预览 |
 
 若夹持中心位于瓶轴上，瓶口中心可估为 `p + (height_m - grasp_offset_m) * R.apply(axis_local)`。其中 `p, R` 是同帧实测关节和升降位置经 `pinch_pose` 计算出的指垫中心和姿态。偏心夹持或滑移会影响估计，无法核实时返回失败。
 
-当前暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
+[X1 视觉往返](live-controller.md#现场往返装配)在双臂摆姿和持瓶臂粗调完成后交接，此时 `robot.upright` 可以为假。视觉适配器按实际瓶轴、瓶身各段和量筒口检查三维净空。普通交接仍要求直立。视觉往返在暂停、补读和归位交接时核对最近一次粗调的六关节参考位，保留实测瓶身倾角。撤离与回正由归位流程完成。
+
+竖直悬停示例暂用水平侧夹、夹持高度约瓶高的 1/3、瓶身与量筒外壁净距约 0.05 m、瓶口高于量筒口约 0.03 m 作为悬停目标。净距是两个竖直轴的水平距离减去两者外半径。以上目标不代表已对准出水口，也不能代替实际几何、全程净空和可达性检查。
 
 总控核对任务颜色、会话、运行模式、观测新鲜度、现场几何与反馈后，才将同一快照绑定到 `executor.ready`。执行层必须独立核实实时状态及控制权，始终拒绝模拟数据驱动真机。数据类只检查结构和部分数值约束，不能验证传感器或授权。
 
@@ -125,19 +128,19 @@ assert result.success and result.ready is not None
 倾倒动作、反馈和控制阶段的约定见[执行层接口](execution-handoff.md#执行层接口)。
 
 1. 检查 `executor.ready` 与传入交接一致，复核当前状态和初始液量。空筒需独立确认，读数失败不等于 0 mL。
-2. `tilt_to` 请求相对于竖直参考的**绝对倾角**，0° 表示竖直，正方向朝量筒。倾倒模块的 `PourExecutor` 负责对准、轨迹设计和瓶口补偿，公共执行模块检查限速、夹持与净空。腕关节增量需要结合运动学换算。具体停留时间和允许范围待实测。
+2. 通用 `tilt_to` 请求相对于竖直参考的绝对倾角。X1 视觉往返的内层脉冲执行器使用粗调参考位起算的 J6 相对转角，0° 表示回到该参考位。两者均以朝量筒方向为正。倾倒模块的 `PourExecutor` 负责对准、轨迹设计和瓶口补偿，公共执行模块检查限速、夹持与净空。腕关节增量需要结合运动学换算。具体停留时间和允许范围待实测。
 3. 每段执行都读取 `MotionResult`。成功需提供实测 `state`，确认夹持稳定和底盘停稳。`return_upright()` 还需确认 `state.upright`。动作失败或反馈丢失时请求停止，禁止继续倾倒、盲目回正或自动松爪。`stop()` 仅请求停止，不能代替现场急停。
 4. 回正确认后按液面模块建议先静置约 2 s，再请求新读数。读数不足时由控制器决定是否继续，需限制轮数和等待时间。超过目标或量程后停止加液。
-5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认持瓶竖直。现行总控要求精确命中。停止加液余量与达标判据分别处理，真机阈值待标定，课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
+5. `attempts` 统计已发起的倾倒次数，补读不计入。`measured_ml` 为最后一次倾倒后可信的稳定读数，未知时填 `None`。成功必须有读数、达到约定精度并确认回到参考位。X1 视觉往返仅在配置 `flow_url` 后复核停流。读数达到目标的 95% 时停止加液，95%～105%（含边界）判为达标。课程评分见[任务说明](../assignment.md)。总控收到结果后再次核实状态，再决定是否进入归位。
 
 ### 倾倒未成功时的处理
 
-`PourResult.error` 保存具体原因。可选字段 `issue` 和 `last_known_ml` 默认均为 `None`。只有在完成至少一次倾倒、已回正且动作反馈明确时，倾倒模块才可填写下表中的分类。
+`PourResult.error` 保存具体原因。可选字段 `issue` 和 `last_known_ml` 默认均为 `None`。只有在完成至少一次倾倒、已回到参考位且动作反馈明确时，倾倒模块才可填写下表中的分类。
 
 | 失败时的 `issue` | 含义 | 总控处理 |
 | --- | --- | --- |
 | `goal_unreached` | 超量、超出量程或达到次数上限仍不足 | 保留读数，停止加液，核实持瓶状态后归位 |
-| `reading_unavailable` | 已回正，无法取得本轮稳定读数 | 先核实会话和持瓶状态，失败则进入 `ERROR`。核实通过后，正式测试终止本次任务，交互实验可暂停等待人工决定 |
+| `reading_unavailable` | 已回到参考位，无法取得本轮稳定读数 | 先核实会话和持瓶状态，失败则进入 `ERROR`。核实通过后，正式测试终止本次任务，交互实验可暂停等待人工决定 |
 | `None` | 动作失败、反馈不明或未分类的失败 | 请求停止，进入 `ERROR`，禁止继续倾倒和归位 |
 
 倾倒模块检测到动作失败时，先保存失败的 `PourResult` 并立即请求停止。若 `executor.stop()` 同时抛出异常，按[模拟倾倒示例](../controller/examples/pour_example.py)抛出 `PourStopError(result, stop_error)`。总控保留原始故障、倾倒结果与停止异常，通过管理接口请求整机停止并核对逐设备反馈。
@@ -158,7 +161,7 @@ assert result.success and result.ready is not None
 | `unreadable` | `None` | 保持竖直，有限补读，仍失败则报告 `reading_unavailable` |
 | `error` | `None` | 适配器统一报告超时、断连、HTTP 错误或非法响应，保留原因 |
 
-[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。总控装配时设置 `retry_read_errors=False`，将 `error` 直接交给总控处理。独立使用 `AdaptivePourController` 时默认允许对 `error` 补读。
+[HttpVolumeReader](../controller/adapters/volume.py) 与[离线示例](../controller/examples/volume_example.py)共用 `decode_read()` 校验读数。每次 `read()` 直连桥接服务发起一次 GET，只有 HTTP 200 且数据有效时才采纳读数。桥接服务可在单次请求内自动补焦。适配器不缓存、不重试，补读由倾倒模块决定。通用装配设置 `retry_read_errors=False`。X1 视觉往返按[五步脚本策略](live-controller.md#现场往返装配)处理空筒试流和有限补读，正式脉冲后允许读数回退。
 
 连接或读取超时返回 `error` 和 `read_timeout`，连接失败返回 `bridge_unavailable` 及异常类型。非 200 响应保留 HTTP 状态码和桥接服务返回的错误原因，例如 `http_503: USB disconnected`。非法读数返回 `invalid_read_response`。以上情况均保留 `volume_ml=None`。
 

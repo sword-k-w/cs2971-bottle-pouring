@@ -9,15 +9,17 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
+from openai import APITimeoutError
 from scipy.spatial.transform import Rotation, Slerp
 
 from robot.errors import RobotError
 from grab_and_move.pick import PosePlanRejected
-from grab_and_move.pivot import (PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
+from grab_and_move.pick_confirmation import ConfirmationFree
+from grab_and_move.pivot import (J6_POUR_TILT_DEG, PLAN_LIMITS, ArmModel, Bottle, GripFit, Pivot, make_pose, plan_tilt,
                                  preview_j6, rotation, validate_motion)
-from grab_and_move.pivot_control import TiltController, align, check_adjustment, check_move
-from grab_and_move.pivot_gpt import PivotPlanner, Reference, View
-from grab_and_move.prepare_pour import POUR_POSE_DEG
+from grab_and_move.pivot_control import ApproachResult, TiltController, align, check_adjustment, check_move
+from grab_and_move.pivot_gpt import PivotPlanner, Reference, View, reference_directory
+from grab_and_move.prepare_pour import POUR_POSE_DEG, mirror_joints, pour_targets
 from grab_and_move.test.live_pivot import (DEFAULT_CAL, DEFAULT_REFERENCE, calibration, capture_reference,
                                            main, monitored, open_pour, precheck)
 from grab_and_move.test.test_live_pick import CAL, Console
@@ -31,7 +33,7 @@ POSE = ARM.fk(Q)
 MOUTH, _ = BOTTLE.geometry(POSE, ARM.tcp)
 LIP = MOUTH + .01*np.array([0., -np.cos(np.pi/6), -.5])
 RIM = LIP+[0, 0, -.09]
-J6_END = ARM.fk(np.r_[Q[:5], np.deg2rad(42.5)])
+J6_END = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG)])
 J6_RIM = BOTTLE.lip_geometry(J6_END, ARM.tcp)[0]-[0., 0., .09]
 PLAN = dict(direction_xy=[0, -1], pivot_m=LIP.tolist(), rim_m=RIM.tolist(), mouth_m=MOUTH.tolist())
 
@@ -41,31 +43,114 @@ def establish(**updates):
 
 
 class PivotTests(TestCase):
+    def test_preparation_preserves_holding_xyz_and_observer_joints(self):
+        cal = calibration(DEFAULT_CAL)
+        for side, observer, roll in (("left", "right", 50.), ("right", "left", -50.)):
+            with self.subTest(side=side):
+                view = Reference.load(reference_directory(DEFAULT_CAL.parent, side), cal).view
+                targets = pour_targets(side)
+                self.assertEqual(list(targets), [side, observer])
+                measured = view.right_joints_deg if observer == "right" else view.joints_deg
+                self.assertEqual(targets[observer], measured)
+                arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
+                # Only the original right holding target came from the visual reference.
+                original = ((-3.9, 125.7, -73.7, -58.8, .2, 22.9) if side == "left"
+                            else view.right_joints_deg)
+                q = np.deg2rad(targets[side])
+                arm.check_joints(q)
+                actual = arm.fk(q)
+                previous = arm.fk(np.deg2rad(original))
+                np.testing.assert_allclose(actual.position_m, previous.position_m, atol=1e-9, rtol=0)
+                np.testing.assert_allclose(actual.rpy_deg, [roll, 0., 0.], atol=1e-9, rtol=0)
+
+    def test_right_visual_reference_and_four_images(self):
+        cal = calibration(DEFAULT_CAL)
+        root = DEFAULT_CAL.parent
+        self.assertEqual(reference_directory(root, "left"), DEFAULT_REFERENCE)
+        directory = reference_directory(root, "right")
+        self.assertEqual(directory, root/"pour_right")
+        ref = Reference.load(directory, cal)
+        self.assertEqual(ref.view.side, "right")
+        self.assertIs(ref.for_arm("right"), ref)
+        self.assertFalse(ref.mirrored)
+        self.assertEqual(ref.view.images.frames["head_depth"].encoding, "depth_f32le_m")
+        for side, target in (("right", ref.view.right_joints_deg), ("left", ref.view.joints_deg)):
+            arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
+            actual = arm.fk(np.deg2rad(target))
+            expected = getattr(ref.view, side)
+            np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
+            np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
+        self.assertGreater(ref.bottle.angle(ref.view.pose), 15.)
+        with patch.object(View, "load", wraps=View.load) as load:
+            main(["--arm", "right", "--approach-only"])
+            self.assertEqual(load.call_args.args[0], directory)
+
+    def test_explicit_left_reference_can_still_mirror_j6_lip(self):
+        left = Reference.load(DEFAULT_REFERENCE, calibration(DEFAULT_CAL))
+        right = left.for_arm("right")
+        right_arm = replace(ARM, side="right", origin=ARM.origin * [1, -1, 1])
+        lq = POUR_POSE_DEG["left"]
+        rq = mirror_joints(lq)
+        np.testing.assert_allclose(rq, np.array(lq) * [-1, 1, 1, 1, -1, -1])
+        expected = ARM.fk(np.deg2rad(lq)).mirrored()
+        actual = right_arm.fk(np.deg2rad(rq))
+        self.assertEqual(actual.frame, "right_zero")
+        np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
+        np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
+        lp = preview_j6(ARM, left.bottle, list(lq))
+        rp = preview_j6(right_arm, right.bottle, list(rq))
+        self.assertLess(rp.end_j6_deg, rq[5])
+        self.assertAlmostEqual(rp.end_j6_deg, -lp.end_j6_deg)
+        np.testing.assert_allclose(rp.pour_lip_m, np.array(lp.pour_lip_m) * [1, -1, 1], atol=1e-9)
+
     def test_j6_prediction_uses_fitted_bottle_and_fixed_first_five_joints(self):
         bottle = replace(BOTTLE, upright_rpy_deg=(5., 0., 0.), lateral_local_m=(.003, 0., 0.))
-        goal = ARM.fk(np.r_[Q[:5], np.deg2rad(47.5)])
+        goal = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + 5.)])
         lip, _ = bottle.lip_geometry(goal, ARM.tcp)
         with patch.object(ArmModel, "check_joints", wraps=ARM.check_joints) as checks:
             prediction = preview_j6(ARM, bottle, np.rad2deg(Q).tolist(), lip-[0., 0., .09])
         self.assertIsNone(prediction.problem)
-        self.assertAlmostEqual(prediction.end_j6_deg, 47.5)
+        self.assertAlmostEqual(prediction.end_j6_deg, J6_POUR_TILT_DEG + 5.)
         np.testing.assert_allclose(prediction.pour_lip_m, lip, atol=1e-9)
         samples = np.array([call.args[0] for call in checks.call_args_list])
         np.testing.assert_allclose(samples[:, :5], np.tile(Q[:5], (len(samples), 1)))
         self.assertLessEqual(np.max(np.abs(np.diff(samples[:, 5]))), np.deg2rad(.5)+1e-9)
-        self.assertAlmostEqual(np.rad2deg(samples[-1, 5]), 47.5)
+        self.assertAlmostEqual(np.rad2deg(samples[-1, 5]), J6_POUR_TILT_DEG + 5.)
 
     def test_j6_prediction_checks_sweep_clearance_and_start_tilt(self):
-        rim = J6_RIM+[0., 0., .06]
+        # Place the simulated rim 10 mm below the lip at the predicted onset.
+        rim = BOTTLE.lip_geometry(J6_END, ARM.tcp)[0] - [0., 0., .010]
         BOTTLE.check_gap(*BOTTLE.geometry(POSE, ARM.tcp), rim)
         self.assertIn("净空不足", preview_j6(ARM, BOTTLE, np.rad2deg(Q).tolist(), rim).problem)
         with self.assertRaisesRegex(RobotError, "已达到预计出液角"):
-            preview_j6(ARM, BOTTLE, [0., 125., -73., -52., 0., 44.], J6_RIM)
+            preview_j6(ARM, BOTTLE, [0., 125., -73., -52., 0., J6_POUR_TILT_DEG + 1.5], J6_RIM)
+
+    def test_sweep_preserves_prediction_and_stops_at_first_obstruction(self):
+        joints = tuple(np.rad2deg(Q).tolist())
+        preview = preview_j6(ARM, BOTTLE, joints, J6_RIM)
+        result = ApproachResult(POSE, BOTTLE.angle(POSE), 0, preview, tuple(J6_RIM.tolist()), joints, BOTTLE)
+        samples = []
+        blocked = J6_POUR_TILT_DEG + 5.
+
+        def check_sample(q):
+            samples.append(q.copy())
+            if abs(np.rad2deg(q[5]) - blocked) < 1e-6:
+                raise RobotError("模拟机身净空不足")
+
+        with patch.object(ArmModel, "check_joints", side_effect=check_sample):
+            checked = result.with_j6_sweep(ARM, 55.)
+        self.assertIs(checked.preview, preview)
+        self.assertIsNone(result.sweep)
+        self.assertIn("机身净空不足", checked.sweep.obstruction)
+        self.assertAlmostEqual(checked.sweep.end_j6_deg, blocked - .5)
+        np.testing.assert_allclose(np.array(samples)[:, :5], np.tile(Q[:5], (len(samples), 1)))
+        np.testing.assert_allclose(np.rad2deg(np.array(samples)[:, 5]),
+                                   np.arange(J6_POUR_TILT_DEG + .5, blocked + .1, .5))
 
     def test_j6_setup_cannot_command_the_pour_itself(self):
-        joints = [0., 125., -73., -52., 0., 41.]
-        view = SimpleNamespace(left=ARM.fk(np.deg2rad(joints)), joints_deg=joints)
-        target = ARM.fk(np.r_[Q[:5], np.deg2rad(43.)])
+        joints = [0., 125., -73., -52., 0., J6_POUR_TILT_DEG - 1.5]
+        view = SimpleNamespace(pose=ARM.fk(np.deg2rad(joints)), active_joints=joints)
+        target = ARM.fk(np.r_[Q[:5], np.deg2rad(J6_POUR_TILT_DEG + .5)])
         with self.assertRaisesRegex(PosePlanRejected, "不得达到预计出液角"):
             check_move(ARM, BOTTLE, view, target, J6_RIM, PLAN_LIMITS["approach"], approach_only=True)
 
@@ -103,25 +188,19 @@ class PivotTests(TestCase):
             with self.subTest(sections=sections), self.assertRaises(RobotError):
                 replace(BOTTLE, upper_sections_m=sections)
 
-    def test_only_approach_can_reobserve_bounded_tracking_error(self):
+    def test_approach_accepts_measured_motion_independently_of_tracking_error(self):
         start = make_pose(np.array(POSE.position_m)+[.008, 0, 0], rotation(POSE))
         def assess(stage, yaw, initial=start, dy=0.):
             x, y, z = POSE.position_m
             goal = replace(POSE, rpy_deg=(30., 0., yaw), position_m=(x, y+dy, z))
             return check_adjustment(ARM, BOTTLE, initial, goal, POSE, Q, RIM, stage)
 
-        self.assertAlmostEqual(assess("approach", 1.378).pinch_m, .008)
-        # Lever-arm rotation and translation combine at the pads, with endpoint error below 5 mm.
-        self.assertAlmostEqual(assess("approach", 1.99, dy=.0047).pinch_m, .008)
-        with self.assertRaisesRegex(RobotError, "指垫偏差 .*（限 10）"):
-            assess("approach", 1.99, dy=.0049)
-        with self.assertRaisesRegex(RobotError, "末端位置偏差超过 5 mm"):
-            assess("approach", 0., dy=.0051)
+        # Target errors are diagnostic even beyond the old 10 mm / 5 mm / 2° gates.
+        for yaw, dy in [(1.99, .0049), (0., .0051), (2.1, 0.)]:
+            self.assertAlmostEqual(assess("approach", yaw, dy=dy).pinch_m, .008)
         with self.assertRaisesRegex(RobotError, "转角偏差 1.378"):
             assess("fine", 1.378)
-        with self.assertRaisesRegex(RobotError, "指垫偏差"):
-            assess("approach", 2.1)
-        with self.assertRaisesRegex(RobotError, "未缩小"):
+        with self.assertRaisesRegex(RobotError, "未产生有效变化"):
             assess("approach", 1.378, POSE)
         far = make_pose(np.array(POSE.position_m)+[.021, 0, 0], rotation(POSE))
         with self.assertRaisesRegex(RobotError, "步长超限"):
@@ -400,8 +479,34 @@ class SessionTests(TestCase):
         self.assertEqual(self.http.pose_count, 0)
         self.assertFalse(self.http.commands)
 
+    def test_axis_scatter_does_not_abort_approach_or_full_alignment(self):
+        def respond(**request):
+            data = unpack(request)
+            reply = self.observation(data, rim=J6_RIM if only else RIM)
+            stage = data["stage"]
+            # Opposite 3° errors must both contribute to the fitted axis.
+            if stage in ("grip", "approach"):
+                error = 3 if stage == "grip" else -3
+                reply["axis"] = Rotation.from_euler("x", error, degrees=True).apply(reply["axis"]).tolist()
+            if stage == "approach":
+                reply.update(data["current"]["left"], action="j6_ready" if only else "near")
+            elif stage == "fine":
+                reply.update(data["current"]["left"], action="aligned")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = respond
+        for only in (True, False):
+            with self.subTest(approach_only=only), monitored(self.http, self.cal, self.http, SimpleNamespace) as driver:
+                result = align(driver, self.planner, ARM, approach_only=only)
+                if only:
+                    self.assertAlmostEqual(result.angle_deg, BOTTLE.angle(POSE))
+                else:
+                    np.testing.assert_allclose(result.bottle.axis_local, BOTTLE.axis_local, atol=1e-9)
+        self.assertEqual(self.http.pose_count, 0)
+        self.assertFalse(self.http.commands)
+
     def test_reject_bad_axis_or_bad_final_lip(self):
-        for stage, error in [("fine", "夹持瓶轴"), ("pivot", "视觉下沿")]:
+        for stage, error in [("fine", "瓶轴与直立先验偏差过大"), ("pivot", "视觉下沿")]:
             def respond(**request):
                 data = unpack(request)
                 reply = self.observation(data)
@@ -409,7 +514,7 @@ class SessionTests(TestCase):
                     reply.update(data["current"]["left"], action="near" if data["stage"] == "approach" else "aligned")
                 if data["stage"] == stage:
                     if stage == "fine":
-                        reply["axis"] = Rotation.from_euler("x", 3, degrees=True).apply(reply["axis"]).tolist()
+                        reply["axis"] = Rotation.from_euler("x", 16, degrees=True).apply(reply["axis"]).tolist()
                     else:
                         reply["pivot_m"] = (LIP + [0., 0., .004]).tolist()
                 return answer(reply)
@@ -434,6 +539,25 @@ class SessionTests(TestCase):
             align(driver, self.planner, ARM)
         self.assertEqual(self.http.pose_count, 0)
         self.assertFalse(self.http.commands)
+
+    def test_approach_timeout_retries_same_frame_without_repeating_movement(self):
+        self.offset()
+        self.api.timeout = 40.
+        attempts = []
+
+        def respond(**request):
+            data = unpack(request)
+            if data["stage"] == "approach":
+                attempts.append((data["capture_seq"], request.get("timeout", self.api.timeout)))
+                if len(attempts) <= 5:
+                    raise APITimeoutError(request=Mock(headers={}))
+            return self.respond(**request)
+
+        self.api.chat.completions.create.side_effect = respond
+        with patch("grab_and_move.pick_gpt.sleep"), self.session as driver:
+            align(driver, self.planner, ARM)
+        self.assertEqual(attempts, [(2, 40.)] + [(2, 15.)]*5)
+        self.assertEqual(self.http.pose_count, 1)
 
     def test_capture_alignment_and_timed_commands(self):
         self.offset()
@@ -486,7 +610,7 @@ class SessionTests(TestCase):
         np.testing.assert_allclose(pivot.point, LIP, atol=1e-9)
         self.assertFalse(self.http.commands)
 
-    def test_original_preparation_to_recorded_reference(self):
+    def test_preparation_to_recorded_reference(self):
         # Real start and reference poses. Synthetic bottle, rim and GPT decisions.
         ref = View.load(DEFAULT_REFERENCE, calibration(DEFAULT_CAL))
         self.planner.ref = replace(self.ref, view=replace(ref, images=self.ref.view.images))
@@ -503,7 +627,7 @@ class SessionTests(TestCase):
             stage, seq = data["stage"], data["capture_seq"]
             stages.append(stage)
             if seq == 1:
-                self.assertGreater(data["reference_difference"]["rotation_deg"], 16)
+                self.assertAlmostEqual(data["reference_difference"]["rotation_deg"], 12.47612, places=4)
             reply = self.observation(data, rim=rim)
             if stage in ("grip", "pivot"):
                 return answer(reply)
@@ -563,6 +687,75 @@ class SessionTests(TestCase):
             self.assertEqual(len(attempts), 3)
             self.assertEqual(self.http.pose_count, count+1)
             self.assertEqual(pivot.bottle.upper_sections_m, ((.02, .011),))
+
+    def test_predicted_height_shortfall_replans_before_submitting(self):
+        view = SimpleNamespace(pose=POSE, active_joints=np.rad2deg(Q))
+        rim = LIP - [0., 0., .056]
+        goal = make_pose(np.array(POSE.position_m) - [0., 0., .003], rotation(POSE))
+        previous = make_pose(np.array(POSE.position_m) + [0., 0., .004], rotation(POSE))
+        check_move(ARM, BOTTLE, view, goal, rim, PLAN_LIMITS["approach"])
+        with self.assertRaisesRegex(PosePlanRejected, "上一步跟踪偏差.*-4.00 mm.*净空不足"):
+            check_move(ARM, BOTTLE, view, goal, rim, PLAN_LIMITS["approach"], tracking=(previous, POSE))
+
+    def test_executed_clearance_error_gets_fresh_review_but_no_unsafe_move(self):
+        with self.assertRaisesRegex(RobotError, "重新采图后当前姿态仍未通过"):
+            self.review_clearance(settled=False)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertEqual(self.api.chat.completions.create.call_count, 3)
+        self.assertEqual([p for p, _ in self.http.calls][-2:], ["stop", "control/release"])
+
+    def test_executed_clearance_review_can_continue_from_reverified_pose(self):
+        self.review_clearance(settled=True)
+        self.assertEqual(self.http.pose_count, 2)
+        self.assertNotIn("stop", [p for p, _ in self.http.calls])
+
+    def review_clearance(self, *, settled):
+        original, capture = self.http._call, self.http.capture
+        rim = LIP - [0., 0., .056]
+
+        def at_height(dz):
+            pose = make_pose(np.array(POSE.position_m) + [0., 0., dz], rotation(POSE))
+            self.http.positions["left"], self.http.q = pose, ARM.solve(pose, Q)
+
+        def drift(path, body=None, **kwargs):
+            result = original(path, body, **kwargs)
+            if path == "pose" and self.http.pose_count == 1:
+                at_height(-.0048)
+            return result
+
+        def fresh(seq, **kwargs):
+            if seq == 3 and settled:
+                at_height(-.0041)
+            return capture(seq, **kwargs)
+
+        def respond(**request):
+            data = unpack(request)
+            seq = data["capture_seq"]
+            reply = self.observation(data, rim=rim)
+            if seq == 2:
+                reply.update(data["current"]["left"], action="move")
+                reply["position_m"][2] -= .002
+            elif seq == 3:
+                last = data["last_move"]
+                self.assertTrue(last["motion_sent"])
+                self.assertEqual(last["capture_seq"], 2)
+                self.assertIn("截面最低点", last["clearance_error"])
+                self.assertAlmostEqual(last["actual"]["position_m"][2], POSE.position_m[2] - .0048)
+                self.assertNotIn("rejected_plans", data)
+                self.assertIn("上一步已经执行", request["messages"][0]["content"])
+                if not settled:
+                    # The new rim estimate alone would clear the obstruction.
+                    reply["rim_m"][2] -= .003
+                reply.update(action="move", position_m=POSE.position_m, rpy_deg=POSE.rpy_deg)
+            elif data["stage"] in ("approach", "fine"):
+                self.assertNotIn("clearance_error", data.get("last_move", {}))
+                reply.update(data["current"]["left"], action="near" if data["stage"] == "approach" else "aligned")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = respond
+        with patch.object(self.http, "_call", side_effect=drift), \
+                patch.object(self.http, "capture", side_effect=fresh), self.session as driver:
+            align(driver, self.planner, ARM, approach_only=not settled)
 
     def test_blocked_start_stops_before_even_a_retryable_target(self):
         def respond(**request):
@@ -632,13 +825,15 @@ class SessionTests(TestCase):
             data = unpack(request)
             reply = self.observation(data)
             if data["capture_seq"] == 2:
-                reply.update(action="move", position_m=(np.array(POSE.position_m)+[.002, 0, 0]).tolist(),
+                reply.update(action="move", position_m=(np.array(POSE.position_m)+[.006, 0, 0]).tolist(),
                              rpy_deg=POSE.rpy_deg)
             elif data["stage"] == "approach":
                 self.assertNotIn("rejected_plans", data)
                 last = data["last_move"]
                 self.assertTrue(last["motion_sent"])
-                self.assertAlmostEqual(last["planned"]["pinch_m"], .014)
+                self.assertEqual(data["current"]["left"], last["actual"])
+                self.assertNotEqual(data["current"]["left"], last["target"])
+                self.assertAlmostEqual(last["planned"]["pinch_m"], .010)
                 self.assertAlmostEqual(last["measured"]["pinch_m"], .016)
                 self.assertIn("步长超限", last["tracking_note"])
                 reply.update(data["current"]["left"], action="near")
@@ -733,6 +928,106 @@ class SessionTests(TestCase):
         self.assertEqual(self.http.pose_count, 0)
         self.assertFalse(self.http.commands)
 
+    def test_approach_discards_unsent_plan_and_recaptures_after_drift(self):
+        for when in ("planning", "before_post"):
+            self.http.positions["left"], self.http.q = POSE, Q
+            frames = []
+            shifted = Q.copy()
+            shifted[5] += np.deg2rad(.525)
+
+            def drift():
+                self.http.q = shifted
+                self.http.positions["left"] = ARM.fk(shifted)
+
+            def respond(**request):
+                data = unpack(request)
+                reply = self.observation(data, rim=J6_RIM)
+                if data["stage"] == "approach":
+                    frames.append(data["capture_seq"])
+                    if len(frames) == 1:
+                        reply.update(action="move", position_m=(np.array(POSE.position_m)+[.002, 0., 0.]).tolist(),
+                                     rpy_deg=POSE.rpy_deg)
+                        if when == "planning":
+                            drift()
+                    else:
+                        self.assertNotIn("last_move", data)
+                        self.assertAlmostEqual(data["j6_preview"]["start_j6_deg"], 30.525)
+                        self.assertAlmostEqual(data["current"]["left"]["rpy_deg"][0], 30.525)
+                        reply.update(data["current"]["left"], action="j6_ready")
+                return answer(reply)
+
+            self.api.chat.completions.create.side_effect = respond
+            with self.subTest(when=when), monitored(self.http, self.cal, self.http, SimpleNamespace) as driver:
+                move = driver.move
+
+                def before_post(target):
+                    if when == "before_post":
+                        drift()
+                    return move(target)
+
+                with patch.object(driver, "move", side_effect=before_post):
+                    result = align(driver, self.planner, ARM, approach_only=True)
+                self.assertEqual(frames, [2, 3])
+                self.assertEqual(result.moves, 0)
+                self.assertAlmostEqual(result.joints_deg[5], 30.525)
+                self.assertEqual(self.http.pose_count, 0)
+                self.assertFalse(self.http.commands)
+
+    def test_repeated_pose_drift_stops_without_submitting_stale_target(self):
+        def respond(**request):
+            data = unpack(request)
+            reply = self.observation(data, rim=J6_RIM)
+            if data["stage"] == "approach":
+                reply.update(data["current"]["left"], action="j6_ready")
+                self.http.q = self.http.q.copy()
+                self.http.q[5] += np.deg2rad(.525)
+                self.http.positions["left"] = ARM.fk(self.http.q)
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = respond
+        with self.assertRaisesRegex(RobotError, "重新采图次数耗尽.*采图后.*0.525°"), self.session as driver:
+            align(driver, self.planner, ARM, approach_only=True)
+        self.assertEqual(self.api.chat.completions.create.call_count, 4)
+        self.assertEqual(self.http.pose_count, 0)
+
+    def test_lost_pose_reply_recovers_once_and_still_checks_settled_feedback(self):
+        self.offset()
+        self.http.lost_pose_replies.add(1)
+        with self.session as driver:
+            align(driver, self.planner, ARM)
+            self.assertFalse(driver.adjusting)
+        self.assertEqual(self.http.pose_count, 1)
+        self.assertNotIn("stop", dict(self.http.calls))
+
+    def test_verified_unsent_502_replans_from_fresh_approach_frame(self):
+        self.http.lost_pose_replies.add(1)
+        self.http.pose_failures[1] = dict(state="failed", phase="planning", progress=0.,
+                                          error="路径不可达，未下发运动")
+        frames = []
+
+        def plan(**request):
+            data = unpack(request)
+            reply = self.observation(data, rim=J6_RIM)
+            if data["stage"] == "approach":
+                frames.append(data["capture_seq"])
+                if len(frames) == 1:
+                    reply.update(action="move", position_m=(np.array(POSE.position_m)+[.002, 0., 0.]).tolist(),
+                                 rpy_deg=POSE.rpy_deg)
+                else:
+                    failure, = data["rejected_plans"]
+                    self.assertFalse(failure["motion_sent"])
+                    self.assertIn("502", failure["error"])
+                    reply.update(data["current"]["left"], action="j6_ready")
+            return answer(reply)
+
+        self.api.chat.completions.create.side_effect = plan
+        with self.session as driver:
+            result = align(driver, self.planner, ARM, approach_only=True)
+            self.assertFalse(driver.adjusting)
+        self.assertEqual(frames, [2, 3])
+        self.assertEqual(result.moves, 0)
+        self.assertEqual(self.http.pose_count, 1)
+
     def test_failed_job_no_retry(self):
         self.offset()
         self.http.pose_failures[1] = dict(state="failed", error="reject")
@@ -823,6 +1118,10 @@ class SessionTests(TestCase):
         with patch("grab_and_move.test.live_pivot.calibration") as load, patch("sys.stderr"), \
              patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"):
             for flags in (["--execute", "--approach-only", "--tilt", "42.5", "5"],
+                          ["--check", "--confirmation-mode", "free"],
+                          ["--capture", "--confirmation-mode", "free"],
+                          ["--execute", "--tilt", "42.5", "5", "--confirmation-mode", "free"],
+                          ["--approach-only", "--confirmation-mode", "free"],
                           ["--approach-only", "--check"], ["--approach-only", "--capture"], ["--execute"]):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit) as result:
                     main(["--server", "offline", *flags])
@@ -835,7 +1134,7 @@ class SessionTests(TestCase):
             data = unpack(request)
             reply = self.observation(data, rim=J6_RIM)
             if data["stage"] == "approach":
-                self.assertEqual(data["j6_preview"]["pour_tilt_deg"], 42.5)
+                self.assertEqual(data["j6_preview"]["pour_tilt_deg"], J6_POUR_TILT_DEG)
                 self.assertIn("J1–J5 固定", request["messages"][0]["content"])
                 reply.update(data["current"]["left"], action="j6_ready")
             return answer(reply)
@@ -844,7 +1143,8 @@ class SessionTests(TestCase):
         with self.session as driver:
             result = align(driver, self.planner, ARM, approach_only=True)
         self.assertEqual(result.moves, 0)
-        self.assertAlmostEqual(result.preview.end_j6_deg, 42.5)
+        np.testing.assert_allclose(result.joints_deg, np.rad2deg(Q), atol=1e-8)
+        self.assertAlmostEqual(result.preview.end_j6_deg, J6_POUR_TILT_DEG)
         self.assertAlmostEqual(result.angle_deg, BOTTLE.angle(POSE))
         self.assertEqual(self.api.chat.completions.create.call_count, 2)
         self.assertEqual(self.http.pose_count, 0)
@@ -872,7 +1172,8 @@ class SessionTests(TestCase):
     def prepared(self):
         self.http.q = np.deg2rad(POUR_POSE_DEG["left"])
         self.http.positions["left"] = ARM.fk(self.http.q)
-        self.http.job = dict(kind="joints", state="cancelled", progress=1., finished=self.http.t, error=None)
+        self.http.job = dict(id="prepared", kind="joints", state="cancelled", progress=1.,
+                             finished=self.http.t, error=None)
         self.http.component_errors = {"body", "left_gripper", "right_gripper"}
 
     def test_check_cli_uses_real_preparation_targets_without_acquiring(self):
@@ -913,12 +1214,14 @@ class SessionTests(TestCase):
              patch("grab_and_move.test.live_pivot.PickHTTP", return_value=self.http), \
              patch("grab_and_move.test.live_pivot.TiltController") as tilt, \
              patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"), \
-             patch("openai.OpenAI") as client, patch("builtins.input", return_value="verified"), \
+             patch("openai.OpenAI") as client, patch("builtins.input") as ask, \
              patch("grpc.insecure_channel"), patch("x2robot.sdk.SystemStub") as system, \
              patch("x2robot.sdk.LeftArmControllerStub", return_value=self.http):
             client.return_value.__enter__.return_value = self.api
             system.return_value.get_model_type.return_value.model_type = 2
-            main(["--reference", str(self.root), "--server", "offline", "--approach-only", "--execute"])
+            main(["--reference", str(self.root), "--server", "offline", "--approach-only", "--execute",
+                  "--confirmation-mode", "free"])
+            ask.assert_not_called()
             tilt.assert_not_called()
         self.assertEqual(stages, ["grip", "approach", "approach", "approach"])
         self.assertEqual(self.http.pose_count, 1)
@@ -932,7 +1235,7 @@ class SessionTests(TestCase):
         self.prepared()
         self.http.component_errors.clear()
         self.http.job.update(kind="pose-left", side="left", state="succeeded")
-        self.http.q = np.deg2rad([-4.252, 127.824, -74.300, -58.609, .732, 24.797])
+        self.http.q = np.deg2rad(np.array(POUR_POSE_DEG["left"]) + [-.352, 2.124, -.6, .191, .532, 1.897])
         self.http.positions["left"] = ARM.fk(self.http.q)
         precheck(self.http, self.cal, prepared=True)
         for change in [dict(kind="pose-right"), dict(state="cancelled"), dict(error="halt"),
@@ -958,6 +1261,36 @@ class SessionTests(TestCase):
         with patch("builtins.input") as ask, self.assertRaisesRegex(RobotError, "健康"):
             precheck(self.http, self.cal, prepared=True)
         ask.assert_not_called()
+        self.assertFalse(self.http.calls)
+
+    def test_free_does_not_extend_to_virtual_pivot_rotation(self):
+        with patch("grab_and_move.test.live_pivot.PickHTTP") as http, self.assertRaisesRegex(RobotError, "仅适用于"):
+            with open_pour("offline.invalid", self.root, client=self.api, model="offline",
+                           confirmation=ConfirmationFree()):
+                self.fail("不应进入旋转会话")
+        http.assert_not_called()
+
+    def test_free_rechecks_before_takeover_and_rejects_new_faults(self):
+        self.prepared()
+        self.http.component_errors = {"body"}
+        initial = self.http.readings()
+        for fault in ("estopped", "active_error_count", "has_power_fault", "left_arm", "left_gripper"):
+            changed = self.http.readings()
+            health = changed["readings"]["health"]
+            if fault == "estopped":
+                changed["estopped"] = True
+            elif fault == "active_error_count":
+                health["health"][fault] = 1
+            elif fault == "has_power_fault":
+                health["energy"][fault] = True
+            else:
+                health["safety"]["component_health"][fault] = "error"
+            with self.subTest(fault=fault), patch("builtins.input") as ask, \
+                    patch.object(self.http, "ready", side_effect=[initial, changed]) as ready:
+                with self.assertRaisesRegex(RobotError, "健康"):
+                    precheck(self.http, self.cal, prepared=True, confirmation=ConfirmationFree())
+                self.assertEqual(ready.call_count, 2)
+                ask.assert_not_called()
         self.assertFalse(self.http.calls)
 
     def test_new_component_error_aborts_after_verification(self):

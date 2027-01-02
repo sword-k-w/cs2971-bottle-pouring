@@ -341,7 +341,7 @@ exp/.venv/bin/python -m pouring.live_cli \
   --max-angle 35 \
   --probe-hold 0.2 \
   --motion-time 1.5 \
-  --max-attempts 8 \
+  --max-attempts 100 --max-pour-attempts 100 \
   --execute-steps 1 \
   --action-hz 5
 ```

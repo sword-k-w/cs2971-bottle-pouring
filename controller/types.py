@@ -4,6 +4,7 @@ Geometry uses chassis_base_link unless explicitly local.
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 from math import hypot, isclose, isfinite
 from typing import Literal, get_args
 
@@ -16,6 +17,20 @@ Color = Literal["red", "green", "blue", "yellow"]
 Scenario = Literal["experiment", "test"]
 PourIssue = Literal["reading_unavailable", "goal_unreached"]
 ReadingStatus = Literal["ok", "below_range", "above_range", "unreadable", "error"]
+
+
+def volume_status(target_ml: float, measured_ml: float | None) -> Literal["under", "reached", "over"] | None:
+    """Stop at 95% and count both endpoints of the full-score band as reached."""
+    if measured_ml is None:
+        return None
+    # Preserve decimal mL boundaries for fractional targets and manual readings.
+    target = Decimal(str(target_ml))
+    measured = Decimal(str(measured_ml)) * 100
+    if measured < target * 95:
+        return "under"
+    if measured > target * 105:
+        return "over"
+    return "reached"
 
 
 def _number(value: float) -> bool:
@@ -93,6 +108,23 @@ class RobotState:
 
 
 @dataclass(frozen=True)
+class J6Preparation:
+    """Feedback at handoff. The visual route captures it after J6 alignment."""
+
+    observation_id: str
+    tilt_deg: float
+    opening_rad: float
+    joints_rad: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.observation_id, str) or not self.observation_id.strip()
+                or not _number(self.tilt_deg) or not 0 <= self.tilt_deg <= 180
+                or not _positive(self.opening_rad) or not isinstance(self.joints_rad, tuple)
+                or len(self.joints_rad) != 6 or not all(map(_number, self.joints_rad))):
+            raise ValueError("invalid_j6_preparation")
+
+
+@dataclass(frozen=True)
 class PourReady:
     """One verified handoff snapshot. A snapshot cannot authorize live motion."""
 
@@ -100,6 +132,7 @@ class PourReady:
     bottle: BottleState
     cylinder: CylinderState
     robot: RobotState
+    preparation: J6Preparation | None = None
 
     def __post_init__(self) -> None:
         r = self.robot
@@ -110,8 +143,17 @@ class PourReady:
             raise ValueError("Missing handoff source")
         if r.base_stopped is not True and not (r.mode == "live" and r.base_stopped is None):
             raise ValueError("base_not_stopped")
-        if not all(flag is True for flag in (r.holding, r.grip_verified, r.upright)):
-            raise ValueError("Handoff requires a verified upright hold")
+        if r.holding is not True or r.grip_verified is not True:
+            raise ValueError("Handoff requires a verified hold")
+        if self.preparation is None:
+            if r.upright is not True:
+                raise ValueError("Handoff requires a verified upright hold")
+        else:
+            # The physical monitor normalizes a verified upright reading to zero.
+            if (r.mode != "live" or not isinstance(self.preparation, J6Preparation)
+                    or self.preparation.observation_id != r.observation_id
+                    or r.upright is not (self.preparation.tilt_deg == 0.)):
+                raise ValueError("invalid_j6_handoff")
 
 
 @dataclass(frozen=True)
