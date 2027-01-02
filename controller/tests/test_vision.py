@@ -172,6 +172,57 @@ class VisionTests(unittest.TestCase):
             self.runtime.reset()
             self.runtime.finish()
 
+    def test_spill_rebinds_the_wrist_on_the_existing_pour_grant(self):
+        from controller.adapters.approach import J6Setup, _Cycle
+        from controller.adapters.vision import AlignedPreparation, J6Hold
+        from controller.types import PourState
+        from grab_and_move.spill import Spill
+        from grab_and_move.test import test_pivot as pivot
+
+        scene = self.prepared_scene()
+        self.fake.set_gripper("left", .48, 1)
+        self.fake.set_joints("left", tuple(scene.http.q.tolist()))
+        joints = pivot.np.rad2deg(scene.http.q).tolist()
+        preview = pivot.preview_j6(pivot.ARM, pivot.BOTTLE, joints)
+        rim = pivot.np.array(preview.pour_lip_m) - [0, 0, .09]
+        start = scene.http.positions["left"]
+        initial = pivot.ApproachResult(start, pivot.BOTTLE.angle(start), 0, preview, tuple(rim.tolist()),
+                                       tuple(joints), pivot.BOTTLE)
+
+        def respond(**request):
+            data = pivot.unpack(request)
+            self.fake.set_joints("left", tuple(scene.http.q.tolist()))
+            reply = scene.observation(data, rim=rim)
+            reply.update(data["current"]["left"], action="j6_ready")
+            if "last_move" not in data:
+                reply.update(action="move")
+                reply["position_m"][0] += .0015
+            return pivot.answer(reply)
+
+        self.client.chat.completions.create.side_effect = respond
+        vision = replace(self.vision, max_j6_delta_deg=55.)
+        with self.runtime, patch("controller.adapters.approach.J6Controller") as wrist:
+            arm = self.handoff()
+            ready = prepare_pour()[2]
+            robot = replace(ready.robot, mode="live", handoff_id="hold", upright=False,
+                            session_id=arm.session_id, observation_id=arm.observation_id)
+            prep = AlignedPreparation(robot.observation_id, initial.angle_deg, .48, tuple(scene.http.q.tolist()), initial)
+            ready = replace(ready, robot=robot, preparation=prep)
+            bind = Mock()
+            bind.return_value.ready = ready
+            bind.return_value.get_state.return_value = PourState(0., True, True, True)
+            cycle = _Cycle(J6Hold(arm, ready), J6Setup(vision.approach, bind), Mock())
+            cycle.bind()
+            cycle.correct_spill(Spill("before", "after", "wall", "left", 20.))
+            fresh = cycle.outer.reference.approach
+            self.assertIsNotNone(fresh.sweep)
+            self.assertIs(wrist.call_args.kwargs["approach"], fresh)
+            self.assertEqual(wrist.call_count, 2)
+            self.assertEqual(scene.http.pose_count, 1)
+            pivot.np.testing.assert_allclose(cycle.outer.reference.joints_rad, scene.http.q)
+            self.runtime.reset()
+            self.runtime.finish()
+
     def test_resume_with_another_pulse_refreshes_the_alignment(self):
         from controller.adapters.approach import J6Setup
         from controller.adapters.vision import AlignedPreparation

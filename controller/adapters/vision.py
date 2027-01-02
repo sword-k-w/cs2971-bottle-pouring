@@ -46,6 +46,7 @@ from .stage import StageSession
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
+    from grab_and_move.spill import Spill
 
 
 @dataclass(frozen=True)
@@ -193,10 +194,10 @@ class Vision:
                   confirmation=ConfirmationFree() if self.confirmation_free else None,
                   session=self._trial, carry=self.carry)
 
-    def _align(self, devices: ArmRobot, side):
-        from grab_and_move.pivot_control import ApproachResult
+    def _align(self, devices: ArmRobot, side, *, correction: tuple[ApproachResult, Spill] | None = None):
+        from grab_and_move.pivot_control import ApproachResult, refine_spill
         from grab_and_move.pivot_gpt import PivotPlanner, Reference, reference_directory
-        from grab_and_move.test.live_pivot import align_prepared, monitored
+        from grab_and_move.test.live_pivot import align_prepared, measured_arm, monitored
 
         cal = self._common()
         ref = Reference.load(reference_directory(self.directory, side), cal).for_arm(side)
@@ -205,7 +206,11 @@ class Vision:
         warnings = site_warnings(http.ready(required=REQUIRED))
         require(warnings <= self.verified_warnings, "未经核实的组件告警")
         with monitored(http, cal, http, None, warnings=warnings, carry=self.carry, side=side) as driver:
-            result, arm = align_prepared(driver, planner, cal, side=side, approach_only=True)
+            if correction is None:
+                result, arm = align_prepared(driver, planner, cal, side=side, approach_only=True)
+            else:
+                arm = measured_arm(driver, cal, side)
+                result = refine_spill(driver, planner, arm, *correction)
             if not isinstance(result, ApproachResult):
                 raise RobotError("invalid_approach_result")
             if self.max_j6_delta_deg is not None:
@@ -270,10 +275,11 @@ class Vision:
             },
         }
 
-    def approach(self, devices: ArmRobot, ready: PourReady) -> ApproachResult:
+    def approach(self, devices: ArmRobot, ready: PourReady, *,
+                 correction: tuple[ApproachResult, Spill] | None = None) -> ApproachResult:
         """Re-align only when a resumed task actually requires another pulse."""
         validate_binding(StageSession(devices), ready, "pour")
-        result, _, _ = self._align(devices, ready.arm)
+        result, _, _ = self._align(devices, ready.arm, correction=correction)
         return result
 
 
@@ -302,6 +308,7 @@ class J6Reference:
 
     joints_rad: tuple[float, ...] | None = None
     pulse_returned: bool = False
+    approach: ApproachResult | None = None
 
     def measure(self, devices: RobotView, ready: PourReady) -> PourState:
         feedback = devices.get_state(timeout_s=1)

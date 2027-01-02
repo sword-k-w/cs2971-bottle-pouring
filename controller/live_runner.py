@@ -149,6 +149,7 @@ class LiveConfig:
 
 
 def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *,
+              capture: Callable[[], bytes] | None = None,
               scenario: Scenario, expected_position: str | None = None,
               manual_pour: bool = False,
               resume: DriveResume | None = None,
@@ -165,7 +166,7 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         from .x1_site import build_visual_bindings
         hooks = build_visual_bindings(config, task, progress, site.build_pulses, scenario=scenario,
                                       expected_position=expected_position, manual_pour=manual_pour,
-                                      route_log=route_log, resume=resume)
+                                      route_log=route_log, resume=resume, capture=capture)
         # The SDK polls several services in sequence. Match the visual driver's
         # per-reading freshness policy instead of requiring simultaneous replies.
         age = config.adapter.max_age_s
@@ -179,6 +180,8 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
         raise ValueError("--resume-drive requires a visual site with build_pulses")
     if manual_pour:
         raise ValueError("--manual-pour requires a visual site with build_pulses")
+    if capture is not None:
+        raise ValueError("--detect-spill requires a visual site with build_pulses")
     if expected_position is not None:
         raise ValueError("--position requires a visual site with build_pulses")
     bindings = site.build_bindings(task, progress)
@@ -188,12 +191,13 @@ def _bindings(config: LiveConfig, task: Task, progress: Callable[[str], None], *
 
 
 def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "experiment",
+                   capture: Callable[[], bytes] | None = None,
                    expected_position: str | None = None, manual_pour: bool = False) -> None:
     """Load trusted factories without constructing any devices or clients."""
     from pouring.integration import AdaptivePourConfig
 
     hooks, _ = _bindings(config, task, print, scenario=scenario, expected_position=expected_position,
-                         manual_pour=manual_pour)
+                         manual_pour=manual_pour, capture=capture)
     if hooks.pour_factory:
         settings = AdaptivePourConfig(settle_s=config.settle_s, max_attempts=config.max_attempts,
                                       retry_read_errors=False)
@@ -202,6 +206,7 @@ def check_bindings(config: LiveConfig, task: Task, *, scenario: Scenario = "expe
 
 
 def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, scenario: Scenario,
+             capture: Callable[[], bytes] | None = None,
              operator: Operator | None, path: Path, warn_s: float, check_s: float,
              expected_position: str | None = None, manual_pour: bool = False,
              resume: DriveResume | None = None) -> int:
@@ -236,7 +241,7 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, sce
                         volume_source=output.volume_source,
                         task=asdict(task), scenario=scenario, calibration_id=config.runtime.calibration_id,
                         site_module=config.site_module, verified_warnings=config.verified_warnings,
-                        expected_position=expected_position, manual_pour=manual_pour,
+                        expected_position=expected_position, manual_pour=manual_pour, detect_spill=capture is not None,
                         measured_only=True, settle_s=config.settle_s,
                         max_attempts=config.max_attempts, status_interval_s=config.status_interval_s,
                         supervision=asdict(config.supervision),
@@ -244,7 +249,7 @@ def run_live(config: LiveConfig, task: Task, reader: VolumeReader | None, *, sce
             if output.write_error:
                 return 1
             return _execute(config, task, reader, output, scenario, operator, warn_s, check_s,
-                            expected_position, manual_pour, resume)
+                            expected_position, manual_pour, resume, capture=capture)
     except OSError as exc:
         print(f"无法写入实验日志 {exc}", file=sys.stderr)
         return 1
@@ -281,7 +286,8 @@ def _resume_return(runtime, hooks, log, task, resume, scenario, manual_pour):
 
 def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output: LiveOutput,
              scenario: Scenario, operator: Operator | None, warn_s: float, check_s: float,
-             expected_position: str | None, manual_pour: bool, resume: DriveResume | None = None) -> int:
+             expected_position: str | None, manual_pour: bool, resume: DriveResume | None = None, *,
+             capture: Callable[[], bytes] | None = None) -> int:
     log = TaskLog(on_event=output.event)
     runtime: X1Runtime | None = None
     result: TaskResult | None = None
@@ -296,6 +302,7 @@ def _execute(config: LiveConfig, task: Task, reader: VolumeReader | None, output
 
     try:
         hooks, adapter = _bindings(config, task, site_progress, scenario=scenario,
+                                   capture=capture,
                                    expected_position=expected_position, manual_pour=manual_pour,
                                    route_log=output.route_feedback, resume=resume)
         runtime, controller = build_live_controller(

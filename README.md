@@ -71,7 +71,9 @@ COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip
 | `ROBOT_IP` | 默认 `192.168.31.126`，脚本分别追加 SDK 端口 50051 和控制台端口 8088 |
 | `VOLUME_URL` | 默认 `http://192.168.31.166:8444/read`，用于量筒读数 |
 
-执行前检查 [抓放环境](grab_and_move/README.md#python-环境) `.venv` 和倾倒环境 `exp/.venv`，导出 `OPENAI_MODEL` 和 `OPENAI_API_KEY`。核对机器人、读数地址、瓶位与量筒空筒状态，确认路径净空、现场有人值守急停后，才可在预览命令末尾添加 `--execute`。抓放与粗调使用免确认模式。倾倒入口仍要求空瓶或封盖测试条件及 `MOVE` 确认。
+串行和共享视觉总控默认只通过手机读取液量。[手机倒偏检测与微调](docs/live-controller.md#手机倒偏检测与微调)默认关闭，只有显式传入 `--detect-spill` 才会启用。
+
+执行前检查[抓放环境](grab_and_move/README.md#python-环境) `.venv`，串行自动倾倒默认还需要 `exp/.venv`。导出 `OPENAI_MODEL` 和 `OPENAI_API_KEY`。核对机器人、读数地址、瓶位与量筒空筒状态，确认路径净空、现场有人值守急停后，才可在预览命令末尾添加 `--execute`。抓放与粗调使用免确认模式。倾倒入口仍要求空瓶或封盖测试条件及 `MOVE` 确认。
 
 粗调按瓶身相对竖直方向的 **70°** 预测瓶口位置。五步脚本和共享会话的 `pouring.site_pour` 复用[同一份倾倒参数](pouring/round_trip.args)，从粗调结束时的 J6 关节角出发，试流相对转角从 20° 开始，每次加 1°，试流上限为 100 次。试流、J6 角度补偿和正式倾倒合计最多 100 次。每次保持 0.5 秒、返回后静置 2 秒，量筒读数比初始值增加至少 0.5 mL 才判定起流。共享会话按本次持瓶几何核对 J6 路径，允许在净空和关节限位内继续转到策略上限 55°，默认与五步脚本一样不单独检查停流。仅凭量筒读数无法确认停流或区分未出液与液体落在筒外。共享会话可通过 [`flow_url`](docs/live-controller.md) 启用返程前的相机停流复核。倾倒结果写入 `pouring/data/pour-result.json`，下一次写入会覆盖该文件。
 

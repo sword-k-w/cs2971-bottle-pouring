@@ -1225,8 +1225,13 @@ class SessionTests(TestCase):
              patch("x2robot.sdk.LeftArmControllerStub", return_value=self.http):
             client.return_value.__enter__.return_value = self.api
             system.return_value.get_model_type.return_value.model_type = 2
+            handoff = self.root / "approach.json"
             main(["--reference", str(self.root), "--server", "offline", "--approach-only", "--execute",
-                  "--confirmation-mode", "free"])
+                  "--confirmation-mode", "free", "--approach-output", str(handoff)])
+            record = json.loads(handoff.read_text())
+            self.assertEqual(record["side"], "left")
+            np.testing.assert_allclose(record["joints_deg"], np.rad2deg(self.http.q))
+            np.testing.assert_allclose(record["rim_m"], rim)
             ask.assert_not_called()
             tilt.assert_not_called()
         self.assertEqual(stages, ["grip", "approach", "approach", "approach"])

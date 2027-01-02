@@ -11,7 +11,7 @@ from .console_feedback import finite_number
 from .pick_gpt import EndPose, ImageSet, VIEWS, _image, _request, gpt_pose_planner
 from .pick_motion import pose_error
 from .prepare_pour import mirror_joints
-from .pivot import GAP_MARGIN_M, PLAN_LIMITS, LIP_HEIGHT_M, PLANE_TOL_M, Bottle, check, vector
+from .pivot import GAP_MARGIN_M, PLAN_LIMITS, LIP_HEIGHT_M, PLANE_TOL_M, SPILL_LIMITS, Bottle, check, vector
 
 
 def reference_directory(root, side):
@@ -148,7 +148,7 @@ COMMON = """你负责{label}臂持瓶倾倒。先看当前四图，再看示教�
 bottle.upper_sections_m 描述沿瓶轴从瓶口向瓶底连续排列的同轴圆柱，每项为终止深度和该段最大外半径，单位米。
 其余部分按 body_radius_m 检查，空数组表示全瓶按最大半径检查。
 需要 rim_m 时返回当前量筒口中心，pivot_m 为当前瓶口圆周最低点，均非期望目标。
-不要仅凭瓶口位置或瓶轴方向的估计与预测存在差异判定滑移。若画面显示夹持不稳、遮挡、已出液、存在碰撞风险或无法可靠推断，返回 stop，向量填零。
+不要仅凭瓶口位置或瓶轴方向的估计与预测存在差异判定滑移。若画面显示夹持不稳、遮挡、{flow_warning}、存在碰撞风险或无法可靠推断，返回 stop，向量填零。
 原样返回 capture_seq 和 frame。"""
 GRIP = """
 仅观测这次{label}爪的持瓶关系，不规划移动。瓶口中心和瓶轴均能可靠辨认时返回 observed。"""
@@ -181,6 +181,13 @@ start_j6_deg 和 end_j6_deg 为对应的起止关节角。pour_lip_m 是预计�
 预测随抓取与姿态变化，problem 仅基于上一帧筒口，空值不表示验收通过。若净空不足，优先抬高或拉开距离。
 只在预计出液点位于筒口中心上方、满足 j6_tolerance，且确认手指、夹爪和瓶身沿途可避开量筒和尖嘴时，
 原样返回当前位姿及 j6_ready。否则返回 move 或 stop。本阶段不执行后续 J6 倾倒。"""
+SPILL_ADJUST = MOVE + """
+上一次 J6 倾倒已回到起点，但读数手机显示量筒外有新增水迹。最后两张是手机前后图，spill 是检测结果。
+结合当前机器人四图、标定、筒口和 j6_preview 预测的出液位置，复核偏移方向。手机未标定，不能将画面左右
+直接当成机器人坐标，也不能根据水洼位置猜测落点。无法可靠判断方向、仍在滴液、夹持不稳或无安全修正空间则 stop。
+若尚未执行微调，返回 move，仅沿水平面小幅平移持瓶臂一次，保持当前 Z 和 RPY 完全不变，不增倾。
+必须留出瓶身、夹爪和尖嘴的净空，预测出液点仍须满足 j6_tolerance。不能改报筒口来通过验收。
+若已有 last_move，则仅复核微调后的位置和净空，确认可以继续单转 J6 才原样返回当前位姿和 j6_ready，否则 stop。"""
 APPROACH = MOVE + """
 第一步，结合头部和{observer}腕画面判断瓶口是否已到达量筒口附近，且夹爪有足够净空进行小步精调。满足时返回 near。
 仍需接近时，小倾角下夹爪容易碰到量筒。建议在留有侧向间距时，保持或抬高瓶口最低点，
@@ -213,7 +220,8 @@ class PivotPlanner:
         self.cal = {k: cal[k] for k in ("id", "neutral_origin_m", "tcp_offset_m", "cameras")}
         self.reference_images = {k: _image(reference.view.images.frames[k]) for k in VIEWS}
 
-    def plan(self, view, *, stage, bottle=None, previous_rim=None, rejections=(), last_move=None, j6_preview=None):
+    def plan(self, view, *, stage, bottle=None, previous_rim=None, rejections=(), last_move=None, j6_preview=None,
+             spill=None):
         seq = view.images.capture_seq
         check(view.side == self.ref.view.side, "持瓶臂与示教参考不匹配")
         frame = view.pose.frame
@@ -267,6 +275,11 @@ class PivotPlanner:
             elif previous_rim is not None:
                 data["previous_rim_minus_lip_m"] = (previous_rim-lip).tolist()
             data["limits"] = asdict(PLAN_LIMITS[stage])
+            if spill is not None:
+                check(j6_preview is not None, "倒偏微调缺少 J6 预测")
+                prompt = SPILL_ADJUST
+                data["limits"] = asdict(SPILL_LIMITS)
+                data["spill"] = dict(evidence=spill.evidence, phone_side=spill.side, j6_delta_deg=spill.angle_deg)
             if last_move is not None:
                 data["last_move"] = last_move
                 if last_move.get("clearance_error"):
@@ -276,7 +289,8 @@ class PivotPlanner:
                 prompt += REPLAN
             fields.update(position_m=_array(3), rpy_deg=_array(3))
         label, observer, other = ("左", "右", "right") if view.side == "left" else ("右", "左", "left")
-        prompt = (COMMON + prompt).format(side=view.side, other=other, label=label, observer=observer)
+        prompt = (COMMON + prompt).format(side=view.side, other=other, label=label, observer=observer,
+                                          flow_warning="已出液" if spill is None else "仍在出液")
         if self.ref.mirrored:
             prompt += "\n参考图为左臂持瓶的原始示教，未翻转。reference 位姿和先验已镜像到右臂，仅依据当前四图核实。"
         elif view.side == "right":
@@ -289,6 +303,8 @@ class PivotPlanner:
             check(now.frame_id == ref.frame_id and now.shape == ref.shape, f"{name} 与参考相机不匹配")
             content.append(dict(type="text", text=f"参考 {name} · {label} · {ref.frame_id}"))
             content.append(dict(type="image_url", image_url=dict(url=self.reference_images[name], detail="high")))
+        if spill is not None:
+            content.extend(spill.images())
         reply = self.gpt._reply(req)
         check(type(reply["capture_seq"]) is int and reply["capture_seq"] == seq and
               reply["frame"] == frame and reply["action"] in actions

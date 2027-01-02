@@ -5,15 +5,18 @@ from threading import Lock
 from time import monotonic, sleep
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.spatial.transform import Slerp, Rotation
 
 from robot.errors import RobotError
+from robot.j6_limits import within_j6_return
 from .console_feedback import finite_number
 from .pick import PosePlanRejected
 from .pick_gpt import EndPose, RejectedPlan
 from .pick_motion import pose_error
 from .pivot import (ALIGNMENT_LIMITS, J6_POUR_TILT_DEG, J6_SAMPLE_DEG, MAX_REPLANS_PER_STAGE, PLAN_LIMITS,
-                    ArmModel, Bottle, BottleClearanceError, GripFit, J6Preview, Pivot, check, make_pose, plan_tilt,
+                    MOUTH_TOL_M, SPILL_LIMITS, ArmModel, Bottle, BottleClearanceError, GripFit, J6Preview, Pivot,
+                    check, j6_tilt, make_pose, plan_tilt,
                     preview_j6, rotation, validate_motion, vector)
 
 
@@ -165,6 +168,18 @@ class ApproachResult:
     bottle: Bottle  # Final fit used to compute this preview, in the gripper frame.
     sweep: J6Sweep | None = None
 
+    def tilt_at_delta(self, delta_deg: float) -> float:
+        direction = 1 if self.preview.end_j6_deg > self.joints_deg[5] else -1
+        return j6_tilt(rotation(self.pose), self.bottle.axis_local, direction * delta_deg)
+
+    def delta_for_tilt(self, goal_deg: float, limit_deg: float) -> float:
+        """Solve for a relative J6 target on the verified increasing arc."""
+        check(self.sweep is not None, "missing_j6_sweep")
+        upper = min(abs(self.sweep.end_j6_deg - self.joints_deg[5]), limit_deg)
+        maximum = self.tilt_at_delta(upper)
+        check(self.tilt_at_delta(0.) < goal_deg <= maximum + 1e-9, "spill_retry_outside_j6_sweep")
+        return upper if goal_deg >= maximum else brentq(lambda d: self.tilt_at_delta(d) - goal_deg, 0., upper)
+
     def with_j6_sweep(self, model: ArmModel, max_delta_deg: float) -> "ApproachResult":
         """Retain the onset prediction. Check only the remaining path for this hold."""
         check(self.preview.problem is None, "J6 粗调预览未通过")
@@ -196,6 +211,50 @@ class ApproachResult:
                 return replace(self, sweep=J6Sweep(end, f"J6 转动 {delta:g}° 时{exc}"))
             end, previous = target, tilt
         return replace(self, sweep=J6Sweep(end))
+
+
+def refine_spill(driver, planner, model, previous: ApproachResult, spill) -> ApproachResult:
+    """One horizontal correction at the returned wrist, then an independent fresh-frame check."""
+    bottle, rim = previous.bottle, vector(previous.rim_m)
+    last_move = None
+    for seq in (1, 2):
+        view = driver.capture(seq)
+        joints = vector(view.active_joints, 6)
+        if last_move is None:
+            drift = joints - previous.joints_deg
+            check(max(abs(drift[:5])) <= .5 and within_j6_return(drift[5]), "倒偏微调前偏离 J6 起点")
+        else:
+            check_pose(view.pose, actual, model.tcp, .001, .3, reason="微调后位姿变化")
+        q = np.deg2rad(joints)
+        check_pose(model.fk(q), view.pose, model.tcp)
+        mouth, axis = bottle.geometry(view.pose, model.tcp)
+        bottle.check_gap(mouth, axis, rim)
+        preview = preview_j6(model, bottle, view.active_joints, rim)
+        reply = planner.plan(view, stage="approach", bottle=bottle, previous_rim=rim, j6_preview=preview,
+                             spill=spill, last_move=last_move)
+        driver.recheck()
+        # Do not let the model move the cylinder or change the grasp to clear the preview.
+        check(dist(reply["rim_m"], rim) <= bottle.center_tol_m, "倒偏复核量筒位置变化")
+        observed_axis = vector(reply["axis"])
+        check(dist(reply["mouth_m"], mouth) <= MOUTH_TOL_M and abs(np.linalg.norm(observed_axis)-1) < .01
+              and axis @ observed_axis / np.linalg.norm(observed_axis) >= np.cos(radians(3)),
+              "倒偏复核持瓶关系变化")
+        target = EndPose(reply["frame"], tuple(reply["position_m"]), tuple(reply["rpy_deg"]))
+        if last_move is not None:
+            check(reply["action"] == "j6_ready" and not preview.problem,
+                  f"倒偏微调后未通过 J6 复核，{preview.problem or reply['action']}")
+            check_pose(view.pose, target, model.tcp, .001, .2)
+            return ApproachResult(view.pose, bottle.angle(view.pose), 1, preview, previous.rim_m,
+                                  tuple(view.active_joints), bottle)
+        check(reply["action"] == "move", "检测到倒偏但未给出微调动作")
+        check(abs(target.position_m[2] - view.pose.position_m[2]) <= 1e-6, "倒偏微调只允许水平移动")
+        check_move(model, bottle, view, target, rim, SPILL_LIMITS, approach_only=True)
+        predicted = preview_j6(model, bottle, np.rad2deg(model.solve(target, q)).tolist(), rim)
+        check(not predicted.problem, f"倒偏微调目标未通过 J6 复核，{predicted.problem}")
+        actual, measured = driver.move(target)
+        step = check_adjustment(model, bottle, view.pose, target, actual, measured, rim, "spill")
+        check(step.end_tilt_deg < J6_POUR_TILT_DEG, "倒偏微调实测倾角超限")
+        last_move = dict(start=asdict(view.pose), target=asdict(target), actual=asdict(actual))
 
 
 def align(driver, planner, model, *, approach_only=False) -> Pivot | ApproachResult:

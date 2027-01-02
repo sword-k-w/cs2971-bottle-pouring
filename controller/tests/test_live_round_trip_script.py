@@ -82,6 +82,9 @@ class LiveRoundTripScriptTests(TestCase):
         for cmd in (commands[0], commands[2], commands[4]):
             self.assertEqual(cmd[cmd.index("--color") + 1], "green")
         pour = commands[2]
+        self.assertNotIn("--approach-output", result.stdout)
+        self.assertNotIn("--spill-approach", result.stdout)
+        self.assertEqual(pour[0], str(self.root.resolve() / "exp/.venv/bin/python"))
         self.assertEqual(pour[pour.index("--target-ml") + 1], "40")
         self.assertEqual(pour[pour.index("--volume-url") + 1], "http://volume.local:8444/read")
         self.assertEqual(pour[pour.index("--onset-mode") + 1], "volume")
@@ -90,6 +93,18 @@ class LiveRoundTripScriptTests(TestCase):
         self.assertEqual(pour[pour.index("--direction") + 1], "-1")
         self.assertEqual(commands[0][commands[0].index("--position") + 1], "right_far")
         self.assertEqual(commands[4][commands[4].index("--position") + 1], "right_far")
+
+    def test_spill_handoff_requires_explicit_opt_in(self):
+        args = ("--position", "right_far", "--target-ml", "40", "--detect-spill")
+        preview = self.run_controller(*args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        commands = [shlex.split(line) for line in preview.stdout.splitlines() if " -m " in line]
+        pivot, pour = commands[1:3]
+        self.assertEqual(pivot[pivot.index("--approach-output") + 1], pour[pour.index("--spill-approach") + 1])
+        self.assertEqual(pivot[0], pour[0])
+        for manual in ("--manual-volume", "--manual-pour"):
+            self.assertEqual(self.run_controller(*args, manual).returncode, 2)
+            self.assertEqual(self.run_script("--detect-spill", manual, POSITION="right_far").returncode, 2)
 
     def test_invalid_inputs_fail_before_device_access(self):
         for env in ({}, {"POSITION": "unknown"}, {"POSITION": "left_far", "COLOR": "purple"}):
@@ -107,6 +122,8 @@ class LiveRoundTripScriptTests(TestCase):
         self.assertEqual(len(commands), 5)
         self.assertIn("pouring.live_cli", commands[2])
         self.assertIn("--manual-volume", commands[2])
+        self.assertNotIn("--spill-approach", preview.stdout)
+        self.assertNotIn("--approach-output", preview.stdout)
         self.assertEqual(commands[2][commands[2].index("--onset-mode") + 1], "volume")
         self.assertNotIn("volume-url", preview.stdout)
         self.assertNotIn("phone", preview.stdout)

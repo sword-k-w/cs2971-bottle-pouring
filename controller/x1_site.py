@@ -21,6 +21,7 @@ from pouring.flow_alignment import (
 )
 from pouring.integration import AdaptivePourConfig, VolumeAngleSearchConfig
 from pouring.source_level import FixedStartAnglePlanner
+from pouring.spill import SpillMonitor
 from pouring_api import J6Controller
 from robot.interfaces import ArmRobot
 
@@ -83,6 +84,7 @@ def check_preparation(vision: Vision, color: Color, progress: Progress) -> str:
 
 def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
                           build_pulses: Callable[[Task], Pulses], *,
+                          capture: Callable[[], bytes] | None = None,
                           scenario: Scenario = "experiment", expected_position: str | None = None,
                           manual_pour: bool = False,
                           resume: DriveResume | None = None,
@@ -124,9 +126,9 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
     client_factory = import_module("openai").OpenAI
 
     def with_client(method, *, timeout=35.):
-        def run(devices, arg):
+        def run(devices, arg, **kwargs):
             with client_factory(timeout=timeout, max_retries=0) as client:
-                return method(replace(vision, client=client), devices, arg)
+                return method(replace(vision, client=client), devices, arg, **kwargs)
         return run
 
     from .adapters.live_trip import VisualTravel
@@ -167,7 +169,18 @@ def build_visual_bindings(config: LiveConfig, task: Task, progress: Progress,
     reference = J6Reference()
 
     def make_pour(settings: AdaptivePourConfig, report: Progress) -> ApproachPour:
-        return replace(plan.make_pour(settings, report, setup=setup), reference=reference)
+        pour = replace(plan.make_pour(settings, report, setup=setup), reference=reference)
+        if capture and plan.relative_j6:
+            def adjust(cycle, spill):
+                cycle.correct_spill(spill)
+
+            def approach(cycle):
+                # A read interruption can require a fresh alignment before the next pulse.
+                cycle.bind()
+                return reference.approach
+
+            pour.policy.spill = SpillMonitor.phone(capture, model, adjust, report, approach)
+        return pour
 
     hooks = LiveBindings.round_trip(pinch_pose=pinch_pose, ik=_no_cartesian_trajectory,
                                     trip=trip, hold_factory=partial(PausedHold, reference=reference),
