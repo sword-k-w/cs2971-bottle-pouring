@@ -438,15 +438,50 @@ class LiveCompareTests(TestCase):
         self.assertGreater(tail[2][0], 0)
         self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
 
-    def test_map_gap_while_driving_still_aborts_before_next_command(self):
+    def test_driving_gap_stops_and_rechecks_before_continuing(self):
+        r = self.rig
+        r.p = live.load_standard_route("return_home").start
+        pose = r.pose
+        at_gap = []
+
+        def delayed():
+            # Map time catches up while the 100 ms command cycle stays on schedule.
+            frame = pose()
+            if sum(v > 0 for v, w in r.commands) < 12:
+                sec, ns = divmod(round(r.now*1e9) - 159_676_357, 10**9)
+                frame["header"]["stamp"].update(sec=sec, nanosec=ns)
+            elif not at_gap:
+                at_gap.append(len(r.commands))
+            return frame
+
+        with patch.object(r, "pose", delayed):
+            self.assertEqual(self.cli("--execute-empty", "--backend", "sdk", "--trial", "return_home"),
+                             0, self.errors.getvalue())
+        log, = self.logs()
+        error, = log["feedback_errors"]
+        event, = log["recoveries"]
+        self.assertAlmostEqual(error["map_gap_ms"], 259.676357)
+        self.assertNotIn(error["stamp_ns"], [s["stamp_ns"] for s in log["samples"]])
+        self.assertTrue(event["verified"])
+        self.assertEqual(event["stage"], 2)
+        self.assertEqual(r.commands[at_gap[0]], (0., 0.))
+        self.assertGreater(r.commands[at_gap[0]+1][0], 0)
+        self.assertEqual([s["stage"] for s in log["stages"]], [1, 2, 3, 4, 5])
+
+    def test_gap_never_masks_jump_or_reversed_time(self):
         stage = live.load_standard_route("to_tray_2").stages[3]
-        base, guard, recover = Mock(), Mock(), Mock()
-        guard.health.side_effect = [False, True]
-        base.get_map_pose.side_effect = [NS(**vars(stage.start), stamp_ns=ns) for ns in (0, 251_000_000)]
-        with self.assertRaisesRegex(RobotError, "地图位姿跳变或断帧"):
-            run_stage(base, guard, None, 4, stage, standard_route=True, recover=recover)
-        base.set_base_velocity.assert_called_once()
-        recover.assert_not_called()
+        for ns, dx, yaw in [(0, 0, 0), (-1, 0, 0), (251_000_000, .06, 0), (2_000_000_000, 0, .12)]:
+            with self.subTest(ns=ns):
+                base, guard, recover = Mock(), Mock(), Mock()
+                guard.health.side_effect = [False, True]
+                p = stage.start
+                base.get_map_pose.side_effect = [
+                    NS(**vars(p), stamp_ns=0),
+                    NS(x_m=p.x_m+dx, y_m=p.y_m, yaw_rad=p.yaw_rad+yaw, stamp_ns=ns)]
+                with self.assertRaisesRegex(RobotError, "跳变|未递增"):
+                    run_stage(base, guard, None, 4, stage, standard_route=True, recover=recover)
+                base.set_base_velocity.assert_called_once()
+                recover.assert_not_called()
 
     def test_separate_sdk_outages_reset_after_verified_motion(self):
         r = self.rig
@@ -467,13 +502,43 @@ class LiveCompareTests(TestCase):
         self.assertEqual([e["attempts"][0]["attempt"] for e in events], [1]*4)
         self.assertTrue(all(e["verified"] for e in events))
 
+    def test_last_read_retry_can_recover_before_six_seconds(self):
+        failures = 19
+
+        def unavailable(r, n):
+            nonlocal failures
+            if failures:
+                failures -= 1
+                raise TransientReadError("HTTP 502")
+
+        rc, log, tail = self.run_interruption(unavailable)
+        self.assertEqual(rc, 0, self.errors.getvalue())
+        event, = log["recoveries"]
+        self.assertEqual([a["attempt"] for a in event["attempts"]], list(range(1, 21)))
+        self.assertTrue(event["verified"])
+        self.assertLess(event["pause_s"], 6.)
+        self.assertTrue(any(v or w for v, w in tail))
+
+    def test_slow_status_reads_exhaust_time_before_twenty_retries(self):
+        def unavailable(r, n):
+            r.sleep(.55)
+            raise TransientReadError("HTTP 502")
+
+        rc, log, tail = self.run_interruption(unavailable)
+        self.assertEqual(rc, 1)
+        event, = log["recoveries"]
+        self.assertTrue(3 < len(event["attempts"]) < 20)
+        self.assertTrue(all(a["elapsed_s"] < 6. for a in event["attempts"]))
+        self.assertFalse(event["verified"])
+        self.assertFalse(any(v or w for v, w in tail))
+
     def test_persistent_status_outage_never_restarts(self):
         def unavailable(r, n):
             raise TransientReadError("HTTP 502")
 
         rc, log, tail = self.run_interruption(unavailable)
         self.assertEqual(rc, 1)
-        self.assertEqual(len(log["recoveries"][0]["attempts"]), 3)
+        self.assertEqual(len(log["recoveries"][0]["attempts"]), 20)
         self.assertFalse(any(v or w for v, w in tail))
 
     def test_stale_map_after_502_never_restarts(self):

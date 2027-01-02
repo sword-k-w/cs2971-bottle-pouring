@@ -148,7 +148,7 @@ class _RouteConsole(_CarryConsole):
 
 
 def _route_record(step, errors):
-    keys = ("start", "ok", "feedback_errors", "recoveries", "map_interruptions",
+    keys = ("start", "ok", "feedback_errors", "recoveries", "resume_waits", "map_interruptions",
             "read_interruptions", "precheck", "request_errors", "trial_error",
             "stopped", "released", "stop_error", "release_error", "recheck_error",
             "arrival_recheck", "stop_probe_ok", "stop_probe_ms")

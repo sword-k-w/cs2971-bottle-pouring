@@ -188,7 +188,74 @@ class TripRecoveryTests(TestCase):
             self.assertEqual(row["map_interruptions"][0]["attempt"], 1)
             self.assertEqual(row["feedback_errors"][0]["source"], "get_map_pose")
 
-    def interrupted_drive(self, returning=False, *, at_goal=False, stage_timeout=False, reacquire=False):
+    def test_driving_gap_does_not_restart_after_grip_loss(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=.533, right=0.)
+        sample = r.map_sample
+        stopped = []
+
+        def delayed():
+            frame = sample()
+            if sum(v > 0 for v, w in r.commands) < 12:
+                sec, ns = divmod(round(r.now*1e9) - 159_676_357, 10**9)
+                frame["header"]["stamp"].update(sec=sec, nanosec=ns)
+            elif not stopped:
+                stopped.append(len(r.commands))
+                self.pick.grips["left"] = 0.
+            return frame
+
+        with patch.object(r, "map_sample", delayed), self.assertRaises(RobotError), self.runtime:
+            self.returning()
+        record = json.loads(self.route_stream.getvalue())
+        self.assertAlmostEqual(record["feedback_errors"][0]["map_gap_ms"], 259.676357)
+        self.assertFalse(record["recoveries"][0]["verified"])
+        self.assertTrue(r.commands[stopped[0]:])
+        self.assertFalse(any(v or w for v, w in r.commands[stopped[0]:]))
+
+    def test_resume_wait_keeps_zero_across_motion_and_jump_until_both_sources_stable(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=.533, right=0.)
+        original, sample = r._request_once, r.map_sample
+        stopped, reads = [], []
+
+        def status(path, body):
+            if (not stopped and r.mode == 2 and r.commands and r.commands[-1][0] > 0
+                    and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"):
+                stopped.append(len(r.commands))
+                raise ConsoleReadError("rpc", 502, "read_pending")
+            result = original(path, body)
+            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
+                    and any("控制权及模式复核通过" in e for e in self.events) and len(reads) < 100):
+                reads.append(len(r.commands))
+                if len(reads) < 65:
+                    state = json.loads(result["json"])
+                    state["motion"]["is_moving"] = True
+                    result["json"] = json.dumps(state)
+            if path == "rpc" and body["key"] == "ChassisController/GetOdometry" and len(reads) == 82:
+                result["pose"]["pose"]["position"]["x"] += .03
+            return result
+
+        def jumped():
+            frame = sample()
+            if 65 <= len(reads) < 80:
+                frame["pose"]["position"]["x"] += .1
+            return frame
+
+        with patch.object(r, "_request_once", status), patch.object(r, "map_sample", jumped), self.runtime:
+            self.returning()
+            self.runtime.finish()
+        record = json.loads(self.route_stream.getvalue())
+        event, = record["resume_waits"]
+        self.assertTrue(event["verified"] and record["ok"])
+        self.assertGreater(event["pause_s"], 8.)
+        self.assertEqual(r.commands[stopped[0]], (0., 0.))
+        self.assertEqual(reads[:87], [stopped[0]+1]*87)
+        self.assertTrue(any(v or w for v, w in r.commands[stopped[0]+1:]))
+
+    def interrupted_drive(self, returning=False, *, at_goal=False, stage_timeout=False, reacquire=False,
+                          legacy_gap=False):
         self.task = Task("red", 40.)
         self.config = replace(LiveConfig.load(EXAMPLE), server=self.travel.server, site_module="pouring.site_pour")
         self.path = Path(self.enterContext(TemporaryDirectory())) / "live.jsonl"
@@ -223,6 +290,19 @@ class TripRecoveryTests(TestCase):
 
             fault = patch.object(self.connection, "acquire_route", fail_claim)
             expected = "console_control_acquire_failed"
+        elif legacy_gap:
+            from grab_and_move import route_execution
+
+            command = route_execution.stage_command
+            expected = "地图位姿跳变或断帧"
+
+            def reject_before_command(stage, pose, progress):
+                # The old loop logged the observed pose before the continuity check.
+                if stage.kind == "DRIVE" and progress is not None and progress > .045:
+                    raise RobotError(expected)
+                return command(stage, pose, progress)
+
+            fault = patch.object(route_execution, "stage_command", reject_before_command)
         elif stage_timeout:
             from grab_and_move import route_execution
 
@@ -244,6 +324,9 @@ class TripRecoveryTests(TestCase):
             self.returning() if returning else self.outbound()
         r.drop_map = None
         row = json.loads(self.route_stream.getvalue())
+        if legacy_gap:
+            sent, rejected = row["drive"]["samples"][-2:]
+            rejected["stamp_ns"] = sent["stamp_ns"] + 259_676_357
         meta = dict(mode="live", run_id=row["run_id"], task=asdict(self.task), scenario="test",
                     manual_pour=False, volume_source="operator")
         start = dict(meta, kind="start", server=self.config.server, console_port=self.config.console_port,
@@ -707,8 +790,10 @@ class TripRecoveryTests(TestCase):
             self.outbound()
         self.assertEqual(self.rig.commands, commands)
 
-    def resume_drive(self, returning, *, interrupt_again=False, stage_timeout=False, reacquire=False):
-        resume = self.interrupted_drive(returning, stage_timeout=stage_timeout, reacquire=reacquire)
+    def resume_drive(self, returning, *, interrupt_again=False, stage_timeout=False, reacquire=False,
+                     legacy_gap=False):
+        resume = self.interrupted_drive(returning, stage_timeout=stage_timeout, reacquire=reacquire,
+                                        legacy_gap=legacy_gap)
         self.assertEqual(resume.reacquire_failed, reacquire)
         self.assertEqual(resume.checkpoint.stage, 4 if stage_timeout else 2)
         self.assertEqual(bool(resume.pour), returning)
@@ -843,6 +928,63 @@ class TripRecoveryTests(TestCase):
 
     def test_legacy_timeout_on_return_preserves_pour_and_finishes_route(self):
         self.resume_drive(True, stage_timeout=True)
+
+    def test_legacy_map_gap_return_resumes_from_last_ack_and_finishes_route(self):
+        self.resume_drive(True, legacy_gap=True)
+
+    def test_legacy_moving_requires_matching_stop_and_uncommanded_frame(self):
+        from grab_and_move.routes import BaseGoal
+        from grab_and_move.route_execution import stage_command
+        from grab_and_move.test.route_recovery import resume_position
+
+        self.interrupted_drive(True, legacy_gap=True)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        sent, rejected = drive["samples"][-2:]
+        route = load_standard_route("return_home")
+        stopped = BaseGoal(*rejected["pose"])
+        _, progress = stage_command(route.stages[1], stopped, None)
+        event = dict(verified=True, stage=2, t=sent["t"]+.15, pause_s=1.,
+                     pose=sent["pose"], progress_m=sent["progress_m"],
+                     stopped_pose=rejected["pose"], projected_progress_m=progress)
+        drive["recoveries"] = [event]
+        rejected.update(moving=True, t=sent["t"]+1.3, stamp_ns=sent["stamp_ns"]+1_300_000_000)
+        end["error"] = "恢复前底盘未停稳"
+        row["trial_error"] = drive["trial_error"] = "RobotError " + end["error"]
+        resume = self.load_interruption()
+        self.assertEqual(resume.checkpoint.stop_anchor, stopped)
+        self.assertEqual(resume.checkpoint.progress_m, progress)
+        resume_position(route, resume.checkpoint, [rejected]*3)
+        shifted = [stopped.x_m-.04, stopped.y_m, stopped.yaw_rad]
+        with self.assertRaisesRegex(RobotError, "跳变"):
+            resume_position(route, resume.checkpoint, [rejected, dict(pose=shifted), rejected])
+        for target, change in [
+            (rejected, dict(moving=False)), (rejected, dict(write_ms=5.)), (rejected, dict(pose=shifted)),
+            (event, dict(verified=False)), (event, dict(stage=1)), (event, dict(pause_s=2.)),
+            (sent, dict(write_ms=None)), (drive, dict(released=False)), (row, dict(stopped=False)),
+        ]:
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises((ValueError, RobotError)):
+                self.load_interruption()
+
+    def test_legacy_map_gap_needs_uncommanded_final_frame_and_safe_delta(self):
+        resume = self.interrupted_drive(True, legacy_gap=True)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        sent, rejected = drive["samples"][-2:]
+        self.assertEqual(resume.checkpoint.progress_m, sent["progress_m"])
+        self.assertEqual(resume.pour, PourResult(True, 40., 38., 3))
+        x, y, yaw = sent["pose"]
+        for mapping, changes in [
+            (rejected, dict(stamp_ns=sent["stamp_ns"]+250_000_000)),
+            (rejected, dict(stamp_ns=sent["stamp_ns"]-1)),
+            (rejected, dict(pose=[x+.06, y, yaw])), (rejected, dict(pose=[x, y, yaw+.12])),
+            (rejected, dict(write_ms=None)), (rejected, dict(v=.05)), (rejected, dict(stage=3)),
+            (sent, dict(write_ms=None)), (sent, dict(write_ms=250)), (sent, dict(v=0., w=0.)),
+            (drive, dict(stopped=False)), (drive, dict(released=False)), (drive, dict(trial_error=None)),
+            (row, dict(trial_error="RobotError 其他故障")), (end, dict(route_stopped=False)),
+        ]:
+            with self.subTest(changes=changes), patch.dict(mapping, changes), self.assertRaises((ValueError, RobotError)):
+                self.load_interruption()
 
     def test_legacy_timeout_requires_acknowledged_motion_and_verified_stop(self):
         resume = self.interrupted_drive(stage_timeout=True)
@@ -995,6 +1137,19 @@ class TripRecoveryTests(TestCase):
         self.assertEqual(r.restarts, [len(r.commands)])
         self.assertEqual(r.commands[-1], (0., 0.))
         self.assertNotIn("finish_move", self.events)
+
+    def test_map_loss_after_extended_read_retries_needs_matching_count(self):
+        resume = self.interrupted_drive(True)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        last = drive["samples"][-1]
+        drive["recoveries"] = [dict(stage=last["stage"], pose=last["pose"], verified=False,
+                                    attempts=[dict(attempt=i) for i in range(1, 6)])]
+        end["error"] = "定位连续 5 次恢复失败，保持停车。GetPoseStream 超时"
+        self.assertEqual(self.load_interruption(), resume)
+        end["error"] = end["error"].replace("5 次", "6 次")
+        with self.assertRaises(ValueError):
+            self.load_interruption()
 
     def test_recovery_budget_without_progress(self):
         r = self.rig
@@ -1159,7 +1314,7 @@ class TripRecoveryTests(TestCase):
 
         # Simulate lengthy stop checks within each individual recovery deadline.
         with patch.object(r, "_request_once", intermittent), \
-                patch("grab_and_move.test.route_recovery.RETRY_DELAYS", (1.6,)), self.runtime:
+                patch("grab_and_move.test.route_recovery.READ_RETRY_DELAYS", (1.6,)), self.runtime:
             self.outbound()
             self.returning()
             self.runtime.finish()
@@ -1168,6 +1323,34 @@ class TripRecoveryTests(TestCase):
         self.assertEqual(len(failures), 10)
         self.assertTrue(all(r.commands[i] == (0., 0.) for i in failures))
         self.assertEqual([(e["stage"], e["verified"]) for e in outbound["recoveries"]], [(4, True)] * 10)
+
+    def test_twentieth_read_after_zero_can_finish_return(self):
+        r = self.rig
+        r.p = load_standard_route("return_home").start
+        self.pick.grips.update(left=.533, right=0.)
+        original = r._request_once
+        failures = []
+
+        def lost(path, body):
+            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
+                    and r.mode == 2 and r.commands and (failures or r.commands[-1][0] > 0)
+                    and len(failures) < 20):
+                # First failure while driving, followed by 19 failed reads at zero.
+                failures.append(len(r.commands))
+                raise ConsoleReadError("rpc", 502, "read_pending")
+            return original(path, body)
+
+        with patch.object(r, "_request_once", lost), self.runtime:
+            self.returning()
+            self.runtime.finish()
+        row = json.loads(self.route_stream.getvalue())
+        event, = row["recoveries"]
+        self.assertTrue(row["ok"] and event["verified"])
+        self.assertEqual(event["attempts"][-1]["attempt"], 20)
+        self.assertLess(event["pause_s"], 6.)
+        self.assertEqual(r.commands[failures[0]], (0., 0.))
+        self.assertEqual(failures[1:], [failures[0]+1]*19)
+        self.assertFalse(r.restarts)
 
     def test_four_rapid_interruptions_log_each_stop_and_resume(self):
         r = self.rig

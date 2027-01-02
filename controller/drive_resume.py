@@ -15,8 +15,8 @@ from grab_and_move.route_execution import Checkpoint, verify_still
 from grab_and_move.test import live_compare, live_pivot, live_trip
 from grab_and_move.test.live_round_trip import JOINT_TOL_DEG
 from grab_and_move.test.pick_console import PickHTTP, opening
-from grab_and_move.test.route_recovery import (REACQUIRE_FAILED, remaining_motion, resume_position,
-                                               shared_drive_checkpoint)
+from grab_and_move.test.route_recovery import (LEGACY_MAP_ERROR, LEGACY_RESUME_MOVING, REACQUIRE_FAILED,
+                                               remaining_motion, resume_position, shared_drive_checkpoint)
 from robot.errors import MapStreamUnavailable, RobotError
 
 from .adapters.bottle_transfer import validate_pick
@@ -310,10 +310,10 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
             raise ValueError("缺少行驶断点，不能从旧摘要推断运动应答")
         if reacquire_failed:
             _check_reacquire_result(row, end)
-        if end["error"] == "阶段超时" and (
+        if end["error"] in ("阶段超时", LEGACY_MAP_ERROR, LEGACY_RESUME_MOVING) and (
                 row.get("trial_error") != row["drive"].get("trial_error")
                 or row.get("stop_error") or row.get("release_error") or row.get("recheck_error")):
-            raise ValueError("阶段超时的路线摘要与行驶或停车记录不符")
+            raise ValueError(f"{end['error']}的路线摘要与行驶或停车记录不符")
         held, seen_contact = _read_held(row, end, task, position, previous)
         prior = previous if previous and previous.route == route else None
         checkpoint, arrived = shared_drive_checkpoint(
