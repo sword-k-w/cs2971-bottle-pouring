@@ -212,7 +212,7 @@ class VisualTravel:
                 trip.check_pose(console, held=held.arm, height=cal["lift_m"] if outbound else None)
                 if not outbound:
                     progress("回程前检查地图起点")
-                    trip.check_start(console, self.server, load_standard_route(route).start,
+                    trip.check_start(console, self.server, load_standard_route(route, arm=held.arm).start,
                                      auto_localize=True)
 
         errors = []
@@ -247,8 +247,8 @@ class VisualTravel:
                 # The route has already passed final acceptance. Recheck under a
                 # fresh reservation without entering velocity mode or chasing the goal.
                 progress(route)
-                step = dict(trial=route, start=monotonic(), ok=False, arrival_recheck=True,
-                            server=self.server, backend="sdk", map_name=load_standard_route(route).map_name,
+                step = dict(trial=route, arm=held.arm, start=monotonic(), ok=False, arrival_recheck=True,
+                            server=self.server, backend="sdk", map_name=load_standard_route(route, arm=held.arm).map_name,
                             resume_stage=resume.checkpoint.stage, resume_progress_m=resume.checkpoint.progress_m,
                             samples=[], stages=[])
                 log["steps"].append(step)

@@ -49,7 +49,7 @@ def _pick(devices: Robot, color: Color, *, slot: str) -> HeldBottle:
 def _transport(devices: Robot, held: HeldBottle, route: Route, progress: Callable[[str], None]) -> None:
     if devices.mode != "mock":
         raise ValueError("mock_only")
-    path = load_standard_route(route)
+    path = load_standard_route(route, arm=held.arm)
     goals = [stage.goal.relative_to(path.start) for stage in path.stages]
     progress(f"{route} map={path.map_name} stages={len(goals)}")
     result = devices.base.follow_route(

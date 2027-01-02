@@ -572,7 +572,7 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
     guard = Guard(console)
     interruption = None
     recover = None
-    route = load_standard_route(log["trial"]) if log["trial"] in ROUTES else None
+    route = load_standard_route(log["trial"], arm=log.get("arm")) if log["trial"] in ROUTES else None
     if route:
         recover = partial(recover_feedback, console, log, route=route, recovery=recovery,
                           auto_localize=auto_localize)

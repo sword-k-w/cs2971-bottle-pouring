@@ -43,9 +43,9 @@ def establish(**updates):
 
 
 class PivotTests(TestCase):
-    def test_preparation_preserves_holding_xyz_and_observer_joints(self):
+    def test_preparation_matches_holding_pose_and_observer_joints(self):
         cal = calibration(DEFAULT_CAL)
-        for side, observer, roll in (("left", "right", 50.), ("right", "left", -50.)):
+        for side, observer in (("left", "right"), ("right", "left")):
             with self.subTest(side=side):
                 view = Reference.load(reference_directory(DEFAULT_CAL.parent, side), cal).view
                 targets = pour_targets(side)
@@ -53,15 +53,18 @@ class PivotTests(TestCase):
                 measured = view.right_joints_deg if observer == "right" else view.joints_deg
                 self.assertEqual(targets[observer], measured)
                 arm = replace(ARM, side=side, origin=np.array(cal["neutral_origin_m"][side]))
-                # Only the original right holding target came from the visual reference.
-                original = ((-3.9, 125.7, -73.7, -58.8, .2, 22.9) if side == "left"
-                            else view.right_joints_deg)
                 q = np.deg2rad(targets[side])
                 arm.check_joints(q)
                 actual = arm.fk(q)
-                previous = arm.fk(np.deg2rad(original))
-                np.testing.assert_allclose(actual.position_m, previous.position_m, atol=1e-9, rtol=0)
-                np.testing.assert_allclose(actual.rpy_deg, [roll, 0., 0.], atol=1e-9, rtol=0)
+                if side == "left":
+                    xyz = arm.fk(np.deg2rad((-3.9, 125.7, -73.7, -58.8, .2, 22.9))).position_m
+                    rpy = (50., 0., 0.)
+                else:
+                    # Match the recorded gripper_base position, with the requested axis-aligned wrist.
+                    xyz = view.right.position_m
+                    rpy = (-50., 0., 0.)
+                np.testing.assert_allclose(actual.position_m, xyz, atol=1e-9, rtol=0)
+                np.testing.assert_allclose(actual.rpy_deg, rpy, atol=1e-9, rtol=0)
 
     def test_right_visual_reference_and_four_images(self):
         cal = calibration(DEFAULT_CAL)
@@ -80,7 +83,10 @@ class PivotTests(TestCase):
             expected = getattr(ref.view, side)
             np.testing.assert_allclose(actual.position_m, expected.position_m, atol=1e-9)
             np.testing.assert_allclose(actual.rpy_deg, expected.rpy_deg, atol=1e-9)
-        self.assertGreater(ref.bottle.angle(ref.view.pose), 15.)
+        np.testing.assert_allclose(ref.view.right.position_m, (.358730536749, .021909860645, .037514806065))
+        np.testing.assert_allclose(ref.view.right.rpy_deg, (-50.042092744047, 1.391340890219, .953884885742))
+        np.testing.assert_allclose(ref.view.left.position_m, (.301719325607, -.221088791519, .148602529415))
+        self.assertAlmostEqual(ref.bottle.angle(ref.view.pose), 48.79, places=2)
         with patch.object(View, "load", wraps=View.load) as load:
             main(["--arm", "right", "--approach-only"])
             self.assertEqual(load.call_args.args[0], directory)

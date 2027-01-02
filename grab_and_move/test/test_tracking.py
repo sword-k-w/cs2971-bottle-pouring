@@ -1,6 +1,7 @@
 """标准路线校验、纯控制器边界及带执行延迟的双向离线测试。"""
 
 from dataclasses import replace
+from itertools import product
 import json
 from math import cos, degrees, pi, radians, sin
 from pathlib import Path
@@ -81,12 +82,31 @@ class TrackingTests(TestCase):
                 with self.assertRaisesRegex(TrackingError, "越过终点"):
                     track_drive(after, stage, stage.length_m)
 
+    def test_side_specific_docks(self):
+        out, back = (load_standard_route(name, arm="right") for name in ROUTES)
+        self.assertEqual(out.goal, BaseGoal(1.07121081, -1.11048459, 1.63848309))
+        self.assertEqual(out.goal, back.start)
+        self.assertEqual(out.start, back.goal)
+        for route in (out, back):
+            left = load_standard_route(route.name, arm="left")
+            self.assertEqual(left, load_standard_route(route.name))
+            self.assertEqual(route.stages[2], left.stages[2])
+            self.assertEqual(route.start, route.stages[0].start)
+            self.assertEqual(route.goal, route.stages[-1].goal)
+            for a, b in zip(route.stages, route.stages[1:]):
+                self.assertEqual(a.goal, b.start)
+            for drive in route.stages[1::2]:
+                self.assertEqual(drive.start, drive.reference[0])
+                self.assertEqual(drive.goal, drive.reference[-1])
+                self.assertAlmostEqual(drive.length_m, sum(a.distance(b) for a, b in
+                                                          zip(drive.reference, drive.reference[1:])))
+
     def test_full_routes_and_perturbations(self):
-        for name in ROUTES:
-            route = load_standard_route(name)
+        for name, arm in product(ROUTES, ("left", "right")):
+            route = load_standard_route(name, arm=arm)
             for case in CASES:
                 for seed in range(30 if case.noise else 1):
-                    with self.subTest(name=name, case=case.name, seed=seed):
+                    with self.subTest(name=name, arm=arm, case=case.name, seed=seed):
                         trace = simulate(route, case, seed=seed)
                         for i, (cm, deg) in enumerate(errors(route, trace), 1):
                             self.assertLessEqual(cm, SIMULATION_ERROR_LIMIT_CM[i-1])

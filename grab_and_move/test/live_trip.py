@@ -268,7 +268,8 @@ def run(args):
     steps = {"outbound": trip.OUTBOUND, "carry": trip.CARRY, "return": trip.RETURN}[args.direction]
     if args.resume_drive and args.direction == "return":
         steps = trip.RETURN[1:]  # 原日志的准备动作已完成，当前高度及关节仍须复核。
-    route = load_standard_route("return_home" if args.direction == "return" else "to_tray_2")
+    route = load_standard_route("return_home" if args.direction == "return" else "to_tray_2",
+                                arm=None if args.empty else args.arm)
     label = "续跑原侧夹爪持瓶平移" if args.resume_carry else "抓取"
     labels = ([f"{label} {args.color}（ConfirmationFree）"] if outbound else []) + [label for _, label in steps]
     if args.resume_prepared:
@@ -327,6 +328,7 @@ def run(args):
         if not args.empty:
             console.start_carry(detect_arm=args.arm is None)
             held = console.arm
+            route = load_standard_route("return_home", arm=held)
         trip.check_pose(console, held=held, for_drive=args.check)
     if drive_resume:
         precheck = dict(start=monotonic(), samples=[])
