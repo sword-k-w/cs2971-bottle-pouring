@@ -238,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
                 stage = "视觉粗调 (approach)" if resume.approach else f"{resume.route} 阶段 {resume.checkpoint.stage}"
                 print(f"断点 {resume.run_id}  {stage}  "
                       f"{task.color} {args.position}  目标 {task.target_ml:g} mL")
+                if resume.reacquire_failed:
+                    print("重新接管失败，最终停稳和控制权释放未确认。须重新核实现场停稳、控制权空闲、持瓶和地图位姿。")
                 if resume.approach:
                     print("复核 40 cm 倒液准备姿态，跳过抓瓶、去程和摆姿，重新采图粗调、倒液、返程并放瓶。")
                 elif resume.arrived:
@@ -256,8 +258,9 @@ def main(argv: list[str] | None = None) -> int:
                 pose = "仍在倒液准备位、尚未倒液" if resume.approach else "瓶身直立"
                 print(f"请现场核实整机已停稳、故障已排除、未移车、原爪持原瓶、{pose}、原瓶位空闲、"
                       "地图为 tray_map_01、导航关闭、全程净空和急停值守。")
-                print("确认后若连续两轮均未收到有效地图位姿，将临时接管并启动 tray_map_01 定位，"
-                      "释放控制权后重新核对断点和持瓶姿态。")
+                if not resume.reacquire_failed:
+                    print("确认后若连续两轮均未收到有效地图位姿，将临时接管并启动 tray_map_01 定位，"
+                          "释放控制权后重新核对断点和持瓶姿态。")
                 if resume.route == "to_tray_2":
                     print("本次还将按原目标倒液，请确认量筒仍为空。")
                 if input("接管后验证独立停车，随后续跑至放瓶结束。输入 RESUME 确认 > ").strip() != "RESUME":

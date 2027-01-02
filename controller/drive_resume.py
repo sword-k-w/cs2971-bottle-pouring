@@ -7,18 +7,20 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
-from grab_and_move import ConfirmationFree, HeldBottle, load_standard_route
+from grab_and_move import BaseGoal, ConfirmationFree, HeldBottle, load_standard_route
 from grab_and_move.console_feedback import CarryMonitor, finite_number, holding_opening
 from grab_and_move.pick_gpt import BottleDetection
 from grab_and_move.prepare_pour import pour_targets
-from grab_and_move.route_execution import Checkpoint
+from grab_and_move.route_execution import Checkpoint, verify_still
 from grab_and_move.test import live_compare, live_pivot, live_trip
 from grab_and_move.test.live_round_trip import JOINT_TOL_DEG
 from grab_and_move.test.pick_console import PickHTTP, opening
-from grab_and_move.test.route_recovery import remaining_motion, resume_position, shared_drive_checkpoint
+from grab_and_move.test.route_recovery import (REACQUIRE_FAILED, remaining_motion, resume_position,
+                                               shared_drive_checkpoint)
 from robot.errors import MapStreamUnavailable, RobotError
 
 from .adapters.bottle_transfer import validate_pick
+from .diagnostics import stop_request
 from .types import PourResult, Task, volume_status
 
 if TYPE_CHECKING:
@@ -35,6 +37,7 @@ class DriveResume:
     pour: PourResult | None
     arrived: bool = False
     approach: bool = False
+    reacquire_failed: bool = False
 
     def bind(self, session_id):
         return replace(self.held, session_id=session_id)
@@ -77,7 +80,13 @@ class DriveResume:
     def probe_position(self, console, server, log, *, auto_localize=False):
         with live_compare.sdk_transport(console, lambda: None, server=server) as base:
             live_compare.route_probe(console, base, log, auto_localize=auto_localize)
-        return resume_position(load_standard_route(self.route), self.checkpoint, log["samples"])
+        current = resume_position(load_standard_route(self.route), self.checkpoint, log["samples"])
+        if self.reacquire_failed:
+            # This handoff has no final lease/stop acknowledgement. Do not
+            # accept a different point on the same long stage as a restart.
+            for frame in log["samples"]:
+                verify_still(BaseGoal(*frame["pose"]), self.checkpoint.pose)
+        return current
 
     def preview(self, config: "LiveConfig", *, phase: Literal["check", "before_confirm", "confirmed"] = "check"):
         console = live_trip.TripConsole(config.server)
@@ -89,13 +98,14 @@ class DriveResume:
         self.check_pose(console, carry, config.server, verified_warnings=config.verified_warnings)
         log = dict(start=monotonic(), samples=[])
         try:
-            current = self.probe_position(console, config.server, log, auto_localize=phase == "confirmed")
+            auto_localize = phase == "confirmed" and not self.reacquire_failed
+            current = self.probe_position(console, config.server, log, auto_localize=auto_localize)
         except MapStreamUnavailable:
-            if phase != "before_confirm" or any("pose" in row for row in log["samples"]):
+            if self.reacquire_failed or phase != "before_confirm" or any("pose" in row for row in log["samples"]):
                 raise
             print("暂未收到地图位姿，尚未核实断点位置，未申请控制权。")
             return replace(self, seen_contact=carry.seen_contact or console.contact_seen)
-        if log.get("localization_restart"):
+        if self.reacquire_failed or log.get("localization_restart"):
             self.check_pose(console, carry, config.server, verified_warnings=config.verified_warnings)
         if self.approach:
             detail = "倒液准备位复核通过，将重新采图进行视觉粗调"
@@ -232,6 +242,22 @@ def _alignment_resume(rows, samples, previous, task, position):
                        arrived=True, approach=True)
 
 
+def _check_reacquire_result(row, end):
+    """Recognize only a failed POST between a verified retry probe and motion."""
+    stop = end["stop"]
+    drive = row["drive"]
+    if (row.get("kind") != "route_feedback" or stop.get("reason") != "route_failed"
+            or stop.get("scope") != "robot" or stop.get("session_id") != end["session_id"]
+            or stop.get("request_status") != "no_lease" or stop_request(stop) != "no_lease"
+            or not stop.get("request_id")
+            or stop.get("confirmed") is not False
+            or any(row.get(k) or drive.get(k) for k in
+                   ("trial_error", "stop_error", "release_error", "recheck_error", "arrival_recheck"))
+            or any(row.get(k) != drive.get(k) for k in
+                   ("start", "map_interruptions", "read_interruptions", "precheck"))):
+        raise ValueError("无法确认故障发生在停车释放后的重新接管阶段")
+
+
 def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scenario, source) -> DriveResume:
     previous = None
     seen = set()
@@ -256,6 +282,8 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
         if previous and previous.approach and route == "to_tray_2":
             raise ValueError("视觉粗调断点不能回退到持瓶去程")
         stop = end.get("stop") or {}
+        reacquire_failed = end.get("error") == REACQUIRE_FAILED
+        expected_stop_flags = not reacquire_failed
         feedback_failed = stop.get("reason") == "feedback_failed"
         if feedback_failed and (stop.get("session_id") != end.get("session_id")
                                 or stop.get("scope") != "robot" or stop.get("request_status") != "no_lease"):
@@ -263,7 +291,8 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
         if (route not in ("to_tray_2", "return_home") or end["completed"] is not False
                 or end["failed_at"] != ("GRASPING" if route == "to_tray_2" else "RETURNING")
                 or end.get("rejected_hold") or stop.get("reason") not in ("route_failed", "feedback_failed")
-                or end.get("route_stopped") is not True or end.get("route_released") is not True
+                or end.get("route_stopped") is not expected_stop_flags
+                or end.get("route_released") is not expected_stop_flags
                 or not end.get("session_id")):
             raise ValueError("最后一次任务未在已停稳、已释放的持瓶行驶阶段中断")
         expected = [route]
@@ -277,8 +306,10 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
         if ("drive" not in row or row["ok"] is not False or not isinstance(end.get("error"), str)
                 or not isinstance(row["drive"].get("samples"), list)
                 or row.get("sample_count") != len(row["drive"]["samples"])
-                or row.get("stopped") is not True or row.get("released") is not True):
+                or row.get("stopped") is not expected_stop_flags or row.get("released") is not expected_stop_flags):
             raise ValueError("缺少行驶断点，不能从旧摘要推断运动应答")
+        if reacquire_failed:
+            _check_reacquire_result(row, end)
         if end["error"] == "阶段超时" and (
                 row.get("trial_error") != row["drive"].get("trial_error")
                 or row.get("stop_error") or row.get("release_error") or row.get("recheck_error")):
@@ -298,5 +329,6 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
                 raise ValueError("缺少已完成倒液的原始结果")
         elif pour is not None:
             raise ValueError("断点的倒液结果与阶段不符")
-        previous = DriveResume(start["run_id"], route, checkpoint, held, seen_contact, pour, arrived)
+        previous = DriveResume(start["run_id"], route, checkpoint, held, seen_contact, pour, arrived,
+                               reacquire_failed=reacquire_failed)
     return previous

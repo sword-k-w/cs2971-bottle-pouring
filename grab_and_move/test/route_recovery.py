@@ -8,7 +8,7 @@ from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
 from grab_and_move.route_execution import (MAX_GAP, Checkpoint, RecoveryPoseGap, ZeroAckLost, point, stage_command,
-                                            stationary, verify_end, verify_start)
+                                            stationary, verify_end, verify_start, verify_still)
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.test.chassis_console import HeartbeatTimeout
 from grab_and_move.tracking import pose_error, track_drive
@@ -307,8 +307,9 @@ def _check_stage_timeout(drive):
         raise ValueError("阶段超时前的最后一次停车恢复未通过复核")
 
 
-def _drive_checkpoint(drive, server, trial, *, previous=None, allow_settle=False):
-    checkpoint = _route_checkpoint(drive, server, trial, previous=previous, allow_settle=allow_settle)
+def _drive_checkpoint(drive, server, trial, *, previous=None, allow_settle=False, reacquire_event=None):
+    checkpoint = _route_checkpoint(drive, server, trial, previous=previous, allow_settle=allow_settle,
+                                   reacquire_event=reacquire_event)
     last = drive["samples"][-1]
     if (not all(finite_number(last[k]) for k in ("v", "w", "write_ms"))
             or not 0 <= last["v"] <= .05 or abs(last["w"]) > .12 + 1e-12 or last["write_ms"] < 0):
@@ -333,17 +334,51 @@ def resume_position(route, checkpoint, samples, *, at_start=False):
     return Checkpoint(checkpoint.stage, pose, progress, settle_only=checkpoint.settle_only)
 
 
-def _verify_route_identity(data, server, trial, route):
+def _verify_route_identity(data, server, trial, route, *, reacquire_event=None):
     if (data["server"] != server or data["backend"] != "sdk" or data["trial"] != trial
-            or data["ok"] is not False or data["stopped"] is not True or data["released"] is not True
+            or data["ok"] is not False
             or data.get("release_error") or data.get("recheck_error")
             or data.get("resume_from") or data.get("map_name", route.map_name) != route.map_name):
         raise ValueError("日志与本次路线、机器人或停稳释放条件不匹配")
+    if reacquire_event is None:
+        if data["stopped"] is not True or data["released"] is not True:
+            raise ValueError("路线未确认停稳和释放")
+    else:
+        _check_failed_reacquire(data, reacquire_event)
 
 
-def _verified_stages(data, server, trial, previous):
+def _check_failed_reacquire(drive, event):
+    # live_compare.execute only appends an interruption after stationary() and
+    # release. _drive_once clears both flags before the next control/acquire.
+    last = drive["samples"][-1]
+    probe = drive.get("precheck") or {}
+    frames = probe.get("samples", [])
+    if (drive.get("stopped") is not False or drive.get("released") is not False
+            or drive.get("trial_error") or drive.get("arrival_recheck") or drive.get("stop_error")
+            or not event.get("error") or type(event.get("attempt")) is not int
+            or not 1 <= event["attempt"] <= MAX_RECOVERY_ATTEMPTS
+            or not finite_number(last.get("write_ms")) or not 0 <= last["write_ms"] < MAX_GAP * 1000
+            or last.get("error") or not (last["v"] or last["w"])
+            or not finite_number(last.get("t")) or not finite_number(event.get("t"))
+            or last["t"] >= event["t"] or len(frames) != 3
+            or type(last.get("stamp_ns")) is not int or last["stamp_ns"] <= 0
+            or probe.get("start") != drive["start"] or probe.get("localization_restart")):
+        raise ValueError("缺少接管失败前的行驶应答、停车交接或断点复核记录")
+    t, stamp = event["t"], last["stamp_ns"]
+    anchor = _pose(last["pose"])
+    for frame in frames:
+        if (frame.get("error") or not finite_number(frame.get("t")) or frame["t"] <= t
+                or type(frame.get("stamp_ns")) is not int or frame["stamp_ns"] <= stamp
+                or not finite_number(frame.get("age_ms")) or not -50 <= frame["age_ms"] <= 200
+                or not finite_number(frame.get("read_ms")) or not 0 <= frame["read_ms"] < 200):
+            raise ValueError("重新接管前的三帧地图反馈无效")
+        verify_still(_pose(frame["pose"]), anchor)
+        t, stamp = frame["t"], frame["stamp_ns"]
+
+
+def _verified_stages(data, server, trial, previous, *, reacquire_event=None):
     route = load_standard_route(trial)
-    _verify_route_identity(data, server, trial, route)
+    _verify_route_identity(data, server, trial, route, reacquire_event=reacquire_event)
     first = previous.stage if previous else 1
     if len(data["stages"]) > len(route.stages) - first + 1:
         raise ValueError("已完成阶段超出路线")
@@ -364,10 +399,10 @@ def _verified_stages(data, server, trial, previous):
     return route, first + len(data["stages"])
 
 
-def _route_checkpoint(data, server, trial, *, previous=None, allow_settle=False):
+def _route_checkpoint(data, server, trial, *, previous=None, allow_settle=False, reacquire_event=None):
     if not data["samples"]:
         raise ValueError("没有运动记录")
-    route, expected = _verified_stages(data, server, trial, previous)
+    route, expected = _verified_stages(data, server, trial, previous, reacquire_event=reacquire_event)
     last = data["samples"][-1]
     index = last["stage"]
     if (type(index) is not int or index != expected or index > len(route.stages) or "write_ms" not in last):
@@ -413,9 +448,12 @@ def _arrival_checkpoint(drive, server, trial, previous):
     return Checkpoint(final, _pose(drive["stages"][-1]["actual"]), last.progress_m, settle_only=True)
 
 
+REACQUIRE_FAILED = "console_control_acquire_failed"
+
+
 def shared_drive_checkpoint(drive, server, trial, error, *, previous=None, feedback_failed=False,
                             already_arrived=False):
-    """共享总控核验读故障或旧版阶段超时的停稳、释放和运动应答记录。"""
+    """核验共享总控的运动应答、停车交接和恢复记录。"""
     route = load_standard_route(trial)
     if (drive.get("map_name") != route.map_name or drive.get("stop_error")
             or drive.get("trial_error") not in (None, "RobotError " + error)):
@@ -453,7 +491,8 @@ def shared_drive_checkpoint(drive, server, trial, error, *, previous=None, feedb
                       for label in ("定位", "控制台反馈"))
     precheck = tuple(f"行驶前定位检查失败。{label}连续 {MAX_RECOVERY_ATTEMPTS} 次复核失败，"
                      for label in ("定位", "控制台反馈"))
-    if not drive.get("trial_error") and (feedback_failed or error.startswith(exhausted + precheck)):
+    reacquire = error == REACQUIRE_FAILED
+    if not drive.get("trial_error") and (reacquire or feedback_failed or error.startswith(exhausted + precheck)):
         events = drive.get("map_interruptions", []) + drive.get("read_interruptions", [])
         event = max(events, key=lambda e: e["t"]) if events else {}
         pose = event.get("reference")
@@ -463,9 +502,16 @@ def shared_drive_checkpoint(drive, server, trial, error, *, previous=None, feedb
             raise ValueError("无法确认只读恢复故障")
         pose = event.get("pose")
     else:
-        raise ValueError("仅允许已识别的地图或控制台读取中断、旧版阶段超时续跑")
+        raise ValueError("仅允许已识别的地图或控制台读取中断、重新接管失败或旧版阶段超时续跑")
     last = drive["samples"][-1]
     if (event.get("stage") != last["stage"] or pose != last["pose"]
             or event.get("progress_m") != last["progress_m"]):
         raise ValueError("中断与最后的行驶记录不一致")
+    if reacquire:
+        checkpoint = _drive_checkpoint(drive, server, trial, previous=previous, reacquire_event=event)
+        current = resume_position(route, checkpoint, drive["precheck"]["samples"])
+        if (point(current.pose) != drive.get("resume_pose")
+                or current.progress_m != drive.get("projected_progress_m")):
+            raise ValueError("接管失败前的断点位置与进度不符")
+        return current, False
     return _drive_checkpoint(drive, server, trial, previous=previous, allow_settle=True), False

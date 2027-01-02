@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from controller.adapters.live_trip import VisualTravel
 from controller.adapters.vision import Vision
 from controller.live_status import LiveOutput
+from controller.records import stop_record
 from controller.drive_resume import read_resume
 from controller.live_runner import LiveConfig
 from controller.tests.test_live_runner import EXAMPLE
@@ -187,7 +188,7 @@ class TripRecoveryTests(TestCase):
             self.assertEqual(row["map_interruptions"][0]["attempt"], 1)
             self.assertEqual(row["feedback_errors"][0]["source"], "get_map_pose")
 
-    def interrupted_drive(self, returning=False, *, at_goal=False, stage_timeout=False):
+    def interrupted_drive(self, returning=False, *, at_goal=False, stage_timeout=False, reacquire=False):
         self.task = Task("red", 40.)
         self.config = replace(LiveConfig.load(EXAMPLE), server=self.travel.server, site_module="pouring.site_pour")
         self.path = Path(self.enterContext(TemporaryDirectory())) / "live.jsonl"
@@ -209,6 +210,19 @@ class TripRecoveryTests(TestCase):
 
             fault = patch.object(live_round_trip, "check_pose", check_until_arrival)
             expected = "action_interrupted"
+        elif reacquire:
+            # Let live_compare park, release, and collect three fresh frames.
+            # Fail only the new claim, before the guard enters velocity mode.
+            r.drop_map = lambda: r.mode == 2 and sum(v > 0 for v, w in r.commands) >= 12
+            original = self.connection.acquire_route
+
+            def fail_claim(timeout):
+                if r.commands:
+                    raise RobotError("console_control_acquire_failed")
+                original(timeout)
+
+            fault = patch.object(self.connection, "acquire_route", fail_claim)
+            expected = "console_control_acquire_failed"
         elif stage_timeout:
             from grab_and_move import route_execution
 
@@ -243,6 +257,8 @@ class TripRecoveryTests(TestCase):
         self.rows = [start, row, end]
         if returning:
             self.rows.insert(1, dict(meta, kind="route_feedback", route="to_tray_2", ok=True))
+        if reacquire:
+            end["stop"] = stop_record(self.runtime.stop_result)
         if at_goal:
             self.feedback_failure(end)
         return self.load_interruption()
@@ -691,8 +707,9 @@ class TripRecoveryTests(TestCase):
             self.outbound()
         self.assertEqual(self.rig.commands, commands)
 
-    def resume_drive(self, returning, *, interrupt_again=False, stage_timeout=False):
-        resume = self.interrupted_drive(returning, stage_timeout=stage_timeout)
+    def resume_drive(self, returning, *, interrupt_again=False, stage_timeout=False, reacquire=False):
+        resume = self.interrupted_drive(returning, stage_timeout=stage_timeout, reacquire=reacquire)
+        self.assertEqual(resume.reacquire_failed, reacquire)
         self.assertEqual(resume.checkpoint.stage, 4 if stage_timeout else 2)
         self.assertEqual(bool(resume.pour), returning)
         self.rig.jobs.clear()
@@ -740,6 +757,80 @@ class TripRecoveryTests(TestCase):
         self.assertEqual(len(self.rig.jobs), 1 if returning else 3)
         self.assertLess(self.rig.p.distance(load_standard_route(resume.route).goal), .02)
         self.assertTrue(any("断点复核通过" in e for e in self.events))
+
+    def test_failed_reacquire_resumes_without_repeating_prepare(self):
+        self.resume_drive(False, reacquire=True)
+
+    def test_failed_reacquire_return_preserves_pour(self):
+        self.resume_drive(True, reacquire=True)
+
+    def test_failed_reacquire_requires_consistent_evidence(self):
+        self.interrupted_drive(reacquire=True)
+        row, end = self.rows[-2:]
+        drive = row["drive"]
+        last = drive["samples"][-1]
+        self.assertIs(end["route_stopped"], False)
+        self.assertIs(end["route_released"], False)
+        for record, key, value in [
+                (end, "error", "console_control_acquire_rejected"),
+                (end["stop"], "request_status", "sent"), (end["stop"], "session_id", "other"),
+                (end["stop"]["devices"]["base"], "requested", True),
+                (row, "stopped", True), (drive, "released", True),
+                (drive, "trial_error", "ambiguous"), (row, "stop_error", "failed"),
+                (drive, "release_error", "timeout"), (drive, "recheck_error", "timeout"),
+                (last, "write_ms", None), (last, "write_ms", 250), (last, "stage", 3),
+                (drive, "resume_pose", [1, 2, 3]), (drive, "map_interruptions", [])]:
+            with self.subTest(key=key), patch.dict(record, {key: value}), self.assertRaises((ValueError, RobotError)):
+                self.load_interruption()
+        for key, value in [("t", last["t"]), ("stamp_ns", last["stamp_ns"]), ("pose", [1, 2, 3])]:
+            with self.subTest(key=key), patch.dict(drive["precheck"]["samples"][0], {key: value}), \
+                    patch.dict(row, precheck=drive["precheck"]), self.assertRaises((ValueError, RobotError)):
+                self.load_interruption()
+
+    def test_failed_reacquire_checks_before_confirmation_without_claim(self):
+        from controller.run import main
+
+        self.interrupted_drive(reacquire=True)
+        args = self.resume_args()
+        r = self.rig
+        before = self.path.read_bytes()
+        r.calls.clear()
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("controller.live_runner._execute") as execute, patch("builtins.input") as confirm:
+            self.assertEqual(main(args + ["--check"]), 0)
+            for changes in (dict(_token="busy"), dict(drop_map=lambda: True),
+                            dict(height=.40), dict(p=replace(r.p, yaw_rad=r.p.yaw_rad + radians(5)))):
+                with self.subTest(fields=list(changes)), patch.multiple(r, **changes):
+                    self.assertEqual(main(args + ["--execute"]), 1)
+            with patch.dict(self.pick.grips, left=0.):
+                self.assertEqual(main(args + ["--execute"]), 1)
+            confirm.assert_not_called()
+            execute.assert_not_called()
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertFalse(r.restarts)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_failed_reacquire_pose_change_during_confirmation_does_not_consume_log(self):
+        from controller.run import main
+
+        self.interrupted_drive(reacquire=True)
+        args = self.resume_args()
+        before = self.path.read_bytes()
+        r = self.rig
+        r.calls.clear()
+
+        def moved(_):
+            r.p = replace(r.p, yaw_rad=r.p.yaw_rad + radians(4))
+            return "RESUME"
+
+        with patch("grab_and_move.test.live_trip.TripConsole", return_value=r), \
+                patch("builtins.input", side_effect=moved) as confirm, \
+                patch("controller.live_runner._execute") as execute:
+            self.assertEqual(main(args + ["--execute"]), 1)
+            confirm.assert_called_once()
+            execute.assert_not_called()
+        self.assertNotIn("control/acquire", r.calls)
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_new_session_finishes_remaining_outbound_and_prepares_pour(self):
         self.resume_drive(False)
