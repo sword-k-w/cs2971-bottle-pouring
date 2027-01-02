@@ -190,6 +190,8 @@ def build_request(model, target: PlaceTarget, index: int, sample: Snapshot, star
                 calibration={k: cal[k] for k in ("id", "lift_m", "tcp_offset_m", "neutral_origin_m", "cameras")},
                 reference=refs[action], max_step_m=MAX_STEP_M, max_rotation_deg=MAX_ROTATION_DEG)
     instruction = INSTRUCTION + reobserve_instruction(sample, data)
+    if action == "above_tray":
+        instruction += "\n当有可能碰到托盘边沿，将夹爪往托盘中心移动，只要能将瓶子直立放到盘中即可。"
     if target.far:
         instruction += """
 本次按远排水平抓取示范逆序放回。保持夹爪近似水平、瓶身直立，仅在没有指定绝对终点时按本次实测夹持关系修正示范。
