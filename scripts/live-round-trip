@@ -3,7 +3,8 @@
 set -euo pipefail
 
 usage() {
-    echo '用法: COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip [--manual-pour | --manual-volume] [--execute]'
+    echo '用法: COLOR=red POSITION=left_near TARGET_ML=40 ./scripts/live-round-trip [--manual-pour | --manual-volume | --detect-spill] [--execute]'
+    echo '--detect-spill 启用手机倒偏检测和持瓶臂微调，默认关闭。'
     echo '--manual-pour 在粗调后等待控制台手动倾倒，输入 DONE 才返程。'
     echo '--manual-volume 保留自动倾倒，在终端输入量筒当前总量（mL）。'
     echo '自动倾倒未达标但交接复核通过时，进入返程检查。成功归位后仍返回 3。'
@@ -16,16 +17,18 @@ usage() {
 execute=0
 manual=0
 manual_volume=0
+detect_spill=0
 for arg in "$@"; do
     case "$arg" in
         -h|--help) usage; exit 0 ;;
         --execute) execute=1 ;;
         --manual-pour) manual=1 ;;
         --manual-volume) manual_volume=1 ;;
+        --detect-spill) detect_spill=1 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
-if (( manual && manual_volume )); then usage >&2; exit 2; fi
+if (( manual + manual_volume + detect_spill > 1 )); then usage >&2; exit 2; fi
 
 cd -P "$(dirname "$0")/.."
 root=$PWD
@@ -53,6 +56,7 @@ if [[ "$arm" == right ]]; then direction=-1; fi
 
 python="$root/.venv/bin/python"
 pour_python="$root/exp/.venv/bin/python"
+pivot_args=(--server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free)
 if (( ! manual )); then
     pour_args=(
         --server "$robot_ip:50051" --arm "$arm" --output "$root/pouring/data/pour-result.json"
@@ -62,6 +66,17 @@ if (( ! manual )); then
         pour_args+=(--manual-volume)
     else
         pour_args+=(--volume-url "$VOLUME_URL")
+    fi
+    if (( detect_spill )); then
+        # Phone review and the visual correction use the same environment as the pivot planner.
+        pour_python="$python"
+        handoff_dir="<temporary-directory>"
+        if (( execute )); then
+            handoff_dir=$(mktemp -d)
+            trap 'rm -f "$handoff_dir/approach.json"; rmdir "$handoff_dir"' EXIT
+        fi
+        pivot_args+=(--approach-output "$handoff_dir/approach.json")
+        pour_args+=(--spill-approach "$handoff_dir/approach.json")
     fi
     # The shared X1 site reads these same whitespace-separated CLI options.
     while read -r -a options || (( ${#options[@]} )); do
@@ -104,8 +119,7 @@ run_step() {
 
 run_step 1 '抓瓶去程' "$python" -B -m grab_and_move.test.live_trip outbound \
     --server "$robot_ip:50051" --color "$color" --position "$position" --execute
-run_step 2 '倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot \
-    --server "$robot_ip:8088" --arm "$arm" --approach-only --execute --confirmation-mode free
+run_step 2 '倾倒粗调' "$python" -B -m grab_and_move.test.live_pivot "${pivot_args[@]}"
 if (( manual )); then
     echo "[3/5 控制台手动倾倒，持瓶侧 ${arm}，无液量读数]"
     if (( execute )); then

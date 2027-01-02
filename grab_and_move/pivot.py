@@ -35,9 +35,11 @@ class AlignmentLimits:
     max_moves: int
 
 
+SPILL_LIMITS = AlignmentLimits(.020, 0., 0., .020, 0., 1)
 ALIGNMENT_LIMITS = {
     "approach": AlignmentLimits(.020, 5., 5., .150, 30., 10),
     "fine": AlignmentLimits(.010, 2., .5, .050, 6., 6),
+    "spill": replace(SPILL_LIMITS, step_deg=.5, tilt_increase_deg=.5, total_deg=.5),
 }
 # Leave tracking headroom inside the measured-motion limits above.
 PLAN_LIMITS = {
@@ -316,6 +318,13 @@ class J6Preview:
     pour_lip_m: tuple[float, float, float]
     problem: str | None
     pour_tilt_deg: float = J6_POUR_TILT_DEG
+
+
+def j6_tilt(start_rotation, axis_local, signed_delta_deg):
+    """J6 rotates about the final local X axis. Return bottle tilt from vertical."""
+    delta = Rotation.from_euler("x", signed_delta_deg, degrees=True)
+    x, y, z = (start_rotation * delta).apply(axis_local)
+    return degrees(atan2(np.hypot(x, y), z))
 
 
 def preview_j6(model, bottle, joints_deg, rim=None):

@@ -90,6 +90,14 @@ class X2ExecutorTests(unittest.TestCase):
         self.assertFalse(self.executor.update_upright_reference().success)
         self.assertEqual(self.pourer.upright, (0.0,) * 6)
 
+    def test_spill_rebind_requires_all_six_visual_joints(self):
+        self.reading.position[0] = math.radians(1.)
+        rejected = self.executor.update_upright_reference(expected_deg=(0.,) * 6)
+        self.assertEqual(rejected.error, "visual_reference_mismatch")
+        self.assertEqual(self.pourer.upright, (0.,) * 6)
+        self.assertTrue(self.executor.update_upright_reference(expected_deg=(1.,) + (0.,) * 5).success)
+        self.assertEqual(self.pourer.upright, tuple(self.reading.position))
+
     def test_volume_j6_tracks_turnaround_then_verifies_all_joints_at_home(self):
         pulse = VolumePulse(PourProfile(20., .5, 3.))
         commands = []

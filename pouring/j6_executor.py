@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from math import atan2, degrees, hypot, isfinite
+from math import degrees, isfinite
 from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.optimize import brentq
-from scipy.spatial.transform import Rotation
 
 from controller.adapters.stage import StageSession
 from controller.types import MotionResult, PourReady, PourState
 from controller.validation import validate_binding
 from grab_and_move.console_feedback import CarryMonitor
-from grab_and_move.pivot import J6_POUR_TILT_DEG, rotation
+from grab_and_move.pivot import J6_POUR_TILT_DEG, j6_tilt, rotation
 from pouring_api import J6Controller
 from robot.errors import RobotError
 from robot.feedback import hold_feedback
@@ -94,9 +93,7 @@ class J6PourExecutor(PulseExecutor):
         validate_binding(StageSession(self.devices), self.ready, "pour")
 
     def _tilt(self, joint_deg: float) -> float:
-        delta = Rotation.from_euler("x", joint_deg - self._start, degrees=True)
-        x, y, z = (self._rotation * delta).apply(self._axis)
-        return degrees(atan2(hypot(x, y), z))
+        return j6_tilt(self._rotation, self._axis, joint_deg - self._start)
 
     def _target(self, angle_deg: float) -> float:
         if self._direction is not None:

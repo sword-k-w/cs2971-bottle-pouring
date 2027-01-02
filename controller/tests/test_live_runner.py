@@ -187,9 +187,21 @@ class LiveRunnerTests(unittest.TestCase):
             self.sdk.assert_not_called()
             self.assertEqual(self.invoke("--scenario", "test", "--position", "right_far"), 0, self.stdout.getvalue())
         self.assertEqual([call.kwargs["scenario"] for call in assemble.call_args_list], ["test", "test"])
+        self.assertTrue(all(call.kwargs["capture"] is None for call in assemble.call_args_list))
+        self.read.assert_called()
         self.assertEqual([call.kwargs["expected_position"] for call in assemble.call_args_list],
                          ["right_far", "right_far"])
         self.assertEqual(self.rows()[0]["expected_position"], "right_far")
+
+    def test_phone_capture_requires_explicit_spill_detection(self):
+        self.load.return_value = SimpleNamespace(build_pulses=Mock())
+        with patch("controller.x1_site.build_visual_bindings", return_value=self.bindings) as assemble, \
+                patch("controller.adapters.volume.HttpVolumeReader.capture") as capture:
+            self.assertEqual(self.invoke("--detect-spill"), 0, self.stdout.getvalue())
+            self.assertIs(assemble.call_args.kwargs["capture"], capture)
+            for manual in ("--manual-volume", "--manual-pour"):
+                with self.assertRaises(SystemExit):
+                    self.invoke("--detect-spill", manual)
 
     def test_manual_visual_preflight_does_not_construct_phone_client(self):
         self.load.return_value = SimpleNamespace(build_pulses=Mock())

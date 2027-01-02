@@ -38,6 +38,7 @@ from .flow_alignment import (
 from .robot import X2_RPC_TIMEOUT_S, X2JointPourer
 from .pulse import PulseExecutor, VolumePulse
 from .source_level import FixedStartAnglePlanner, SourceLevelAnglePlanner
+from .spill import SpillMonitor
 from .standalone_motion import describe_failure, request_hold
 
 
@@ -232,12 +233,14 @@ class AdaptivePourController:
         *,
         aligner: ExecutorFlowAligner | None = None,
         onset_searcher: VolumeAngleSearcher | None = None,
+        spill: SpillMonitor | None = None,
         sleep_fn: Callable[[float], None] = sleep,
         progress: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config or AdaptivePourConfig()
         self.aligner = aligner
         self.onset_searcher = onset_searcher
+        self.spill = spill
         self.sleep = sleep_fn
         self.progress = progress
 
@@ -280,7 +283,7 @@ class AdaptivePourController:
         if previous is None and self.onset_searcher is not None:
             try:
                 if isinstance(self.onset_searcher, VolumeAngleSearcher):
-                    searched = self.onset_searcher.run(executor, reader, target_ml=task.target_ml)
+                    searched = self.onset_searcher.run(executor, reader, target_ml=task.target_ml, spill=self.spill)
                 else:
                     searched = self.onset_searcher.run(executor, reader)
             except VolumeAngleSearchError as exc:
@@ -320,6 +323,7 @@ class AdaptivePourController:
                 return self._stop_failed(executor, task.target_ml, attempts, error, last_reading)
 
             pulse_sent = False
+            review_pending = False
             if not needs_read:
                 remaining = task.target_ml - last_known
                 base_profile = self.config.profiles[self._level(remaining)]
@@ -334,6 +338,13 @@ class AdaptivePourController:
                         issue="goal_unreached", last_known_ml=last_known,
                     )
                 pulse = retry or VolumePulse(PourProfile(angle, base_profile.hold_s, base_profile.motion_s))
+                if self.spill:
+                    try:
+                        pulse = self.spill.before(executor, pulse, limit_deg=self.config.max_angle_deg)
+                        no_change_offset_deg = max(0., pulse.profile.angle_deg - base_profile.angle_deg)
+                    except Exception as exc:
+                        return self._stop_failed(executor, task.target_ml, attempts,
+                                                 f"spill_prepare_failed: {exc}", last_reading)
                 attempts += 1
                 if self.progress:
                     self.progress(f"pour attempt={attempts} angle_deg={pulse.command_deg:g} {pulse.describe()}")
@@ -358,6 +369,12 @@ class AdaptivePourController:
                     return self._stop_failed(executor, task.target_ml, attempts, str(exc), last_reading)
                 if self.config.settle_s:
                     self.sleep(self.config.settle_s)
+                if self.spill:
+                    try:
+                        review_pending = self.spill.after(executor, pulse)
+                    except Exception as exc:
+                        return self._stop_failed(executor, task.target_ml, attempts,
+                                                 f"spill_check_failed: {exc}", last_reading)
 
             needs_read = False
             # All samples, including corrections, follow the same terminal checks.
@@ -414,12 +431,19 @@ class AdaptivePourController:
                 )
             effective_measured = max(last_known, measured) if last_known is not None else measured
             poured_delta = measured - last_known if last_known is not None else 0.0
+            if retry is not None and poured_delta < 0:
+                return self._stop_failed(executor, task.target_ml, attempts,
+                                         "j6_correction_reading_regressed", last_reading)
+            if review_pending:
+                # Neither a miss nor an inconclusive image warrants stacking
+                # tracking compensation or the normal no-flow increment.
+                retry = None
+                no_change_offset_deg = 0.
+                last_known = effective_measured
+                continue
             if retry is not None:
                 # A new dose needs a fresh reading. Never stack the policy's
                 # no-flow increment on top of the tracking correction.
-                if poured_delta < 0:
-                    return self._stop_failed(executor, task.target_ml, attempts,
-                                             "j6_correction_reading_regressed", last_reading)
                 last_known = effective_measured
                 continue
             if pulse_sent and poured_delta <= self.config.no_change_delta_ml:
@@ -705,7 +729,7 @@ class VolumeAngleSearcher:
         self.progress = progress
 
     def run(self, executor: PourExecutor, reader: VolumeReader, *,
-            target_ml: float | None = None) -> VolumeAngleSearchResult:
+            target_ml: float | None = None, spill: SpillMonitor | None = None) -> VolumeAngleSearchResult:
         self._require_hold(executor, attempts=0, last_known=None)
         baseline = self._read_valid(reader, attempts=0, last_known=None)
         initial_baseline = baseline
@@ -714,6 +738,12 @@ class VolumeAngleSearcher:
         retry = None
         for attempt in range(1, self.config.max_attempts + 1):
             pulse = retry or VolumePulse(self.angle_planner.probe_profile(self.probe_profile))
+            if spill:
+                try:
+                    pulse = spill.before(executor, pulse, limit_deg=self.angle_planner.max_angle_deg)
+                    self.angle_planner.search_base_deg = pulse.profile.angle_deg
+                except Exception as exc:
+                    self._fail_motion(executor, f"spill_prepare_failed: {exc}", attempt - 1, baseline)
             profile = pulse.profile
             if self.progress:
                 self.progress(f"pour probe={attempt} {pulse.describe()}")
@@ -727,6 +757,10 @@ class VolumeAngleSearcher:
                 self._fail_motion(executor, str(exc), attempt, baseline)
             self._require_hold(executor, attempts=attempt, last_known=baseline)
             self.sleep(self.config.settle_s)
+            try:
+                review_pending = spill is not None and spill.after(executor, pulse)
+            except Exception as exc:
+                self._fail_motion(executor, f"spill_check_failed: {exc}", attempt, baseline)
             measured = self._read_valid(reader, attempts=attempt, last_known=baseline)
             delta = measured - initial_baseline
             if self.progress:
@@ -737,9 +771,11 @@ class VolumeAngleSearcher:
                 )
             if target_ml is not None and volume_status(target_ml, measured) != "under":
                 return VolumeAngleSearchResult(attempt, profile.angle_deg, initial_baseline, measured)
-            if retry is not None:
-                if measured < baseline:
+            if review_pending or retry is not None:
+                if retry is not None and measured < baseline:
                     self._fail_motion(executor, "j6_correction_reading_regressed", attempt, measured)
+                if review_pending:
+                    retry = None
                 baseline = measured
                 continue
             if delta >= self.config.detectable_delta_ml:
@@ -971,7 +1007,7 @@ class X2PourExecutor(PulseExecutor):
             return MotionResult(False, error="target_angle_unverified")
         return MotionResult(True, state)
 
-    def update_upright_reference(self) -> MotionResult:
+    def update_upright_reference(self, *, expected_deg: tuple[float, ...] | None = None) -> MotionResult:
         """Check the previous joint reference before adopting this same sample."""
         if not self._bound():
             return MotionResult(False, error="executor_handoff_mismatch")
@@ -979,6 +1015,10 @@ class X2PourExecutor(PulseExecutor):
             state, measured = self._sample()
             if not _verified_upright(state) or not self._bound():
                 return MotionResult(False, error="reference_update_unverified")
+            if expected_deg is not None and not all(
+                abs(degrees(q) - target) <= .5 for q, target in zip(measured, expected_deg, strict=True)
+            ):
+                return MotionResult(False, error="visual_reference_mismatch")
             self.pourer.update_upright_reference(measured)
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - SDK transport boundary
             return MotionResult(False, error=f"reference_update_failed: {describe_failure(exc)}")

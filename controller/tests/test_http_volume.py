@@ -19,6 +19,20 @@ from perception.volume.result import Reading
 
 
 class HttpVolumeTests(unittest.TestCase):
+    def test_spill_capture_uses_same_bridge_options_and_rejects_bad_frames(self):
+        camera = Mock()
+        jpeg = b"\xff\xd8phone\xff\xd9"
+        camera.capture.side_effect = [jpeg, jpeg + b"camera metadata", b"\xff\xd8truncated", RuntimeError("lost")]
+        with HdcCameraServer(camera, control_port=0) as bridge:
+            reader = HttpVolumeReader(bridge.control_url + "/read?focus_x=0.3")
+            self.assertEqual(reader.capture(), jpeg)
+            self.assertEqual(camera.capture.call_args.kwargs["focus_x"], .3)
+            self.assertEqual(reader.capture(), jpeg + b"camera metadata")
+            with self.assertRaisesRegex(ValueError, "invalid_phone_capture"):
+                reader.capture()
+            with self.assertRaisesRegex(ValueError, "phone_capture_failed"):
+                reader.capture()
+
     def test_bridge_produces_one_fresh_sample_per_read(self) -> None:
         camera = Mock()
         camera.capture.return_value = b"photo"
@@ -85,7 +99,9 @@ class HttpVolumeTests(unittest.TestCase):
             listener.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{listener.getsockname()[1]}/read"
             reader = HttpVolumeReader(url, timeout_s=0.1)
-            refused = reader.read()
+            # A bound but non-listening port may time out instead of refusing on macOS.
+            with patch("http.client.HTTPConnection.connect", side_effect=ConnectionRefusedError):
+                refused = reader.read()
             self.assertEqual(refused.status, "error")
             self.assertIsNone(refused.volume_ml)
             self.assertIn("bridge_unavailable", refused.reason or "")

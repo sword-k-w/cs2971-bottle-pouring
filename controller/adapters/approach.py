@@ -30,11 +30,12 @@ from .vision import AlignedPreparation, J6Hold, J6Reference
 
 if TYPE_CHECKING:
     from grab_and_move.pivot_control import ApproachResult
+    from grab_and_move.spill import Spill
 
 
 @dataclass(frozen=True)
 class J6Setup:
-    approach: Callable[[ArmRobot, PourReady], ApproachResult]
+    approach: Callable[..., ApproachResult]
     bind: Callable[[ArmRobot, PourReady, ApproachResult, J6Controller], PourExecutor]
     verified_warnings: frozenset[str] = frozenset()
     carry: CarryMonitor | None = None
@@ -44,11 +45,16 @@ class J6Setup:
             raise TypeError("Missing J6 approach or executor binding")
 
     def __call__(self, devices: ArmRobot, ready: PourReady, *,
-                 resume: bool = False) -> PourExecutor:
+                 resume: bool = False, reference: J6Reference | None = None,
+                 spill: Spill | None = None) -> PourExecutor:
         validate_binding(StageSession(devices), ready, "pour")
         if devices.mode != "live":
             raise ValueError("expected_live_hold")
-        if not resume and isinstance(ready.preparation, AlignedPreparation):
+        if spill is not None:
+            if reference is None or reference.approach is None:
+                raise ValueError("spill_requires_visual_handoff")
+            result = self.approach(devices, ready, correction=(reference.approach, spill))
+        elif not resume and isinstance(ready.preparation, AlignedPreparation):
             result = ready.preparation.approach
         else:
             result = self.approach(devices, ready)
@@ -57,7 +63,10 @@ class J6Setup:
             raise ValueError("invalid_j6_approach")
         wrist = J6Controller(RuntimeJ6Adapter(devices), arm=ready.arm, approach=result,
                              verified_warnings=self.verified_warnings, carry=self.carry)
-        return self.bind(devices, ready, result, wrist)
+        bound = self.bind(devices, ready, result, wrist)
+        if reference is not None:
+            reference.approach = result
+        return bound
 
 
 Prepare = Callable[[ArmRobot, PourReady], PourExecutor]
@@ -95,19 +104,30 @@ class _Cycle(PulseExecutor):
                        and isinstance(self.ready.preparation, AlignedPreparation))
             if isinstance(self.prepare, J6Setup):
                 self.progress("bind_j6" if aligned else "approach")
-                bound = self.prepare(self.outer.devices, self.ready, resume=self.resuming)
+                reference = self.outer.reference if isinstance(self.outer, J6Hold) else None
+                bound = self.prepare(self.outer.devices, self.ready, resume=self.resuming, reference=reference)
             else:
                 self.progress("approach")
                 bound = self.prepare(self.outer.devices, self.ready)
-            validate_binding(StageSession(self.outer.devices), self.ready, "pour")
-            if bound.ready != self.ready:
-                raise ValueError("invalid_prepared_handoff")
-            validate_hold(bound.get_state())
-            if isinstance(self.outer, J6Hold) and not aligned:
-                self.outer.capture_reference()
-            self.prepared = bound
-            self.progress("approach_verified")
+            self._accept(bound, aligned)
         return self.prepared
+
+    def _accept(self, bound: PourExecutor, aligned: bool) -> None:
+        validate_binding(StageSession(self.outer.devices), self.ready, "pour")
+        if bound.ready != self.ready:
+            raise ValueError("invalid_prepared_handoff")
+        validate_hold(bound.get_state())
+        if isinstance(self.outer, J6Hold) and not aligned:
+            self.outer.capture_reference()
+        self.prepared = bound
+        self.progress("approach_verified")
+
+    def correct_spill(self, spill: Spill) -> None:
+        if (not isinstance(self.prepare, J6Setup) or not isinstance(self.outer, J6Hold)
+                or not isinstance(self.ready.preparation, AlignedPreparation)):
+            raise ValueError("spill_requires_visual_handoff")
+        bound = self.prepare(self.outer.devices, self.ready, reference=self.outer.reference, spill=spill)
+        self._accept(bound, aligned=False)
 
     def tilt_to(self, angle_deg: float, speed_deg_s: float) -> MotionResult:
         return self.bind().tilt_to(angle_deg, speed_deg_s)

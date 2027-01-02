@@ -15,6 +15,7 @@ from ..types import VolumeReading
 DEFAULT_URL = "http://127.0.0.1:8444/read"
 DEFAULT_TIMEOUT_S = 15.0
 _MAX_BYTES = 16 * 1024
+_MAX_PHOTO_BYTES = 16 * 1024 * 1024
 
 
 class ManualVolumeReader:
@@ -90,6 +91,28 @@ class HttpVolumeReader:
         self.port = endpoint.port
         self.path = "/read" + ("?" + endpoint.query if endpoint.query else "")
         self.timeout_s = timeout_s
+
+    def capture(self) -> bytes:
+        """Ask the same bridge for a fresh uncropped photo, preserving camera options."""
+        connection = HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        try:
+            path = "/capture" + self.path.removeprefix("/read")
+            connection.request("GET", path, headers={"Accept": "image/jpeg", "Cache-Control": "no-cache"})
+            with connection.getresponse() as response:
+                length = response.length
+                if response.status != 200 or response.headers.get_content_type() != "image/jpeg":
+                    raise ValueError(f"phone_capture_failed http_{response.status}")
+                if length is not None and length > _MAX_PHOTO_BYTES:
+                    raise ValueError("phone_capture_too_large")
+                photo = response.read(_MAX_PHOTO_BYTES + 1)
+                # HarmonyOS can append camera metadata after JPEG EOI. The spill
+                # reader decodes the image and re-encodes only pixels for GPT.
+                if (len(photo) > _MAX_PHOTO_BYTES or (length is not None and len(photo) != length)
+                        or not photo.startswith(b"\xff\xd8") or b"\xff\xd9" not in photo):
+                    raise ValueError("invalid_phone_capture")
+                return photo
+        finally:
+            connection.close()
 
     def read(self) -> VolumeReading:
         # Connect directly to the bridge, without system proxies or automatic redirects.

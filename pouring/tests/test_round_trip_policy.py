@@ -69,6 +69,7 @@ class RoundTripPolicyTests(TestCase):
         if standalone:
             build = VolumePlan.build
             with patch.object(live_cli, "_confirm") as confirm, \
+                    patch.object(live_cli, "_serial_spill") as spill, \
                     patch.object(live_cli, "connect_x2robot"), patch.object(live_cli, "X2JointPourer"), \
                     patch.object(live_cli, "X2PourExecutor", return_value=executor), \
                     patch.object(live_cli, "_ready", return_value=ready), \
@@ -76,6 +77,7 @@ class RoundTripPolicyTests(TestCase):
                     patch.object(live_cli, "_save") as save, redirect_stdout(StringIO()), \
                     patch.object(VolumePlan, "build", lambda plan, progress: build(plan, progress, sleep_fn=wait)):
                 status = live_cli.main(self.argv)
+            spill.assert_not_called()
             confirm.assert_called_once_with("MOVE")
             report = save.call_args.args[1].copy()
             self.assertEqual(report.pop("exit_code"), status)

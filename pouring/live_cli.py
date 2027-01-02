@@ -101,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     pour.add_argument("--color", choices=("red", "green", "blue", "yellow"), required=True)
     pour.add_argument("--onset-mode", choices=("flow", "volume"), default="flow")
     pour.add_argument("--flow-url")
+    pour.add_argument("--spill-approach", type=Path, help="Current visual handoff for phone spill correction")
     volume = pour.add_mutually_exclusive_group(required=True)
     volume.add_argument("--volume-url")
     volume.add_argument("--manual-volume", action="store_true",
@@ -168,6 +169,12 @@ def _confirm(word: str) -> None:
         raise RuntimeError("operator confirmation rejected")
 
 
+def _serial_spill(args):
+    from .serial_spill import serial_spill
+
+    return serial_spill(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -198,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             _save(args.output, chunks[0])
             return 0
 
+        spill = _serial_spill(args) if args.command == "pour" and args.spill_approach else None
         _confirm("MOVE")
         robot = connect_x2robot(args.server, enable_control=True)
         backend = None
@@ -260,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             controller = VolumePlan.from_args(args).build(progress=print)
+            controller.spill = spill
         task = Task(args.color, args.target_ml)
         reader = ManualVolumeReader(task.target_ml) if args.manual_volume else VolumeHttpClient(args.volume_url)
         stop_error = None

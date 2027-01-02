@@ -88,7 +88,7 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
             or args.interactive or args.scenario or args.log or args.read_timeout_s is not None
             or args.warn_s is not None or args.check_s is not None):
         parser.error("--mode serial accepts only --color, --target-ml, --position, "
-                     "--robot-ip, --volume-url, --manual-volume, --manual-pour and --execute")
+                     "--robot-ip, --volume-url, --manual-volume, --manual-pour, --detect-spill and --execute")
     try:
         validate_initial_conditions(task, 0.0)
     except ValueError as exc:
@@ -107,6 +107,8 @@ def _serial(parser: argparse.ArgumentParser, args: argparse.Namespace, task: Tas
         command.append("--manual-pour")
     if args.manual_volume:
         command.append("--manual-volume")
+    if args.detect_spill:
+        command.append("--detect-spill")
     if args.execute:
         command.append("--execute")
     try:
@@ -125,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Original tray slot (required for serial, optional for live visual pick)")
     parser.add_argument("--manual-pour", action="store_true",
                         help="Hand the console to the operator after alignment. DONE resumes the return trip.")
+    parser.add_argument("--detect-spill", action="store_true",
+                        help="Enable phone image comparison and automatic spill correction (default off)")
     serial = parser.add_argument_group("serial mode")
     serial.add_argument("--robot-ip", help="Override the launcher's ROBOT_IP (host without port)")
     parser.add_argument("--resume-drive", type=Path, help="检查共享总控最新持瓶行驶或视觉粗调断点，传入原 JSONL 日志")
@@ -161,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"HTTP socket timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})")
     parser.add_argument("--log", type=Path, help="JSONL output (logs/controller.jsonl or logs/live.jsonl)")
     args = parser.parse_args(argv)
+    if args.detect_spill and (args.mode == "mock" or args.manual_volume or args.manual_pour):
+        parser.error("--detect-spill requires live or serial mode with automatic phone readings")
     if args.manual_pour and args.mode == "mock":
         parser.error("--manual-pour requires --mode live or serial")
     if args.manual_volume and (args.mode == "mock" or args.manual_pour or args.read_timeout_s is not None):
@@ -205,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             validate_initial_conditions(task, 0.0)
             config = LiveConfig.load(args.config)
+            capture = None
             if args.manual_volume:
                 reader = ManualVolumeReader(task.target_ml)
                 if not args.resume_drive:
@@ -214,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
                     config.volume_url if args.volume_url is None else args.volume_url,
                     timeout_s=config.read_timeout_s if args.read_timeout_s is None else args.read_timeout_s,
                 )
+                if args.detect_spill:
+                    capture = reader.capture
         except (OSError, TypeError, ValueError, OverflowError) as exc:
             parser.error(str(exc))
         if args.check_config:
@@ -224,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_bindings:
             try:
                 check_bindings(config, task, scenario=args.scenario, expected_position=args.position,
-                               manual_pour=args.manual_pour)
+                               manual_pour=args.manual_pour, capture=capture)
             except Exception as exc:  # noqa: BLE001 - report local factory failures without starting a session
                 parser.error(f"现场装配失败，{type(exc).__name__} {exc}")
             print("现场模块装配通过，未启动机器人会话。")
@@ -267,12 +276,14 @@ def main(argv: list[str] | None = None) -> int:
                     print("已取消续跑，未接管。")
                     return 1
                 return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
+                                capture=capture,
                                 manual_pour=args.manual_pour, operator=_prompt if args.interactive else None,
                                 path=args.resume_drive, warn_s=args.warn_s, check_s=args.check_s, resume=resume)
             except (Exception, KeyboardInterrupt) as exc:
                 print(f"续跑中止，{type(exc).__name__} {exc}", file=sys.stderr)
                 return 1
         return run_live(config, task, reader, scenario=args.scenario, expected_position=args.position,
+                        capture=capture,
                         manual_pour=args.manual_pour,
                         operator=_prompt if args.interactive else None,
                         path=args.log or Path("logs/live.jsonl"),

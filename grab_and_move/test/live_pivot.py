@@ -1,6 +1,8 @@
 """Reference capture, GPT alignment using 8088, timed single-arm commands using X1 SDK."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
+import json
 from math import dist, radians
 import os
 from pathlib import Path
@@ -287,19 +289,25 @@ DEFAULT_CAL = DEFAULT_CALIBRATION_DIR/"common.json"
 DEFAULT_REFERENCE = reference_directory(DEFAULT_CALIBRATION_DIR, "left")
 
 
-def align_prepared(driver, planner, cal, *, side, approach_only):
-    """Use the same measured starting pose and alignment loop on either lease."""
-    verify_prepared(driver.anchor, side)
+def measured_arm(driver, cal, side):
     head = driver.anchor["readings"]["head"]
     arm = ArmModel(vector(cal["neutral_origin_m"][side]), vector(cal["tcp_offset_m"][side]),
                    cal["lift_m"], (head["pitch"], head["yaw"]), side)
     driver.measure()
+    return arm
+
+
+def align_prepared(driver, planner, cal, *, side, approach_only):
+    """Use the same measured starting pose and alignment loop on either lease."""
+    verify_prepared(driver.anchor, side)
+    arm = measured_arm(driver, cal, side)
     return align(driver, planner, arm, approach_only=approach_only), arm
 
 
 @contextmanager
 def open_pour(server, directory=None, *, client, model, calibration_path=DEFAULT_CAL,
-              sdk_port=50051, side="left", approach_only=False, confirmation: ConfirmationPolicy = HumanConfirmation()):
+              sdk_port=50051, side="left", approach_only=False, confirmation: ConfirmationPolicy = HumanConfirmation(),
+              approach_output=None):
     """After preparation, yield a TiltController or just the final ApproachResult. No automatic return."""
     import grpc
     from x2robot import sdk
@@ -320,6 +328,12 @@ def open_pour(server, directory=None, *, client, model, calibration_path=DEFAULT
         with monitored(http, cal, stub(channel), sdk.JointPositions,
                        warnings=warnings, side=side) as driver:
             result, arm = align_prepared(driver, planner, cal, side=side, approach_only=approach_only)
+            if approach_output is not None:
+                record = dict(host=http.host, side=side, calibration=cal["id"], head=arm.head,
+                              warnings=sorted(warnings), joints_deg=result.joints_deg, rim_m=result.rim_m,
+                              bottle=asdict(result.bottle))
+                with approach_output.open("x", encoding="utf-8") as stream:
+                    json.dump(record, stream, allow_nan=False)
             yield result if approach_only else TiltController(driver, arm, result)
 
 
@@ -330,6 +344,7 @@ def main(argv=None):
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CAL)
     parser.add_argument("--server", help="控制台 HOST:8088")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL"))
+    parser.add_argument("--approach-output", type=Path, help="为本轮串行倾倒保存持瓶几何和实测关节")
     parser.add_argument("--confirmation-mode", choices=("human", "free"), default="human",
                         help="J6 粗调时，free 表示现场已核实常驻误报，跳过 verified 输入，保留状态复核")
     motion = parser.add_mutually_exclusive_group()
@@ -342,6 +357,8 @@ def main(argv=None):
     mode.add_argument("--capture", action="store_true", help="只读记录参考位姿和四图")
     mode.add_argument("--execute", action="store_true", help="确认持瓶爪持瓶、全程净空、急停值守，立即执行")
     args = parser.parse_args(argv)
+    if args.approach_output and not (args.execute and args.approach_only):
+        parser.error("--approach-output 需要 --approach-only --execute")
     if args.reference is None:
         args.reference = reference_directory(DEFAULT_CALIBRATION_DIR, args.arm)
     if args.confirmation_mode == "free" and not (args.execute and args.approach_only):
@@ -371,7 +388,8 @@ def main(argv=None):
         confirmation = ConfirmationFree() if args.confirmation_mode == "free" else HumanConfirmation()
         with OpenAI(timeout=40., max_retries=0) as client, open_pour(
                 args.server, args.reference, client=client, model=args.model, calibration_path=args.calibration,
-                side=args.arm, approach_only=args.approach_only, confirmation=confirmation) as ctrl:
+                side=args.arm, approach_only=args.approach_only, confirmation=confirmation,
+                approach_output=args.approach_output) as ctrl:
             if args.approach_only:
                 p = ctrl.preview
                 error = np.subtract(p.pour_lip_m, ctrl.rim_m)*1000
