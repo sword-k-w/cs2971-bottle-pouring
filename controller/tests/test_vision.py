@@ -353,7 +353,7 @@ class VisionTests(unittest.TestCase):
 
         site = LiveConfig.load(EXAMPLE)
         calibration, angle = self.vision.check("blue")
-        self.assertAlmostEqual(angle, 48.73, places=2)
+        self.assertAlmostEqual(angle, 48.84, places=2)  # Larger of the two prepared tilts.
         site = replace(site, runtime=replace(site.runtime, calibration_id=calibration))
         plan = Pulses(Mock(), FixedStartAnglePlanner(), PourProfile(20., .2, 1.), VolumeAngleSearchConfig())
         with patch.dict(os.environ, OPENAI_API_KEY="offline", OPENAI_MODEL="offline"), \
