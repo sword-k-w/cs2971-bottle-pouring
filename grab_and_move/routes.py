@@ -123,28 +123,67 @@ def _read_stage(raw, number: int, previous: BaseGoal) -> Stage:
             or abs(delta - raw["delta_yaw_rad"]) > 1e-6):
         raise ValueError(f"阶段 {number} 位姿不连续或转角不符")
     points = tuple(_map_pose(p) for p in raw["reference"])
-    length = 0.
+    stage = _make_stage(number, start, goal, points)
     if turning:
-        if (points or start.distance(goal) > 1e-6 or raw.get("length_m") is not None
-                or not radians(45) <= abs(delta) <= radians(135)):
+        if raw.get("length_m") is not None:
             raise ValueError(f"阶段 {number} 不是原地转向")
-    else:
-        if len(points) < 2 or points[0] != start or points[-1] != goal:
-            raise ValueError(f"阶段 {number} 参考点首尾与目标不符")
-        for a, b in zip(points, points[1:]):
-            step = a.distance(b)
-            bearing = atan2(b.y_m - a.y_m, b.x_m - a.x_m)
-            if (not 0 < step <= .10 or abs(angle(bearing - a.yaw_rad)) > radians(30)
-                    or abs(angle(b.yaw_rad - a.yaw_rad)) > radians(30)):
-                raise ValueError(f"阶段 {number} 参考点间距或方向异常")
-            length += step
-        if not _number(raw.get("length_m")) or abs(length - raw["length_m"]) > 1e-6:
-            raise ValueError(f"阶段 {number} 长度不符")
-    return Stage(raw["kind"], start, goal, points, delta, length)
+    elif not _number(raw.get("length_m")) or abs(stage.length_m - raw["length_m"]) > 1e-6:
+        raise ValueError(f"阶段 {number} 长度不符")
+    return stage
+
+
+def _make_stage(number: int, start: BaseGoal, goal: BaseGoal, points: tuple[BaseGoal, ...]) -> Stage:
+    """Validate both the recorded path and any adjusted dock segment."""
+    delta = angle(goal.yaw_rad - start.yaw_rad)
+    if number % 2:
+        if points or start.distance(goal) > 1e-6 or not radians(45) <= abs(delta) <= radians(135):
+            raise ValueError(f"阶段 {number} 不是原地转向")
+        return Stage("ROTATE", start, goal, (), delta, 0.)
+    if len(points) < 2 or points[0] != start or points[-1] != goal:
+        raise ValueError(f"阶段 {number} 参考点首尾与目标不符")
+    length = 0.
+    for a, b in zip(points, points[1:]):
+        step = a.distance(b)
+        bearing = atan2(b.y_m - a.y_m, b.x_m - a.x_m)
+        if (not 0 < step <= .10 or abs(angle(bearing - a.yaw_rad)) > radians(30)
+                or abs(angle(b.yaw_rad - a.yaw_rad)) > radians(30)):
+            raise ValueError(f"阶段 {number} 参考点间距或方向异常")
+        length += step
+    return Stage("DRIVE", start, goal, points, delta, length)
+
+
+# Mean of 60 stationary map samples on tray_map_01, 2027-01-02 21:23 CST.
+RIGHT_TRAY_2 = BaseGoal(1.07121081, -1.11048459, 1.63848309)
+
+
+def _right_dock(route: StandardRoute) -> StandardRoute:
+    """Keep each corner fixed and distribute the dock offset along its adjoining drive."""
+    if route.map_name != "tray_map_01":
+        raise ValueError("右手倒液停靠点仅标定于 tray_map_01")
+    outbound = route.name == "to_tray_2"
+    old = route.goal if outbound else route.start
+    dock = RIGHT_TRAY_2
+    drive = route.stages[3 if outbound else 1]
+    points = drive.reference if outbound else drive.reference[::-1]
+    along = 0.
+    ref = [points[0]]
+    for a, b in zip(points, points[1:]):
+        along += a.distance(b)
+        f = along / drive.length_m
+        ref.append(BaseGoal(b.x_m + f*(dock.x_m-old.x_m), b.y_m + f*(dock.y_m-old.y_m), b.yaw_rad))
+    ref[-1] = BaseGoal(dock.x_m, dock.y_m, points[-1].yaw_rad)
+    if not outbound:
+        ref.reverse()
+    straight = _make_stage(4 if outbound else 2, ref[0], ref[-1], tuple(ref))
+    if outbound:
+        turn = _make_stage(5, straight.goal, dock, ())
+        return StandardRoute(route.name, route.map_name, route.start, dock, (*route.stages[:3], straight, turn))
+    turn = _make_stage(1, dock, straight.start, ())
+    return StandardRoute(route.name, route.map_name, dock, route.goal, (turn, straight, *route.stages[2:]))
 
 
 def load_standard_route(name: Route, directory: Path = ROUTE_DIR, *,
-                        map_name: str = "tray_map_01") -> StandardRoute:
+                        map_name: str = "tray_map_01", arm: Literal["left", "right"] | None = None) -> StandardRoute:
     """读取版本 2 全局地图路线，不转换为相对里程计轨迹。"""
     path = route_path(directory, name)
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -162,4 +201,9 @@ def load_standard_route(name: Route, directory: Path = ROUTE_DIR, *,
         previous = stage.goal
     if previous != goal:
         raise ValueError("最后阶段与路线终点不符")
-    return StandardRoute(name, map_name, start, goal, tuple(stages))
+    route = StandardRoute(name, map_name, start, goal, tuple(stages))
+    if arm == "right":
+        return _right_dock(route)
+    if arm not in (None, "left"):
+        raise ValueError("未知持瓶侧")
+    return route

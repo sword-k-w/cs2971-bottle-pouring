@@ -80,7 +80,7 @@ class DriveResume:
     def probe_position(self, console, server, log, *, auto_localize=False):
         with live_compare.sdk_transport(console, lambda: None, server=server) as base:
             live_compare.route_probe(console, base, log, auto_localize=auto_localize)
-        current = resume_position(load_standard_route(self.route), self.checkpoint, log["samples"])
+        current = resume_position(load_standard_route(self.route, arm=self.held.arm), self.checkpoint, log["samples"])
         if self.reacquire_failed:
             # This handoff has no final lease/stop acknowledgement. Do not
             # accept a different point on the same long stage as a restart.
@@ -114,7 +114,7 @@ class DriveResume:
         elif current.settle_only:
             detail = "仅复核到点停稳"
         else:
-            stage = load_standard_route(self.route).stages[current.stage-1]
+            stage = load_standard_route(self.route, arm=self.held.arm).stages[current.stage-1]
             detail = remaining_motion(stage, current.pose, current.progress_m)
         control = "已启动定位并释放控制权" if log.get("localization_restart") else "未申请控制权"
         print(f"连续 3 帧符合阶段 {current.stage} 要求，{detail}。{control}。")
@@ -219,7 +219,15 @@ def _alignment_resume(rows, samples, previous, task, position):
             or (previous and previous.route != "to_tray_2")
             or (not (previous and previous.approach) and "prepare_pour_pose" not in progress)):
         raise ValueError("缺少已完成的去程或倒液准备记录")
-    route = load_standard_route("to_tray_2")
+    if "held" in row:
+        held, seen_contact = _read_held(row, end, task, position, previous)
+    elif previous and row.get("arrival_recheck") and "seen_contact" not in row:
+        # Older successful arrival-only records omitted the bottle, but their
+        # parent run already verified the exact slot, arm and grasp.
+        held, seen_contact = previous.bind(end["session_id"]), previous.seen_contact
+    else:
+        raise ValueError("缺少可追溯的原始持瓶记录")
+    route = load_standard_route("to_tray_2", arm=held.arm)
     # Only the goal is admissible. This checkpoint is never used to generate velocity.
     checkpoint = Checkpoint(len(route.stages), route.goal, 0., settle_only=True)
     if row.get("arrival_recheck"):
@@ -229,14 +237,6 @@ def _alignment_resume(rows, samples, previous, task, position):
         checkpoint = resume_position(route, previous.checkpoint, row["precheck"]["samples"])
     elif previous and previous.arrived:
         raise ValueError("已验收去程后不应再次行驶")
-    if "held" in row:
-        held, seen_contact = _read_held(row, end, task, position, previous)
-    elif previous and row.get("arrival_recheck") and "seen_contact" not in row:
-        # Older successful arrival-only records omitted the bottle, but their
-        # parent run already verified the exact slot, arm and grasp.
-        held, seen_contact = previous.bind(end["session_id"]), previous.seen_contact
-    else:
-        raise ValueError("缺少可追溯的原始持瓶记录")
     seen_contact = _check_alignment_samples(samples, end, held, seen_contact)
     return DriveResume(start["run_id"], "to_tray_2", checkpoint, held, seen_contact, None,
                        arrived=True, approach=True)
@@ -317,7 +317,7 @@ def read_resume(path: Path, config: "LiveConfig", task: Task, *, position, scena
         held, seen_contact = _read_held(row, end, task, position, previous)
         prior = previous if previous and previous.route == route else None
         checkpoint, arrived = shared_drive_checkpoint(
-            row["drive"], config.server, route, end["error"],
+            row["drive"], config.server, route, end["error"], arm=held.arm,
             previous=prior.checkpoint if prior else None, feedback_failed=feedback_failed,
             already_arrived=bool(prior and prior.arrived),
         )

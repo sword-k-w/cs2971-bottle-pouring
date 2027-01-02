@@ -244,6 +244,7 @@ def run(console, server, log, *, steps=STEPS, held=None, auto_localize=False, dr
             if route is None:
                 route = console if route_session is None else reservations.enter_context(route_session(action))
             if not pose_job:
+                step["arm"] = held
                 _drive(route, server, step, auto_localize, drive_resume)
             step["pose"] = check_pose(route, height=height, targets=targets, held=held,
                                       verified_warnings=verified_warnings, release_job_id=job_id)

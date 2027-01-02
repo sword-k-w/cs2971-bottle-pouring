@@ -204,6 +204,8 @@ class TripTests(TestCase):
         self.assertTrue(log["steps"][0]["table_regrasp"])
         self.assertEqual(log["right_opening_rad"], .42)
         self.assertEqual(len(log["steps"][2]["stages"]), 5)
+        self.assertLess(self.rig.p.distance(load_standard_route("to_tray_2", arm="right").goal), .02)
+        self.assertGreater(self.rig.p.distance(load_standard_route("to_tray_2", arm="left").goal), .20)
         self.assertEqual(self.pick.grips, {"left": 1.526, "right": .42})
         self.assertEqual([j.get("target") or j.get("side") or j["sides"][0] for j in self.rig.jobs],
                          [.5, "right", "left", .4, "right", "left"])
@@ -1882,7 +1884,7 @@ class TripTests(TestCase):
         self.openai.assert_not_called()
 
     def return_checkpoint(self):
-        route = load_standard_route("return_home")
+        route = load_standard_route("return_home", arm="right")
         completed = []
         for i, stage in enumerate(route.stages[:2], 1):
             goal = list(vars(stage.goal).values())
@@ -2069,7 +2071,7 @@ class TripTests(TestCase):
 
     def test_manual_return_follows_legacy_502_chain_across_stages(self):
         original = self.return_checkpoint()
-        route = load_standard_route("return_home")
+        route = load_standard_route("return_home", arm="right")
         error = "控制台 RobotStatus/GetRobotStatus HTTP 502"
         common = dict(server="offline:50051", backend="sdk", map_name=route.map_name, ok=False)
         def interrupted(parent, index, pose, progress, previous_progress):
@@ -2131,14 +2133,21 @@ class TripTests(TestCase):
         self.assertFalse(self.rig.commands or self.rig.jobs)
 
     def test_return_detects_right_for_read_only_check(self):
-        self.rig.p = load_standard_route("return_home").start
+        self.rig.p = load_standard_route("return_home", arm="right").start
         self.pick.grips.update(left=0., right=.42)
         self.assertEqual(self.cli("return", "--check"), 0, self.output.getvalue())
         self.assertEqual(self.rig.arm, "right")
         self.assertNotIn("control/acquire", self.rig.calls)
 
+    def test_right_return_rejects_left_dock_before_motion(self):
+        self.rig.p = load_standard_route("return_home", arm="left").start
+        self.pick.grips.update(left=0., right=.42)
+        self.assertEqual(self.cli("return", "--execute"), 1)
+        self.assertIn("起点不符", self.output.getvalue())
+        self.assertFalse(self.rig.jobs or self.rig.commands)
+
     def test_return_detects_right_for_execution(self):
-        self.rig.p = load_standard_route("return_home").start
+        self.rig.p = load_standard_route("return_home", arm="right").start
         self.pick.grips.update(left=0., right=.42)
         self.rig.drive_opening = .41
         self.assertEqual(self.cli("return", "--execute"), 0, self.output.getvalue())
@@ -2149,7 +2158,7 @@ class TripTests(TestCase):
         self.assertNotIn("left_opening_rad", log)
 
     def test_return_rejects_ambiguous_grips_or_wrong_explicit_arm(self):
-        self.rig.p = load_standard_route("return_home").start
+        self.rig.p = load_standard_route("return_home", arm="right").start
         self.pick.grips.update(left=.45, right=.42)
         self.assertEqual(self.cli("return", "--execute"), 1)
         self.assertIn("无法唯一判断回程持瓶侧", self.output.getvalue())
@@ -2159,7 +2168,7 @@ class TripTests(TestCase):
         self.assertFalse(self.rig.jobs or self.rig.commands)
 
     def test_return_stops_on_detected_right_grip_loss(self):
-        self.rig.p = load_standard_route("return_home").start
+        self.rig.p = load_standard_route("return_home", arm="right").start
         self.pick.grips.update(left=1.526, right=.42)
         self.rig.drive_opening = .01
         self.assertEqual(self.cli("return", "--execute"), 1)
@@ -2168,7 +2177,7 @@ class TripTests(TestCase):
         self.assertIsNone(self.rig._token)
 
     def test_right_return_monitors_only_holding_gripper(self):
-        self.rig.p = load_standard_route("return_home").start
+        self.rig.p = load_standard_route("return_home", arm="right").start
         self.pick.grips.update(left=1.526, right=.42)
         self.rig.drive_opening = .41
         self.rig.contact = True

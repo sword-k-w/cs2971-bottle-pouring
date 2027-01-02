@@ -19,7 +19,7 @@ def move_base(devices: Robot, goal: Route, *, held: HeldBottle | None = None,
               directory: Path | None = None, timeout_s: float = 180., carry: CarryMonitor | None = None,
               on_sample: Callable[[RobotFeedback], None] | None = None) -> None:
     """使用现有受监督会话。地图路线须已启动定位，SDK 失败时不切换通道。"""
-    route = load_standard_route(goal) if directory is None else None
+    route = load_standard_route(goal, arm=held.arm if held else None) if directory is None else None
     points = load_route(goal, directory) if directory is not None else []
     session = devices.session_id
     if held is not None and held.session_id != session:
