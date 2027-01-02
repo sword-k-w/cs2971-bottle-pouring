@@ -83,11 +83,19 @@ class HdcCameraBridgeTests(unittest.TestCase):
             "ready": True,
             "cameraIndex": 0,
             "cameraLabel": "0: Rear Main (Wide)",
+            "profileIndex": 2,
             "width": 4000,
             "height": 3000,
             "macroSupported": True,
             "macroEnabled": False,
+            "zoom": 1.0,
+            "zoomMin": 0.6,
+            "zoomMax": 10.0,
             "ev": 0.0,
+            "focusMode": "locked",
+            "focusState": "focused",
+            "focusX": 0.48,
+            "focusY": 0.52,
             "pitchTiltDeg": 0.8,
             "rollDeg": -0.2,
             "requests": [],
@@ -124,6 +132,17 @@ class HdcCameraBridgeTests(unittest.TestCase):
                         state["ev"] = float(qs["ev"][0])
                     if "camera" in qs:
                         state["cameraIndex"] = int(qs["camera"][0])
+                    if "profile" in qs:
+                        state["profileIndex"] = int(qs["profile"][0])
+                    if "zoom" in qs:
+                        z = float(qs["zoom"][0])
+                        state["zoom"] = max(state["zoomMin"], min(state["zoomMax"], z))
+                    if "focus_x" in qs:
+                        state["focusX"] = float(qs["focus_x"][0])
+                    if "focus_y" in qs:
+                        state["focusY"] = float(qs["focus_y"][0])
+                    if "focus_mode" in qs:
+                        state["focusMode"] = qs["focus_mode"][0]
                     self._reply(200, "application/json", json.dumps(state).encode("utf-8"))
                     return
                 if parsed.path == "/capture":
@@ -285,6 +304,68 @@ class HdcCameraBridgeTests(unittest.TestCase):
 
         authed_requests = [q.get("token") for _, q in phone_state["requests"][1:]]
         self.assertEqual(authed_requests, ["k7m3x9", "k7m3x9", "k7m3x9", "k7m3x9"])
+
+    def test_wide_and_restore_preserves_focus_and_refocuses_on_restore(self):
+        phone_port, phone_state = self._start_mock_phone_server()
+        client = HdcCameraClient(local_port=phone_port, remote_port=phone_port, auto_forward=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            capture_dir = Path(tmp) / "captures"
+            with HdcCameraServer(client, control_host="127.0.0.1", control_port=0, capture_dir=capture_dir) as srv:
+                # 1. Default /wide switches to zoom=0.6 + continuous AF and snapshots locked cam0 state.
+                with urllib.request.urlopen(f"{srv.control_url}/wide", timeout=5) as r:
+                    wide = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(wide["mode"], "wide")
+                self.assertAlmostEqual(wide["zoom"], 0.6)
+                self.assertEqual(wide["focusMode"], "continuous")
+
+                # 2. Calling /wide again with a custom zoom updates zoom without overwriting saved cam0 state.
+                with urllib.request.urlopen(f"{srv.control_url}/wide?zoom=0.85", timeout=5) as r:
+                    wide2 = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(wide2["mode"], "wide")
+                self.assertAlmostEqual(wide2["zoom"], 0.85)
+                self.assertEqual(wide2["focusMode"], "continuous")
+
+                # 3. /restore restores saved cam0 settings and triggers an internal refocus shot
+                #    without saving that dummy frame into capture_dir.
+                with urllib.request.urlopen(f"{srv.control_url}/restore", timeout=5) as r:
+                    restored = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(restored["mode"], "read")
+                self.assertTrue(restored["restored"])
+                self.assertTrue(restored["refocused"])
+                self.assertEqual(restored["cameraIndex"], 0)
+                self.assertEqual(restored["profileIndex"], 2)
+                self.assertAlmostEqual(restored["zoom"], 1.0)
+                self.assertEqual(restored["focusMode"], "locked")
+                self.assertAlmostEqual(restored["focusX"], 0.48)
+                self.assertAlmostEqual(restored["focusY"], 0.52)
+                self.assertEqual(list(capture_dir.glob("*.jpg")), [])
+
+                refocus_calls = [
+                    q for p, q in phone_state["requests"]
+                    if p == "/capture" and q.get("refocus") == "1"
+                ]
+                self.assertEqual(len(refocus_calls), 1)
+                self.assertEqual(refocus_calls[0]["focus_x"], "0.480")
+                self.assertEqual(refocus_calls[0]["focus_y"], "0.520")
+                self.assertEqual(refocus_calls[0]["quality"], "medium")
+
+                # 4. Calling /restore when already in read mode is a safe no-op.
+                with urllib.request.urlopen(f"{srv.control_url}/restore", timeout=5) as r:
+                    noop = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(noop["mode"], "read")
+                self.assertFalse(noop["restored"])
+                self.assertFalse(noop["refocused"])
+
+                # 5. If caller forgets /restore and directly hits /read, server auto-restores first.
+                with urllib.request.urlopen(f"{srv.control_url}/wide", timeout=5) as r:
+                    json.loads(r.read().decode("utf-8"))
+                with patch("perception.volume.read_volume", return_value=Reading("cv", "ok", 22.5)):
+                    with urllib.request.urlopen(f"{srv.control_url}/read", timeout=5) as r:
+                        rec = json.loads(r.read().decode("utf-8"))
+                self.assertEqual((rec["status"], rec["volume_ml"]), ("ok", 22.5))
+                self.assertAlmostEqual(phone_state["zoom"], 1.0)
+                self.assertEqual(phone_state["focusMode"], "locked")
 
     def test_hdc_forward_command_invocation(self):
         calls = []
