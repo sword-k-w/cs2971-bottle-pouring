@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import logging
 from math import atan2, hypot, isfinite
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 
 from .errors import (MapStreamTimeout, MapStreamUnavailable, RobotError, StateReadError,
@@ -241,6 +241,89 @@ class ConsoleVelocityBase(VelocityBase):
         self._call("drive/disable", {}, timeout_s=3.)
 
 
+class LatestPoseStream:
+    """One SDK reader per route channel. No motion or console calls on this thread.
+
+    The SDK returns a generator, so closing its gRPC channel (not generator.close
+    from a concurrent thread) interrupts a blocked next(). The transport owns
+    shutdown: signal, close channel, then join.
+    """
+
+    def __init__(self, chassis):
+        self._chassis = chassis
+        self._condition = Condition()
+        self._worker = None
+        self._closed = False
+        self._latest = None
+        self._error = None
+        self._discard_before = 0.
+
+    def _receive(self):
+        try:
+            # An RPC deadline would expire the entire subscription. Bound each
+            # consumer wait independently, including the wait for the first frame.
+            with closing(self._chassis.get_pose_stream(timeout=None)) as stream:
+                for message in stream:
+                    received = monotonic()
+                    with self._condition:
+                        if self._closed:
+                            return
+                        if received <= self._discard_before:
+                            continue
+                        self._latest = (received, message)
+                        self._condition.notify()
+            raise MapStreamUnavailable("empty_pose_stream")
+        except Exception as exc:
+            with self._condition:
+                self._latest = None
+                self._error = exc
+                self._condition.notify()
+
+    def read(self, timeout_s):
+        deadline = monotonic() + timeout_s
+        with self._condition:
+            if self._closed:
+                raise MapStreamUnavailable("pose_stream_closed")
+            if self._worker is None:
+                self._worker = Thread(target=self._receive, name="x1-map-pose", daemon=True)
+                self._worker.start()
+            while True:
+                if self._closed:
+                    raise MapStreamUnavailable("pose_stream_closed")
+                if self._error is not None:
+                    # Report the fault before a subsequent explicit retry can subscribe.
+                    error, self._error = self._error, None
+                    self._worker = None
+                    raise error
+                now = monotonic()
+                if now >= deadline:
+                    self._latest = None
+                    raise TimeoutError("GetPoseStream")
+                if self._latest is not None:
+                    received, message = self._latest
+                    self._latest = None
+                    if now - received < timeout_s:
+                        return message
+                self._condition.wait(deadline - now)
+
+    def discard(self):
+        with self._condition:
+            self._discard_before = monotonic()
+            self._latest = None
+
+    def stop(self):
+        with self._condition:
+            self._closed = True
+            self._latest = None
+            self._condition.notify_all()
+
+    def join(self):
+        if self._worker is not None:
+            self._worker.join(timeout=1.)
+            if self._worker.is_alive():
+                raise RobotError("pose_stream_shutdown_timeout")
+
+
 class SdkVelocityBase(VelocityBase):
     """gRPC chassis commands with the same console lease as X1SdkConnection."""
 
@@ -253,12 +336,15 @@ class SdkVelocityBase(VelocityBase):
         self._sdk = sdk
         self._previous = None
 
-    def _read(self):
+    def _read_message(self):
         with closing(self._chassis.get_pose_stream(timeout=self.pose_timeout_s)) as stream:
             try:
-                msg = next(stream)
+                return next(stream)
             except StopIteration as exc:
                 raise MapStreamUnavailable("empty_pose_stream") from exc
+
+    def _read(self):
+        msg = self._read_message()
         p, q, stamp = msg.pose.position, msg.pose.orientation, msg.header.stamp
         return {"header": {"frame_id": msg.header.frame_id,
                            "stamp": {"sec": stamp.sec, "nanosec": stamp.nanosec}},

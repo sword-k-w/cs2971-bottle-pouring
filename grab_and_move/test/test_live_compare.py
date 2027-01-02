@@ -1,11 +1,13 @@
 """SDK 行驶与只读定位对比均用模拟设备和时钟验证。"""
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from math import cos, sin
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -14,10 +16,137 @@ from grab_and_move.test import live_compare as live
 from grab_and_move.route_execution import run_stage
 from grab_and_move.test.chassis_console import ChassisConsole
 from grab_and_move.test.simulate_tracking import advance
-from robot.errors import RobotError, TransientReadError
+from robot.errors import MapStreamTimeout, MapStreamUnavailable, RobotError, StateReadError, TransientReadError
+
+
+class PersistentPoseTests(TestCase):
+    """Run the real subscriber with a blocking fake SDK, including channel cancellation."""
+
+    def setUp(self):
+        self.channels = []
+        self.calls = []
+        self.closed = []
+        self.motion = []
+        self.now = 100.
+
+        @contextmanager
+        def channel(*args, **kwargs):
+            frames = Queue()
+            self.channels.append(frames)
+
+            def subscribe(timeout):
+                self.calls.append(timeout)
+                try:
+                    while True:
+                        frame = frames.get()
+                        if frame is None:
+                            return
+                        if isinstance(frame, Exception):
+                            raise frame
+                        if isinstance(frame, Event):
+                            frame.set()
+                            continue
+                        yield frame
+                finally:
+                    self.closed.append(frames)
+
+            def send(msg, timeout):
+                self.motion.append(msg.vel_x)
+                return NS(is_success=True)
+
+            try:
+                yield NS(get_pose_stream=subscribe, set_velocity=send)
+            finally:
+                frames.put(None)
+
+        grpc, sdk = NS(insecure_channel=channel), NS(ChassisControllerStub=lambda ch: ch, ChassisVelocity=NS)
+        self.enterContext(patch.object(live, "require_sdk", return_value=(grpc, sdk)))
+        self.console = Mock()
+        self.console._call.return_value = dict(time=self.now, connected=True, estopped=False, mine=True,
+                                              drive=dict(enabled=False, active=False))
+
+    def transport(self):
+        return live.sdk_transport(self.console, lambda: None, server="offline")
+
+    def publish(self, ns, frame_id="map"):
+        self.channels[-1].put(NS(header=NS(frame_id=frame_id, stamp=NS(sec=100, nanosec=ns)),
+                                 pose=NS(position=NS(x=1., y=2.), orientation=NS(x=0., y=0., z=0., w=1.))))
+
+    def flush(self):
+        done = Event()
+        self.channels[-1].put(done)
+        self.assertTrue(done.wait(1))
+
+    def test_one_subscription_latest_only_and_no_replay(self):
+        with self.transport() as base:
+            self.publish(1)
+            self.assertEqual(base.get_map_pose().stamp_ns, 100000000001)
+            self.publish(2)
+            self.publish(3)
+            self.flush()
+            self.assertEqual(base.get_map_pose().stamp_ns, 100000000003)
+            base.pose_timeout_s = .01
+            with self.assertRaises(MapStreamTimeout):
+                base.get_map_pose()
+            self.assertIsNone(base._valid_until)
+            self.assertEqual(self.calls, [None])
+        self.assertEqual(self.closed, self.channels)
+
+    def test_writes_discard_buffered_pose_and_validation_still_runs(self):
+        with self.transport() as base:
+            self.publish(1)
+            base.get_map_pose()
+            self.publish(2)
+            self.flush()
+            base._send(0., 0.)
+            base.pose_timeout_s = .01
+            with self.assertRaises(MapStreamTimeout):
+                base.get_map_pose()
+            base.pose_timeout_s = .2
+            for ns, frame in ((1, "map"), (3, "odom"), (80000000, "map")):
+                self.publish(ns, frame)
+                with self.assertRaises(StateReadError):
+                    base.get_map_pose()
+                self.assertIsNone(base._valid_until)
+            self.assertEqual(self.motion, [0.])
+
+    def test_end_and_error_surface_before_resubscription(self):
+        with self.transport() as base:
+            self.channels[-1].put(None)
+            with self.assertRaises(MapStreamUnavailable):
+                base.get_map_pose()
+            self.channels[-1].put(ConnectionError())
+            with self.assertRaises(TransientReadError):
+                base.get_map_pose()
+            self.publish(1)
+            base.get_map_pose()
+            self.assertEqual(self.calls, [None] * 3)
+
+    def test_reset_cancels_old_reader_and_invalidates_pose(self):
+        with self.transport() as base:
+            self.publish(1)
+            base.get_map_pose()
+            self.publish(2)
+            self.flush()
+            base.reset_channel()
+            self.assertIsNone(base._valid_until)
+            self.assertEqual(self.closed, self.channels[:1])
+            self.publish(3)
+            self.assertEqual(base.get_map_pose().stamp_ns, 100000000003)
+        self.assertEqual(self.closed, self.channels)
 
 
 class Rig(live.ChassisConsole):
+    @staticmethod
+    def simulated_stream():
+        # The simulator advances only on explicit virtual-clock ticks. Sample it
+        # synchronously, leaving thread timing to the separate stream tests.
+        def stream(chassis):
+            def read(timeout_s):
+                return next(chassis.get_pose_stream(timeout=timeout_s))
+            return NS(read=read, discard=lambda: None, stop=lambda: None, join=lambda: None)
+        return patch.object(live, "LatestPoseStream", stream)
+
     def __init__(self):
         super().__init__("offline")
         self.now = 100.
@@ -91,6 +220,7 @@ class Rig(live.ChassisConsole):
 class LiveCompareTests(TestCase):
     def setUp(self):
         self.rig = r = Rig()
+        self.enterContext(r.simulated_stream())
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.errors = self.enterContext(redirect_stderr(StringIO()))

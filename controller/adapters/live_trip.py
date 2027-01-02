@@ -89,6 +89,16 @@ class _RouteConsole(_CarryConsole):
     def authorize_drive(self):
         self.route.authorize_drive()
 
+    def motion_flags(self, *, for_drive=True):
+        # The shared runtime already polls RobotStatus. Keep TripConsole's
+        # independent grip/ownership check, including the contact history.
+        state = self.route.route_feedback(
+            for_drive=for_drive, stationary_check=self._checking_stop and self._guard is None,
+        )
+        contact = state.grippers[self.arm].contact
+        self.check_load({"is_holding_object": {"CANDIDATE": True, "NONE": False, "UNKNOWN": None}[contact]})
+        return state.base.route_motion
+
     def _record_error(self, endpoint, started, error, timeout_s=None):
         record = {"endpoint": endpoint, "started_s": started,
                   "elapsed_ms": 1000*(monotonic()-started), "error": str(error)}

@@ -72,6 +72,10 @@ class BaseState(DeviceState):
     # Vendor flags have ambiguous scope. Only route execution uses them as extra
     # vetoes alongside measured map pose or odometry, never for general supervision.
     route_flags: tuple[bool, bool] | None = None
+    # RobotStatus arrives separately from odometry. A later odometry sample
+    # must never refresh the safety or motion flags.
+    route_status_at_s: float | None = None
+    route_safe: bool = False  # also required at rest, before checking charging for driving
 
     @property
     def route_motion(self) -> tuple[bool | None, bool | None]:
@@ -82,7 +86,9 @@ class BaseState(DeviceState):
     def __post_init__(self) -> None:
         super().__post_init__()
         flag(self.is_navigating, "is_navigating")
-        if type(self.velocity_ready) is not bool:
+        if self.route_status_at_s is not None:
+            finite(self.route_status_at_s, "route_status_at_s")
+        if type(self.velocity_ready) is not bool or type(self.route_safe) is not bool:
             raise ValueError("Invalid velocity readiness")
         if self.route_flags is not None and (
             not isinstance(self.route_flags, tuple) or len(self.route_flags) != 2

@@ -190,6 +190,15 @@ class SupervisedSession:
             )
 
     @property
+    def accepted_feedback(self) -> RobotFeedback:
+        """Last round accepted by supervision, without polling or waiting for SDK I/O."""
+        with self._control.lock:
+            self.check()
+            if self._feedback is None:
+                raise RobotError("missing_feedback")
+            return self._feedback
+
+    @property
     def rejected_hold(self) -> tuple[RobotFeedback, Arm] | None:
         """Diagnostic only. Keep rejected samples separate from accepted feedback."""
         with self._control.lock:

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from threading import TIMEOUT_MAX, get_ident
 
 from .errors import RobotError
+from .feedback import RobotFeedback
 from .x1_runtime import _ArmRobot, _Robot
 
 
@@ -43,10 +44,10 @@ class _ConsoleReservation:
             self.ctx = None
             control.complete(ctx)
 
-    def _check(self):
+    def _check(self) -> float:
         if self.ctx is None or self.owner != get_ident():
             raise RobotError("inactive_route")
-        self.runtime._action_remaining(self.ctx)
+        return self.runtime._action_remaining(self.ctx)
 
     def authorize(self):
         self._check()
@@ -67,13 +68,37 @@ class X1Route(_ConsoleReservation):
             raise RobotError("requires_x1_route_stage")
         super().__init__(devices, "base")
 
+    def route_feedback(self, *, for_drive: bool, stationary_check: bool = False) -> RobotFeedback:
+        # Read-only checks also run during the planned console lease gap.
+        remaining = self._check()
+        state = self.session.accepted_feedback
+        # Match the route odometry age bound, respecting stricter site limits.
+        limit = self.runtime._adapter_limits.max_age_s
+        max_age = .5 if limit is None else min(.5, limit)
+        while True:
+            base = state.base
+            if (state.session_id != self.devices.session_id or state.health != "OK"
+                    or not base.route_safe or base.route_flags is None
+                    or (for_drive and not base.velocity_ready)):
+                raise RobotError("unverified_velocity_feedback")
+            stamp = base.route_status_at_s
+            now = self.runtime._clock()
+            if stamp is None or stamp > now:
+                raise RobotError("stale_route_status")
+            if now - stamp <= max_age:
+                return state
+            if not stationary_check:
+                raise RobotError("stale_route_status")
+            # One supervised SDK round only. Never block the velocity watchdog
+            # or treat a newer odometry timestamp as a fresh RobotStatus.
+            stationary_check = False
+            state = self.session.sample(min(remaining, max_age, self.runtime._limits.io_timeout_s))
+            self._check()
+
     def authorize_drive(self):
         self.authorize()
-        report = self.runtime.latest_sample
-        state = report.feedback if report is not None else None
-        if (state is None or state.session_id != self.devices.session_id or state.health != "OK"
-                or not state.base.velocity_ready or state.base.odometry is None
-                or state.base.route_motion[0] is None or state.base.route_motion[1] is not False):
+        base = self.route_feedback(for_drive=True).base
+        if base.odometry is None or base.route_motion[1] is not False:
             raise RobotError("unverified_velocity_feedback")
 
     def request(self, path, body, timeout_s):
