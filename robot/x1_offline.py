@@ -366,9 +366,12 @@ class X1OfflineAdapter:
         motion = _nested(status, "motion")
         base_moving = base_navigating = None
         energy = _nested(status, "energy")
-        velocity_ready = (
+        # Match ChassisConsole's checks even when a site allows component
+        # warnings elsewhere. Charging only prevents actual chassis travel.
+        route_safe = (
             safety.get("emergency_stop_active") is False and fault_alerts == [] and active_errors == 0
-            and energy.get("has_power_fault") is False and energy.get("is_charging") is False
+            and all(component.get(k) == "ok" for k in ("chassis", "head", "left_arm", "right_arm"))
+            and energy.get("has_power_fault") is False
             and not motion.get("is_path_blocked") and not motion.get("blocked_reason")
             and all(execution.get(f"arm_state_{side}") == "idle" for side in ("left", "right"))
         )
@@ -500,7 +503,9 @@ class X1OfflineAdapter:
                 base_navigating, odometry,
                 sampled_at_s=base_time if base_time is not None else joints_time,
                 is_moving=base_moving, health=health_by_device["base"],
-                velocity_ready=velocity_ready,
+                route_status_at_s=None if "start" in cached_names else times["start"],
+                route_safe=route_safe,
+                velocity_ready=route_safe and energy.get("is_charging") is False,
                 route_flags=(motion["is_moving"], motion["is_navigating"])
                 if all(type(motion.get(k)) is bool for k in ("is_moving", "is_navigating")) else None,
             ),

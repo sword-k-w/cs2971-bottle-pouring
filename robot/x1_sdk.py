@@ -31,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Callable, Collection, Mapping
+from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 from math import isfinite, radians
 from socket import socket
@@ -127,6 +128,7 @@ class X1SdkConnection:
         self._stop_lock = Lock()
         self._stop_requested = Event()
         self._stop_sent = False
+        self._status_lock = Lock()
         self.last_status_read: tuple[float, float | None] | None = None
 
     # -- session -----------------------------------------------------------
@@ -206,6 +208,24 @@ class X1SdkConnection:
             raise RobotTimeout("lift_pair_timeout")
         return {"joints": joints, "lift": lift}
 
+    @contextmanager
+    def _status_budget(self, timeout_s: float):
+        """Serialize SDK supervision and the route's console RobotStatus RPC.
+
+        Both require a new reading. Queueing consumes the caller's existing
+        budget. Never put stop, heartbeat or motion writes behind this lock.
+        """
+        started = self._clock()
+        if not self._status_lock.acquire(timeout=timeout_s):
+            raise TimeoutError("RobotStatus query busy")
+        try:
+            remaining = timeout_s - (self._clock() - started)
+            if remaining <= 0:
+                raise TimeoutError("RobotStatus query busy")
+            yield remaining
+        finally:
+            self._status_lock.release()
+
     def read_state(self, timeout_s: float,
                    devices: Collection[str] | None = None) -> Mapping[str, Mapping]:
         sdk, _ = self._load_modules()
@@ -217,12 +237,13 @@ class X1SdkConnection:
         unknown = set(devices) - set(_STATE_DEVICES) - {"start"}
         if unknown:
             raise RobotError(f"unknown_state_devices:{','.join(sorted(unknown))}")
-        started = self._clock()
-        self.last_status_read = (started, None)
-        try:
-            reply = stubs["status"].get_robot_status(sdk.GetRobotStatusRequest(fields=[]), timeout=timeout_s)
-        finally:
-            self.last_status_read = (started, self._clock())
+        with self._status_budget(timeout_s) as remaining:
+            started = self._clock()
+            self.last_status_read = (started, None)
+            try:
+                reply = stubs["status"].get_robot_status(sdk.GetRobotStatusRequest(fields=[]), timeout=remaining)
+            finally:
+                self.last_status_read = (started, self._clock())
         status = json.loads(reply.json)
         # The robot status report is always required; the caller selects the
         # remaining devices so chassis-only rounds stay light.
@@ -377,6 +398,9 @@ class X1SdkConnection:
         elif key in ("RobotStatus/GetRobotStatus", "ChassisController/GetOdometry", "Navigation/GetMapList"):
             if body != {"key": key, "data": {}}:
                 raise RobotError("invalid_route_query")
+            if key == "RobotStatus/GetRobotStatus":
+                with self._status_budget(timeout_s) as remaining:
+                    return self._console("rpc", "POST", self._token, body=body, timeout_s=remaining)
         elif key == "Navigation/StartLocalization" and body is not None:
             self._console_token()
             data = body.get("data", {})

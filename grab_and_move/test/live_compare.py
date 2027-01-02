@@ -21,7 +21,7 @@ from grab_and_move.tools.move_log import read_ground_error
 from grab_and_move.route_execution import (MAX_GAP, Checkpoint, ZeroAckLost, as_goal, follow_stages, point, request_zero,
                                            stable_pose, transport_error_name, verify_start, wait_period,
                                            within_stop_tolerance)
-from robot.base_velocity import SdkVelocityBase, VelocityGuard, _parse_pose
+from robot.base_velocity import LatestPoseStream, SdkVelocityBase, VelocityGuard, _parse_pose
 from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
 BACKENDS = ("sdk", "console")
@@ -53,11 +53,28 @@ def read_manipulator_mode(server):
 
 
 class _RouteBase(SdkVelocityBase):
-    """Only replace the chassis RPC stub. Preserve mode, lease and pose freshness checks."""
+    """Keep one pose subscription for the lifetime of each route channel."""
 
     def __init__(self, request, check, *, open_chassis, sdk):
         self._open_chassis = open_chassis
-        super().__init__(request, check, chassis=open_chassis(), sdk=sdk)
+        chassis, self._poses = open_chassis()
+        super().__init__(request, check, chassis=chassis, sdk=sdk)
+
+    def _read_message(self):
+        return self._poses.read(self.pose_timeout_s)
+
+    def _send(self, v, w):
+        super()._send(v, w)
+        self.discard_pose()
+
+    def discard_pose(self):
+        # Never use frames buffered before a lease change or a velocity acknowledgement.
+        self._valid_until = None
+        self._poses.discard()
+
+    def reset_channel(self):
+        self._valid_until = None
+        self._chassis, self._poses = self._open_chassis()
 
     def recover_zero_channel(self, guard, event, deadline):
         # 独立停车已确认。优先让原通道自动重连，至少留 2 秒给零速和双路停稳复核。
@@ -71,7 +88,7 @@ class _RouteBase(SdkVelocityBase):
                     break
                 if not info["rebuilt"] and monotonic() >= rebuild_at:
                     guard.console.report("SDK 原通道尚未恢复，保持停车，重建底盘通道并只读复核速度模式。")
-                    self._chassis = self._open_chassis()
+                    self.reset_channel()
                     info["rebuilt"] = True
                 info["probes"] += 1
                 try:
@@ -107,14 +124,29 @@ def sdk_transport(console, check, *, server, log=None):
             raise
 
     grpc, sdk = require_sdk()
+
+    @contextmanager
+    def channel():
+        options = (("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0),
+                   ("grpc.use_local_subchannel_pool", 1))
+        poses = None
+        try:
+            with grpc.insecure_channel(server.removeprefix("x2://"), options=options) as ch:
+                chassis = sdk.ChassisControllerStub(ch)
+                poses = LatestPoseStream(chassis)
+                try:
+                    yield chassis, poses
+                finally:
+                    poses.stop()
+        finally:
+            if poses is not None:
+                poses.join()  # channel shutdown cancels a blocked SDK read
+
     with ExitStack() as channels:
         def open_chassis():
             # 同一时刻只保留一个通道，重建时也不复用旧的底层连接。
             channels.close()
-            options = (("grpc.enable_http_proxy", 0), ("grpc.enable_retries", 0),
-                       ("grpc.use_local_subchannel_pool", 1))
-            ch = channels.enter_context(grpc.insecure_channel(server.removeprefix("x2://"), options=options))
-            return sdk.ChassisControllerStub(ch)
+            return channels.enter_context(channel())
 
         yield _RouteBase(request, check, open_chassis=open_chassis, sdk=sdk)
 
@@ -265,6 +297,7 @@ def route_probe(console, base, log, *, auto_localize=False, recovering=False):
             if missing_map == 2 and not log.get("localization_restart"):
                 console.report("持续未收到新位姿，自动启动 tray_map_01 定位。")
                 log["localization_restart"] = True
+                base.reset_channel()  # discard the old subscription before restarting localization
                 start_localization(console, read_pose=base._read)
             else:
                 console.report(f"恢复 {attempt}/{MAX_RECOVERY_ATTEMPTS}，停稳后重新读取 3 帧。{exc}")
@@ -574,6 +607,7 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
             try:
                 if manual_resume:
                     verify_stop_channel(console, log)
+                base.discard_pose()
                 with guard:
                     try:
                         with console.drive_feedback(guard) if auto_localize else nullcontext():

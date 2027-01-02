@@ -65,6 +65,7 @@ class RoundTripRig(Rig):
 class RoundTripTests(TestCase):
     def setUp(self):
         self.rig = r = RoundTripRig()
+        self.enterContext(r.simulated_stream())
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.output = StringIO()
         self.enterContext(redirect_stdout(self.output))

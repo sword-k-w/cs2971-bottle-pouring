@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from controller.adapters.live_trip import VisualTravel
+from controller.adapters.live_trip import VisualTravel, _RouteConsole
 from controller.adapters.vision import Vision
 from controller.live_status import LiveOutput
 from controller.records import stop_record
@@ -37,6 +37,7 @@ class TripRecoveryTests(TestCase):
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.pick = Console()
         self.rig = r = TripRig(self.pick)
+        self.enterContext(r.simulated_stream())
         self.route_stream = StringIO()
         self.enterContext(patch("controller.adapters.live_trip.monotonic", lambda: r.now))
         self.fail_release = False
@@ -46,7 +47,7 @@ class TripRecoveryTests(TestCase):
         system = sdk.SystemStub(None)
         system.reply("get_model_type", NS(model_type="EX001"))
         sdk.SystemStub = lambda channel: system
-        self.fake = FakeX1(make_round())
+        self.fake = FakeX1(make_round(t=100.9))
         self.fake.round_data["start"]["msg"]["energy"] = dict(has_power_fault=False, is_charging=False)
         self.connection.read_state = self.fake.read_state
         for name in ("move_pose", "prepare_pour", "pour_console", "route_execution",
@@ -222,20 +223,25 @@ class TripRecoveryTests(TestCase):
 
         def status(path, body):
             if (not stopped and r.mode == 2 and r.commands and r.commands[-1][0] > 0
-                    and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"):
+                    and path == "status?page=arms"):
                 stopped.append(len(r.commands))
-                raise ConsoleReadError("rpc", 502, "read_pending")
+                raise ConsoleReadError("status?page=arms", 502, "read_pending")
             result = original(path, body)
-            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
-                    and any("控制权及模式复核通过" in e for e in self.events) and len(reads) < 100):
-                reads.append(len(r.commands))
-                if len(reads) < 65:
-                    state = json.loads(result["json"])
-                    state["motion"]["is_moving"] = True
-                    result["json"] = json.dumps(state)
             if path == "rpc" and body["key"] == "ChassisController/GetOdometry" and len(reads) == 82:
                 result["pose"]["pose"]["position"]["x"] += .03
             return result
+
+        motion_flags = _RouteConsole.motion_flags
+
+        def moving(console, *, for_drive=True):
+            flags = motion_flags(console, for_drive=for_drive)
+            if any("控制权及模式复核通过" in e for e in self.events) and len(reads) < 100:
+                reads.append(len(r.commands))
+                if len(reads) < 65:
+                    return True, flags[1]
+            return flags
+
+        self.enterContext(patch.object(_RouteConsole, "motion_flags", moving))
 
         def jumped():
             frame = sample()
@@ -1305,11 +1311,11 @@ class TripRecoveryTests(TestCase):
         failures = []
 
         def intermittent(path, body):
-            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
+            if (path == "status?page=arms"
                     and r.mode == 2 and r.commands and r.commands[-1][0] > 0
                     and len(failures) < 10 and r.p.x_m > .2 + .1 * len(failures)):
                 failures.append(len(r.commands))
-                raise ConsoleReadError("rpc", 502, "read_pending")
+                raise ConsoleReadError("status?page=arms", 502, "read_pending")
             return request(path, body)
 
         # Simulate lengthy stop checks within each individual recovery deadline.
@@ -1332,12 +1338,12 @@ class TripRecoveryTests(TestCase):
         failures = []
 
         def lost(path, body):
-            if (path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"
+            if (path == "status?page=arms"
                     and r.mode == 2 and r.commands and (failures or r.commands[-1][0] > 0)
                     and len(failures) < 20):
                 # First failure while driving, followed by 19 failed reads at zero.
                 failures.append(len(r.commands))
-                raise ConsoleReadError("rpc", 502, "read_pending")
+                raise ConsoleReadError("status?page=arms", 502, "read_pending")
             return original(path, body)
 
         with patch.object(r, "_request_once", lost), self.runtime:
@@ -1359,12 +1365,12 @@ class TripRecoveryTests(TestCase):
 
         def lost(path, body):
             if (r.mode == 2 and r.commands and any(r.commands[-1]) and len(indexes) < 4
-                    and path == "rpc" and body["key"] == "RobotStatus/GetRobotStatus"):
+                    and path == "status?page=arms"):
                 indexes.append(len(r.commands))
                 r.sleep(.025)
                 if len(indexes) == 1:
                     self.connection.last_status_read = (r.now - .01, None)
-                    raise ConsoleReadError("rpc", 502, "read_pending")
+                    raise ConsoleReadError("status?page=arms", 502, "read_pending")
                 self.connection.last_status_read = (r.now - .01, r.now)
                 raise TimeoutError("simulated")
             return original(path, body)
@@ -1385,7 +1391,7 @@ class TripRecoveryTests(TestCase):
         self.assertIsNone(first["sdk_status_finished_s"])
         self.assertIsNotNone(row["console_errors"][-1]["sdk_status_finished_s"])
         for error in row["console_errors"]:
-            self.assertEqual(error["endpoint"], "RobotStatus/GetRobotStatus")
+            self.assertEqual(error["endpoint"], "status?page=arms")
             self.assertAlmostEqual(error["elapsed_ms"], 25.)
             self.assertTrue(0 < error["timeout_ms"] < 1000)
         self.assertNotIn("trial_error", row)
@@ -1407,6 +1413,92 @@ class TripRecoveryTests(TestCase):
         with self.assertRaisesRegex(RobotError, "unverified_velocity_feedback"), self.runtime:
             self.outbound()
         self.assertFalse(self.rig.commands)
+        self.assertNotIn("finish_move", self.events)
+
+    def test_shared_routes_skip_status_rpc_but_keep_independent_checks(self):
+        with patch.object(self.connection, "_console_client", wraps=self.http) as http, self.runtime:
+            self.outbound()
+            self.returning()
+            self.runtime.finish()
+        endpoints = [body["key"] if path == "rpc" else path
+                     for (path, method, token, body), _ in http.call_args_list]
+        self.assertNotIn("RobotStatus/GetRobotStatus", endpoints)
+        for key in ("status", "status?page=arms", "ChassisController/GetOdometry", "control/heartbeat"):
+            self.assertIn(key, endpoints)
+        self.assertEqual(self.events.count("finish_move"), 2)
+
+    def test_old_robot_status_is_not_refreshed_by_new_odometry(self):
+        self.fake.round_data["start"]["received"] = 100.49  # runtime clock = 101
+        self.fake.round_data["start"]["start"] = 100.48
+        with self.assertRaisesRegex(RobotError, "stale_route_status"), self.runtime:
+            self.outbound()
+        self.assertFalse(self.rig.commands)
+
+    def _expire_route_status(self):
+        # Leave odometry fresh while only the accepted RobotStatus ages out.
+        start = self.fake.round_data["start"]
+        with patch.dict(start, start=100.48, received=100.49):
+            self.runtime._session.sample(.2)
+
+    def test_pre_pick_refreshes_stale_status_once_during_lease_gap(self):
+        session = self.runtime._session
+        with patch.object(session, "_sample"), self.assertRaises(StopUnconfirmed), self.runtime:
+            with self.travel.checks(self.runtime.grasp()) as console:
+                self.assertFalse(self.runtime.status.lease_active)
+                self._expire_route_status()
+                with patch.object(session, "sample", wraps=session.sample) as sample:
+                    console.stationary(for_drive=False)
+                    sample.assert_called_once_with(.5)
+                    self.assertFalse(self.runtime.status.lease_active)
+                    self.assertGreater(session.accepted_feedback.base.route_status_at_s, 100.5)
+            self.assertTrue(self.runtime.status.lease_active)
+        self.assertFalse(self.rig.commands or self.rig.jobs)
+
+    def test_stationary_refresh_rejects_new_obstacle(self):
+        session = self.runtime._session
+        with patch.object(session, "_sample"), self.assertRaisesRegex(
+                RobotError, "unverified_velocity_feedback"), self.runtime:
+            with self.travel.checks(self.runtime.grasp()) as console:
+                self._expire_route_status()
+                self.fake.round_data["start"]["msg"]["motion"]["blocked_reason"] = "obstacle"
+                console.stationary(for_drive=False)
+        self.assertFalse(self.rig.commands or self.rig.jobs)
+        self.assertEqual(self.leases, ["acquire", "release"])
+
+    def test_guarded_stop_check_never_blocks_on_stale_status(self):
+        session = self.runtime._session
+        with patch.object(session, "_sample"), self.assertRaisesRegex(
+                RobotError, "stale_route_status"), self.runtime:
+            with self.travel.checks(self.runtime.grasp()) as console:
+                self._expire_route_status()
+                with console.drive_feedback(NS(deadline=float("inf"))), patch.object(
+                        session, "sample", side_effect=AssertionError("must not poll SDK during drive")):
+                    console.stationary(for_drive=True)
+        self.assertFalse(self.rig.commands or self.rig.jobs)
+
+    def test_sdk_contact_loss_blocks_travel_despite_healthy_console_grip(self):
+        self.fake.round_data["start"]["msg"]["execution"]["is_holding_object"] = False
+        with self.assertRaisesRegex(RobotError, "持物反馈丢失"), self.runtime:
+            self.outbound()
+        self.assertFalse(self.rig.commands)
+
+    def test_sdk_obstacle_while_driving_blocks_next_velocity_and_stops(self):
+        r = self.rig
+        request = r._request_once
+        blocked = []
+
+        def obstacle(path, body):
+            if path == "status?page=arms" and not blocked and r.commands and any(r.commands[-1]):
+                blocked.append(len(r.commands))
+                self.fake.round_data["start"]["msg"]["motion"]["blocked_reason"] = "obstacle"
+                self.runtime._session.sample(.2)
+            return request(path, body)
+
+        with patch.object(r, "_request_once", obstacle), self.assertRaises(RobotError), self.runtime:
+            self.outbound()
+        self.assertEqual(len(blocked), 1)
+        self.assertTrue(r.commands[blocked[0]:])
+        self.assertFalse(any(v or w for v, w in r.commands[blocked[0]:]))
         self.assertNotIn("finish_move", self.events)
 
     def test_token_lost_after_claim_never_reacquires(self):

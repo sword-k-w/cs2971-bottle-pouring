@@ -6,6 +6,8 @@ how failures surface. Real behavior stays a real-machine verification item.
 
 import dataclasses
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -258,6 +260,52 @@ class SdkConnectionTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.connection.read_state(.2, ("start", "odom"))
         self.assertEqual(self.connection.last_status_read, (100., 100.05))
+
+    def test_route_status_serialized_with_sdk_but_stop_and_heartbeat_bypass(self):
+        self._archive_stubs()
+        conn = self.connection
+        conn._token = "test"
+        body = {"key": "RobotStatus/GetRobotStatus", "data": {}}
+        entered, release = Event(), Event()
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return status_reply()
+
+        conn._stubs["status"].get_robot_status = blocked
+        with patch.object(conn, "_console", return_value={}) as send, ThreadPoolExecutor(1) as pool:
+            future = pool.submit(conn.read_state, 1., ("start",))
+            try:
+                self.assertTrue(entered.wait(1))
+                with self.assertRaisesRegex(TimeoutError, "RobotStatus query busy"):
+                    conn.route_request("rpc", body, .01)
+                send.assert_not_called()
+                conn.route_request("stop", {}, .25)
+                conn.route_request("control/heartbeat", {}, .2)
+                self.assertEqual([c.args[0] for c in send.call_args_list], ["stop", "control/heartbeat"])
+            finally:
+                release.set()
+            future.result()
+            conn.route_request("rpc", body, .2)
+            self.assertEqual(send.call_args.args[0], "rpc")
+
+    def test_status_wait_charged_to_both_budgets_without_reusing_readings(self):
+        self._archive_stubs()
+        conn = self.connection
+        body = {"key": "RobotStatus/GetRobotStatus", "data": {}}
+        conn._clock = Mock(side_effect=[100., 100.05])
+        with patch.object(conn, "_console", return_value={}) as send:
+            conn.route_request("rpc", body, .2)
+            self.assertAlmostEqual(send.call_args.kwargs["timeout_s"], .15)
+        conn._clock = Mock(side_effect=[101., 101.05] + [101.06]*10)
+        read = Mock(return_value=status_reply())
+        conn._stubs["status"].get_robot_status = read
+        conn.read_state(.2, ("start",))
+        self.assertAlmostEqual(read.call_args.kwargs["timeout"], .15)
+        with conn._status_lock, self.assertRaises(TimeoutError):
+            conn.read_state(.01, ("start",))
+        read.assert_called_once()
 
     def test_console_error_body_is_nonblocking_bounded_and_never_echoed(self):
         for data, category in (

@@ -93,6 +93,7 @@ class TripTests(TestCase):
         self.enterContext(patch("builtins.input", side_effect=AssertionError("不应等待终端输入")))
         self.pick = Console()
         self.rig = r = TripRig(self.pick)
+        self.enterContext(r.simulated_stream())
         self.connect = self.enterContext(patch.object(live, "TripConsole", return_value=r))
         self.pick_connect = self.enterContext(patch.object(live, "PickHTTP", return_value=self.pick))
         self.enterContext(patch("grab_and_move.test.pick_console.sleep"))
