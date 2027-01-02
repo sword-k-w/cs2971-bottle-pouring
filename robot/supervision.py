@@ -355,8 +355,6 @@ class SupervisedSession:
             if max(stamps) > now or now >= until or (self._ready and now >= self._feedback_until):
                 raise ConnectionLost("feedback_expired")
             if self._ready:
-                if self._lease_gap is not None and any(state.base.route_motion):
-                    raise RobotError("motion_during_route_handoff")
                 moving = self._control.active_device if self.motion_state == "EXECUTING" else None
                 if self._policy.measured_only:
                     if state.base.is_navigating is True or any(
