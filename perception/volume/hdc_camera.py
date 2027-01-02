@@ -37,6 +37,7 @@ from typing import Any
 
 _DEFAULT_PHONE_PORT = 8445
 _DEFAULT_CONTROL_PORT = 8444
+_DEFAULT_WIDE_ZOOM = 0.6
 
 
 def _extract_exif_orientation(app1_payload: bytes) -> int | None:
@@ -503,6 +504,56 @@ class HdcCameraServer:
         self._thread: threading.Thread | None = None
         self._ts_lock = threading.Lock()
         self._last_ts_ms = 0
+        self._mode_lock = threading.Lock()
+        self._saved_read_state: dict[str, Any] | None = None
+
+    def switch_to_wide(self, *, zoom: float | None = None) -> dict[str, Any]:
+        """Save current reading-mode settings once and switch to wide-angle continuous AF."""
+        target_zoom = _DEFAULT_WIDE_ZOOM if zoom is None else float(zoom)
+        with self._mode_lock:
+            if self._saved_read_state is None:
+                cur = self.client.status()
+                self._saved_read_state = {
+                    "camera": cur.get("cameraIndex"),
+                    "profile": cur.get("profileIndex"),
+                    "macro": cur.get("macroEnabled"),
+                    "ev": cur.get("ev"),
+                    "zoom": cur.get("zoom"),
+                    "focus_mode": cur.get("focusMode"),
+                    "focus_x": cur.get("focusX"),
+                    "focus_y": cur.get("focusY"),
+                }
+            snap = self.client.configure(zoom=target_zoom, focus_mode="continuous")
+            return {"mode": "wide", **snap}
+
+    def restore_read_mode(self) -> dict[str, Any]:
+        """Restore saved reading-mode settings and immediately refocus + re-lock."""
+        with self._mode_lock:
+            if self._saved_read_state is None:
+                snap = self.client.status()
+                return {"mode": "read", "restored": False, "refocused": False, **snap}
+            saved = self._saved_read_state
+            self.client.configure(
+                camera=saved.get("camera"),
+                profile=saved.get("profile"),
+                macro=saved.get("macro"),
+                ev=saved.get("ev"),
+                zoom=saved.get("zoom"),
+                focus_x=saved.get("focus_x"),
+                focus_y=saved.get("focus_y"),
+                focus_mode=saved.get("focus_mode"),
+            )
+            # Trigger one discarded refocus shot so AF settles on the saved point
+            # and re-locks (if focus_mode == "locked") before returning.
+            self.client.capture(
+                focus_x=saved.get("focus_x"),
+                focus_y=saved.get("focus_y"),
+                refocus=True,
+                quality="medium",
+            )
+            snap = self.client.status()
+            self._saved_read_state = None
+            return {"mode": "read", "restored": True, "refocused": True, **snap}
 
     def _next_ts_ms(self) -> int:
         with self._ts_lock:
@@ -597,7 +648,19 @@ class HdcCameraServer:
                         self._send_json(200, snap)
                         return
 
+                    if parsed.path == "/wide":
+                        snap = bridge.switch_to_wide(zoom=_get_float("zoom"))
+                        self._send_json(200, snap)
+                        return
+
+                    if parsed.path == "/restore":
+                        snap = bridge.restore_read_mode()
+                        self._send_json(200, snap)
+                        return
+
                     if parsed.path in ("/capture", "/read"):
+                        if parsed.path == "/read" and bridge._saved_read_state is not None:
+                            bridge.restore_read_mode()
                         timeout = _get_float("timeout") or 12.0
                         timeout = max(1.0, min(60.0, timeout))
                         use_stack = _get_bool("stack") is True
@@ -815,6 +878,8 @@ def main(argv=None) -> int:
             print(f"  curl {server.control_url}/status")
             print(f"  curl -o shot.jpg {server.control_url}/capture")
             print(f"  curl {server.control_url}/read")
+            print(f"  curl {server.control_url}/wide          # wide-angle continuous AF (default zoom=0.6, optional ?zoom=...)")
+            print(f"  curl {server.control_url}/restore       # restore reading mode + auto refocus")
             print("  (Switch lens/EV remotely: /config?camera=1&macro=1&ev=-0.5)")
             print()
             print("Press Ctrl+C to stop.", flush=True)
