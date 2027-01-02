@@ -32,6 +32,7 @@ class Checkpoint:
     pose: BaseGoal
     progress_m: float
     settle_only: bool = False  # 到点零速已应答，尚未完成停稳验收
+    stop_anchor: BaseGoal | None = None  # 旧版恢复首帧报移动时，保留此前已复核的停稳位置
 
 
 class RecoveryPoseGap(RobotError):
@@ -106,6 +107,10 @@ def verify_end(index, stage, distance_m, yaw_error_rad, *, standard_route=True):
         raise RobotError(f"阶段 {index} 停稳后位置或航向超差")
 
 
+def stable_pose(pose, anchor):
+    return anchor.distance(pose) <= .005 and abs(angle(anchor.yaw_rad-pose.yaw_rad)) <= radians(.5)
+
+
 def wait_stationary(read, timeout=3., *, min_samples=2):
     """在一次观察窗口内确认停稳。read 返回经过校验的位姿和运动标志。"""
     end = monotonic()+timeout
@@ -118,8 +123,7 @@ def wait_stationary(read, timeout=3., *, min_samples=2):
             break
         if moving:
             anchor = None
-        elif (anchor is None or anchor.distance(pose) > .005
-              or abs(angle(anchor.yaw_rad-pose.yaw_rad)) > radians(.5)):
+        elif anchor is None or not stable_pose(pose, anchor):
             anchor, since = pose, now
             consecutive = 1
         else:
@@ -171,15 +175,31 @@ def stage_command(stage, pose, progress):
         raise RobotError(f"恢复位姿无法跟踪当前行驶段，{exc}") from exc
 
 
+def within_stop_tolerance(pose, stopped):
+    d, a = pose_error(pose, stopped)
+    return d <= .025 + 1e-12 and abs(a) <= radians(3)
+
+
 def verify_still(pose, stopped):
     """仅比较本轮确认停稳之后的两次新读数，防止发车前发生跳变。"""
-    d, a = pose_error(pose, stopped)
-    if d > .025 + 1e-12 or abs(a) > radians(3):
+    if not within_stop_tolerance(pose, stopped):
+        d, a = pose_error(pose, stopped)
         raise RobotError(f"停稳后位姿跳变，位置变化 {100*d:.2f} cm，航向变化 {degrees(a):+.2f}°")
 
 
+def map_frame_gap(previous: BaseGoal, current: BaseGoal, gap_ns: int) -> bool:
+    """仅时间超限可恢复。断帧再久也不能扩大正常控制周期内的位姿变化上限。"""
+    if gap_ns <= 0:
+        raise RobotError("行驶中地图位姿时间戳未递增")
+    dt = min(gap_ns, MAX_GAP * 1e9) / 1e9
+    d, a = pose_error(previous, current)
+    if d > .015 + .15*dt or abs(a) > radians(2) + .30*dt:
+        raise RobotError(f"行驶中地图位姿跳变，位置变化 {100*d:.2f} cm，航向变化 {degrees(a):+.2f}°")
+    return gap_ns > MAX_GAP * 1e9
+
+
 def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
-              started=None, stopped_pose=None, recover_watchdog=None):
+              started=None, stopped_pose=None, recover_watchdog=None, wait_resume=None):
     changed = monotonic()
     start = changed if started is None else started
     progress = None if stopped_pose is not None else 0.
@@ -189,11 +209,22 @@ def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
         t = monotonic()
         before = t
         source = "guard.health"
+        rejected = None
         try:
             moving = guard.health()
             source = "get_map_pose"
             before = monotonic()
             sample = base.get_map_pose()
+            p = as_goal(sample)
+            if last is not None:
+                gap_ns = sample.stamp_ns - last.stamp_ns
+                if map_frame_gap(as_goal(last), p, gap_ns):
+                    message = f"行驶中地图位姿断帧，帧间隔 {gap_ns/1e6:.3f} ms，上限 {MAX_GAP*1000:g} ms"
+                    if not standard_route or recover is None:
+                        raise RobotError(message)
+                    # 断帧没有对应的速度指令，不能占用最后一条已应答采样的位置。
+                    rejected = dict(map_gap_ms=gap_ns/1e6, pose=point(p), stamp_ns=sample.stamp_ns)
+                    raise TransientReadError(message)
         except (TransientReadError, MapStreamUnavailable) as exc:
             elapsed_ms = 1000*(monotonic()-before)
             try:
@@ -208,7 +239,7 @@ def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
                 if log is not None:
                     log.setdefault("feedback_errors", []).append({
                         "stage": index, "t": before-log["start"], "source": source,
-                        "elapsed_ms": elapsed_ms, "error": str(exc)})
+                        "elapsed_ms": elapsed_ms, "error": str(exc), **(rejected or {})})
             if recover is None or not isinstance(exc, TransientReadError):
                 raise
             anchor = recover(base, guard, Checkpoint(index, as_goal(last), progress), exc)
@@ -216,16 +247,17 @@ def run_stage(base, guard, log, index, stage, *, standard_route, recover=None,
             changed, last = monotonic(), None
             wait_period(changed)
             continue
-        p = as_goal(sample)
+        if (last is None and progress is None and standard_route and wait_resume is not None
+                and (moving or not within_stop_tolerance(p, anchor))):
+            # 已有零速应答。复核样本不属于运动指令，保留原停稳锚点并在通过后重新取帧。
+            wait_resume(base, index, anchor, p, moving)
+            changed = monotonic()
+            wait_period(changed)
+            continue
         if log is not None:
             row = dict(t=t-log["start"], stage=index, pose=point(p), stamp_ns=sample.stamp_ns,
                        read_ms=1000*(monotonic()-before), moving=moving)
             log["samples"].append(row)
-        if last is not None:
-            dt = (sample.stamp_ns-last.stamp_ns)/1e9
-            d, a = pose_error(as_goal(last), p)
-            if not 0 < dt <= MAX_GAP or d > .015+.15*dt or abs(a) > radians(2)+.30*dt:
-                raise RobotError("地图位姿跳变或断帧")
         if stage is None:
             d, a = pose_error(p, BaseGoal(*log["origin"]))
             if moving or d > .005 or abs(a) > radians(.5):
@@ -303,7 +335,7 @@ def _finish_stage(log, index, stage, actual, start, sent, standard_route):
 
 
 def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=None,
-                  resume: Checkpoint | None = None, recover=None, recover_watchdog=None):
+                  resume: Checkpoint | None = None, recover=None, recover_watchdog=None, wait_resume=None):
     """先校验起点，再切速度模式。只有零速试验允许空计划。"""
     origin = stationary(base, guard, recovering=bool(resume))
     if log is not None:
@@ -313,6 +345,8 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
     if not standard_route or log is None:
         recover_watchdog = None
     if resume:
+        if resume.stop_anchor is not None:
+            verify_still(origin, resume.stop_anchor)
         if not 1 <= resume.stage <= len(plan):
             raise RobotError("续跑阶段无效")
         if not resume.settle_only:
@@ -326,6 +360,8 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
         mode_ready = monotonic()
         ready = stationary(base, guard, recovering=bool(resume))
         verify_still(ready, origin)
+        if resume and resume.stop_anchor is not None:
+            verify_still(ready, resume.stop_anchor)
         for i, stage in enumerate(plan or (None,), 1):
             if resume and i < resume.stage:
                 continue
@@ -340,7 +376,7 @@ def follow_stages(base: VelocityBase, guard: VelocityGuard, plan_for, *, log=Non
                 try:
                     run_stage(base, guard, log, i, stage, standard_route=standard_route,
                               recover=recover, started=started, stopped_pose=stopped_pose,
-                              recover_watchdog=recover_watchdog)
+                              recover_watchdog=recover_watchdog, wait_resume=wait_resume)
                     break
                 except (VelocityUpdateTimeout, ZeroAckLost) as exc:
                     # 只从当前阶段已应答的运动断点恢复。非零写入异常和模式切换失败不走此分支。

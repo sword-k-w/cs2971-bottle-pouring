@@ -714,6 +714,37 @@ class TripTests(TestCase):
         self.assertFalse(r.restarts)
         return result, self.log()["steps"][int(returning)], expired
 
+    def test_resume_jump_waits_through_read_timeouts_and_aborts_on_grip_loss(self):
+        r = self.rig
+        sample = r.map_sample
+        waiting = []
+        stopped = []
+
+        def report(message):
+            if "控制权及模式复核通过" in message:
+                stopped.append(len(r.commands))
+
+        def delayed():
+            frame = sample()
+            if stopped:
+                waiting.append(r.now)
+                if len(waiting) == 1:
+                    frame["pose"]["position"]["x"] += .08
+                elif len(waiting) < 75:
+                    raise TimeoutError("GetPoseStream")
+                else:
+                    r.contact = False
+            return frame
+
+        with patch.object(r, "report", report), patch.object(r, "map_sample", delayed):
+            result, drive, _ = self.watchdog_trial(returning=True)
+        self.assertEqual(result, 1)
+        event, = drive["resume_waits"]
+        self.assertFalse(event["moving"] or event["verified"])
+        self.assertIn("持物反馈丢失", drive["trial_error"])
+        self.assertGreater(waiting[-1]-waiting[0], 6.)
+        self.assertFalse(any(v or w for v, w in r.commands[stopped[0]:]))
+
     def test_return_watchdog_recalculates_remaining_turn_after_coasting(self):
         r = self.rig
         r.p = load_standard_route("return_home").start
@@ -1549,6 +1580,25 @@ class TripTests(TestCase):
         self.pick.grips["left"] = .517
         return path
 
+    def test_legacy_frame_gap_checks_previous_motion_without_editing_log(self):
+        path = self.drive_checkpoint()
+        data = json.loads(path.read_text())
+        step = data["steps"][-1]
+        data["error"] = step["trial_error"] = "RobotError 地图位姿跳变或断帧"
+        sent = step["samples"][-1]
+        sent.update(t=12., stamp_ns=12_000_000_000)
+        step["samples"].append(dict(stage=2, pose=sent["pose"], t=12.19, stamp_ns=12_259_676_357))
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        args = ("carry", "--resume-drive", str(path), "--check")
+        self.assertEqual(self.cli(*args), 0, self.output.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+        sent.pop("write_ms")
+        path.write_text(json.dumps(data))
+        self.assertNotEqual(self.cli(*args), 0)
+        self.assertNotIn("control/acquire", self.rig.calls)
+        self.assertFalse(self.rig.commands)
+
     def test_legacy_stage_timeout_requires_acknowledged_motion(self):
         path = self.drive_checkpoint()
         data = json.loads(path.read_text())
@@ -2012,7 +2062,7 @@ class TripTests(TestCase):
             drive, _ = self.run_manual_trip(path, rc=1)
         event, = drive["recoveries"]
         self.assertTrue(event["settle_only"])
-        self.assertEqual(len(event["attempts"]), 3)
+        self.assertEqual(len(event["attempts"]), 20)
         self.assertFalse(event["verified"] or drive["stages"] or r.jobs)
         self.assertFalse(any(v or w for v, w in r.commands[failures[0]:]))
 

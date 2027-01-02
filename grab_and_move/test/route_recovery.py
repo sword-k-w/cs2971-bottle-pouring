@@ -7,8 +7,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from grab_and_move.console_feedback import RETRY_DELAYS, finite_number, holding_opening
-from grab_and_move.route_execution import (MAX_GAP, Checkpoint, RecoveryPoseGap, ZeroAckLost, point, stage_command,
-                                            stationary, verify_end, verify_start, verify_still)
+from grab_and_move.route_execution import (MAX_GAP, Checkpoint, RecoveryPoseGap, ZeroAckLost, map_frame_gap,
+                                            point, stage_command, stationary, verify_end, verify_start, verify_still)
 from grab_and_move.routes import BaseGoal, angle, load_standard_route
 from grab_and_move.test.chassis_console import HeartbeatTimeout
 from grab_and_move.tracking import pose_error, track_drive
@@ -19,7 +19,12 @@ from robot.errors import MapStreamUnavailable, RobotError, TransientReadError
 MAX_RECOVERY_ATTEMPTS = len(RETRY_DELAYS)
 WATCHDOG_RECOVERY_S = 10.
 READ_RECOVERY_S = 6.
+# 零速已应答后的只读复核。留出实际读取和连续停稳采样的时间。
+READ_RETRY_DELAYS = (.1,) + (.2,) * 19
 LEGACY_STAGE_TIMEOUT = "RobotError 阶段超时"
+LEGACY_MAP_ERROR = "地图位姿跳变或断帧"
+LEGACY_MAP_TRIAL_ERROR = "RobotError " + LEGACY_MAP_ERROR
+LEGACY_RESUME_MOVING = "恢复前底盘未停稳"
 
 
 class RouteRecovery:
@@ -30,14 +35,14 @@ class RouteRecovery:
         self.last_progress = None
         self.attempts = 0
 
-    def retry(self, error):
+    def retry(self, error, *, limit=MAX_RECOVERY_ATTEMPTS):
         # 只认路线执行的已应答采样和已完成阶段。停稳、预检、重新接管都不算恢复成功。
         log = self.route_log
         progress = (len(log["samples"]), len(log["stages"]))
         if progress != self.last_progress:
             self.last_progress = progress
             self.attempts = 0
-        if self.attempts >= MAX_RECOVERY_ATTEMPTS:
+        if self.attempts >= limit:
             label = "定位" if isinstance(error, MapStreamUnavailable) else "控制台反馈"
             raise RobotError(f"{label}连续 {self.attempts} 次恢复失败，保持停车。{error}") from error
         self.attempts += 1
@@ -79,28 +84,36 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
     else:
         console.report(f"阶段 {checkpoint.stage} 反馈中断，已发零速。复核通过后会自动续跑。")
     original_lease_only = watchdog
-    for delay in RETRY_DELAYS:
-        number = recovery.retry(error)
-        sleep(delay)
+    delays = RETRY_DELAYS if watchdog else READ_RETRY_DELAYS
+    for delay in delays:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(delay, remaining))
         if monotonic() >= deadline:
             break
+        number = recovery.retry(error, limit=len(delays))
         attempt = {"attempt": number, "elapsed_s": monotonic()-start}
         event["attempts"].append(attempt)
         try:
             # 直接 GET status，校验当前令牌的 mine、急停等，再只读核对 SDK 速度模式。
             # 不能用 console.status() 代替，它可能先发送心跳。
             base.verify_velocity_mode()
+            if monotonic() >= deadline:
+                break
             if console.heartbeat_pending:
-                if monotonic() >= deadline:
-                    break
                 guard.heartbeat()
                 attempt["heartbeat_ack"] = True
             stopped = stationary(base, guard, timeout=min(3., deadline-monotonic()), recovering=True)
-            if (original_lease_only or at_goal) and auto_localize:
+            if monotonic() >= deadline:
+                break
+            if auto_localize:
                 # 不嵌套 30 轮慢重试，避免长时间静止后突然启动。
                 console.stationary(retry=False)
             else:
                 console.stationary()
+            if monotonic() >= deadline:
+                break
             base.verify_velocity_mode()
         except RecoveryPoseGap as exc:
             # 仅在已发零速的复核循环内处理。下一轮 stationary 从新帧开始计时、计数。
@@ -117,6 +130,8 @@ def recover_feedback(console, log, base, guard, checkpoint, error, *, route, rec
             error = exc
             console.report(f"阶段 {checkpoint.stage} 停车复核心跳超时，保持停车。"
                            "仅在确认原控制权和速度模式后重试心跳。")
+            if event["heartbeat_timeouts"] >= MAX_RECOVERY_ATTEMPTS:
+                break
             continue
         except (TransientReadError, MapStreamUnavailable) as exc:
             # 看门狗停车或心跳超时后只用原租约，不能通过重启定位重新接管。
@@ -243,13 +258,15 @@ def _original_checkpoint(data, route, server, arm, returning):
         raise ValueError("底盘日志的地图不匹配")
     if error == LEGACY_STAGE_TIMEOUT:
         _check_stage_timeout(drive)
+    elif error == LEGACY_MAP_TRIAL_ERROR:
+        drive = _legacy_gap_drive(drive)
     elif returning:
         if (not re.fullmatch(r"RobotError 起点不符，位置偏差 \d+\.\d+ cm，航向差 [+-]\d+\.\d+°", error or "")
                 or not _legacy_watchdog_stop(error, drive)):
-            raise ValueError("回程仅支持旧版阶段超时或看门狗已确认停车及零速、复核旧断点偏差中止的日志")
+            raise ValueError("回程仅支持旧版阶段超时、纯地图断帧或看门狗已确认停车及零速、复核旧断点偏差中止的日志")
     elif not (stop_failed or _slow_map_precheck(error, drive)
               or (error == "RobotError 恢复检查期间地图位姿断帧" and _legacy_watchdog_stop(error, drive))):
-        raise ValueError("仅支持独立停车请求失败、旧版阶段超时、定位复核慢帧或看门狗停车复核断帧的持瓶去程日志")
+        raise ValueError("仅支持独立停车请求失败、旧版阶段超时、纯地图断帧、定位复核慢帧或看门狗停车复核断帧的持瓶去程日志")
     if arm not in ("left", "right") or arm != data.get("arm", None if returning else "left"):
         raise ValueError("持瓶侧与断点记录不一致")
     opening = data[arm+"_opening_rad"]
@@ -265,11 +282,12 @@ def _continued_checkpoint(data, route, server, arm, returning, previous, opening
     if (data["server"] != server or data["backend"] != "sdk" or data["map_name"] != route.map_name
             or data["direction"] != ("return" if returning else "carry") or data["ok"] is not False
             or data.get("operator_confirmed") is not True
-            or error not in ("TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502", LEGACY_STAGE_TIMEOUT)
+            or error not in ("TransientReadError 控制台 RobotStatus/GetRobotStatus HTTP 502",
+                             LEGACY_STAGE_TIMEOUT, LEGACY_MAP_TRIAL_ERROR)
             or data["arm"] != arm or data["original_opening_rad"] != opening
             or not holding_opening(current, arm) or abs(current-opening) > .04
             or len(data["steps"]) != 1):
-        raise ValueError("续跑记录与原任务不符，或中断原因不属于状态读取 502 或旧版阶段超时")
+        raise ValueError("续跑记录与原任务不符，或中断原因不属于状态读取 502、旧版阶段超时或地图断帧")
     drive = data["steps"][0]
     if (drive["trial_error"] != error or drive["map_name"] != route.map_name
             or drive.get("stop_error") or drive.get("stop_probe_ok") is not True
@@ -280,6 +298,8 @@ def _continued_checkpoint(data, route, server, arm, returning, previous, opening
     if error == LEGACY_STAGE_TIMEOUT:
         _check_stage_timeout(drive)
         return _drive_checkpoint(drive, server, route.name, previous=previous)
+    if error == LEGACY_MAP_TRIAL_ERROR:
+        return _drive_checkpoint(_legacy_gap_drive(drive), server, route.name, previous=previous)
     last = drive["samples"][-1]
     failures = drive.get("feedback_errors", [])
     if last["v"] or last["w"]:
@@ -290,6 +310,53 @@ def _continued_checkpoint(data, route, server, arm, returning, previous, opening
     elif failures:
         raise ValueError("到点停车和读取故障记录不一致")
     return _drive_checkpoint(drive, server, route.name, previous=previous)
+
+
+def _legacy_unsent_pair(drive, trial_error):
+    """旧版在发车检查前记下末帧。只在确认该帧没有下发指令时回看前一帧。"""
+    samples = drive.get("samples")
+    if (drive.get("trial_error") != trial_error or drive.get("stop_error")
+            or not isinstance(samples, list) or len(samples) < 2):
+        raise ValueError("旧版中断缺少相邻采样或停车记录")
+    sent, rejected = samples[-2:]
+    if (not isinstance(sent, dict) or not isinstance(rejected, dict)
+            or type(rejected.get("stage")) is not int or rejected["stage"] != sent.get("stage")
+            or any(k in rejected for k in ("v", "w", "progress_m", "write_ms", "zero_recovered"))
+            or any(row.get("error") or type(row.get("stamp_ns")) is not int or row["stamp_ns"] <= 0
+                   or not finite_number(row.get("t")) for row in (sent, rejected))
+            or not 0 <= sent["t"] < rejected["t"]
+            or not (sent.get("v") or sent.get("w")) or not finite_number(sent.get("write_ms"))
+            or not 0 <= sent["write_ms"] < MAX_GAP*1000
+            or (drive.get("recoveries") and drive["recoveries"][-1].get("verified") is not True)):
+        raise ValueError("中断前的运动应答或末帧记录不明确")
+    return sent, rejected
+
+
+def _legacy_gap_drive(drive):
+    sent, rejected = _legacy_unsent_pair(drive, LEGACY_MAP_TRIAL_ERROR)
+    if not map_frame_gap(_pose(sent["pose"]), _pose(rejected["pose"]), rejected["stamp_ns"] - sent["stamp_ns"]):
+        raise ValueError("地图帧间隔未超限，无法确认旧版断帧")
+    return dict(drive, samples=drive["samples"][:-1])
+
+
+def _legacy_moving_checkpoint(drive, server, trial, previous):
+    sent, rejected = _legacy_unsent_pair(drive, "RobotError " + LEGACY_RESUME_MOVING)
+    event = (drive.get("recoveries") or [{}])[-1]
+    if (rejected.get("moving") is not True or rejected["stamp_ns"] <= sent["stamp_ns"]
+            or event.get("verified") is not True or event.get("watchdog") or event.get("settle_only")
+            or event.get("stage") != sent["stage"] or event.get("pose") != sent["pose"]
+            or event.get("progress_m") != sent["progress_m"]
+            or not finite_number(event.get("t")) or not finite_number(event.get("pause_s"))
+            or not sent["t"] < event["t"] < event["t"] + event["pause_s"] <= rejected["t"]):
+        raise ValueError("无法确认中断发生在已停稳复核后的首次发车检查")
+    prior = _drive_checkpoint(dict(drive, samples=drive["samples"][:-1]), server, trial, previous=previous)
+    stopped = _pose(event["stopped_pose"])
+    verify_still(_pose(rejected["pose"]), stopped)
+    stage = load_standard_route(trial).stages[prior.stage-1]
+    _, progress = stage_command(stage, stopped, None)
+    if progress != event.get("projected_progress_m"):
+        raise ValueError("停车复核进度与路线不符")
+    return Checkpoint(prior.stage, stopped, progress, stop_anchor=stopped)
 
 
 def _check_stage_timeout(drive):
@@ -324,6 +391,8 @@ def resume_position(route, checkpoint, samples, *, at_start=False):
         raise RobotError("需要三帧有效的地图位姿")
     for row in samples:
         pose = _pose(row["pose"])
+        if checkpoint.stop_anchor is not None:
+            verify_still(pose, checkpoint.stop_anchor)
         if at_start:
             verify_start(pose, stage.start, stage_index=checkpoint.stage)
         if checkpoint.settle_only:
@@ -331,7 +400,8 @@ def resume_position(route, checkpoint, samples, *, at_start=False):
             progress = checkpoint.progress_m
         else:
             _, progress = stage_command(stage, pose, None)
-    return Checkpoint(checkpoint.stage, pose, progress, settle_only=checkpoint.settle_only)
+    return Checkpoint(checkpoint.stage, pose, progress, settle_only=checkpoint.settle_only,
+                      stop_anchor=checkpoint.stop_anchor)
 
 
 def _verify_route_identity(data, server, trial, route, *, reacquire_event=None):
@@ -482,13 +552,25 @@ def shared_drive_checkpoint(drive, server, trial, error, *, previous=None, feedb
             return _arrival_checkpoint(drive, server, trial, previous), True
     if not drive.get("samples"):
         raise ValueError("缺少可靠的行驶和停车记录")
+    if error == LEGACY_MAP_ERROR:
+        return _drive_checkpoint(_legacy_gap_drive(drive), server, trial, previous=previous), False
+    if error == LEGACY_RESUME_MOVING:
+        return _legacy_moving_checkpoint(drive, server, trial, previous), False
     if error == "阶段超时":
         # Earlier read failures may have recovered well before the timer expired.
         # Resume from the last accepted sample, not the last read failure.
         _check_stage_timeout(drive)
         return _drive_checkpoint(drive, server, trial, previous=previous), False
-    exhausted = tuple(f"{label}连续 {MAX_RECOVERY_ATTEMPTS} 次恢复失败，保持停车。"
-                      for label in ("定位", "控制台反馈"))
+    # 只读复核转为断流时，超过 3 次的计数必须能追溯到同一断点的复核记录。
+    counts = [MAX_RECOVERY_ATTEMPTS]
+    recovery = (drive.get("recoveries") or [{}])[-1]
+    if (not recovery.get("watchdog") and recovery.get("stage") == drive["samples"][-1]["stage"]
+            and recovery.get("pose") == drive["samples"][-1]["pose"]):
+        count = (recovery.get("attempts") or [{}])[-1].get("attempt")
+        if type(count) is int and MAX_RECOVERY_ATTEMPTS < count <= len(READ_RETRY_DELAYS):
+            counts.append(count)
+    exhausted = tuple(f"{label}连续 {count} 次恢复失败，保持停车。"
+                      for label in ("定位", "控制台反馈") for count in counts)
     precheck = tuple(f"行驶前定位检查失败。{label}连续 {MAX_RECOVERY_ATTEMPTS} 次复核失败，"
                      for label in ("定位", "控制台反馈"))
     reacquire = error == REACQUIRE_FAILED
@@ -497,12 +579,12 @@ def shared_drive_checkpoint(drive, server, trial, error, *, previous=None, feedb
         event = max(events, key=lambda e: e["t"]) if events else {}
         pose = event.get("reference")
     elif drive.get("trial_error") and (error == "只读重连超限，保持停车并退出" or error.startswith(exhausted)):
-        event = (drive.get("recoveries") or [{}])[-1]
+        event = recovery
         if event.get("verified") is not False or event.get("watchdog"):
             raise ValueError("无法确认只读恢复故障")
         pose = event.get("pose")
     else:
-        raise ValueError("仅允许已识别的地图或控制台读取中断、重新接管失败或旧版阶段超时续跑")
+        raise ValueError("仅允许已识别的地图或控制台读取中断、重新接管失败、旧版阶段超时或纯地图断帧续跑")
     last = drive["samples"][-1]
     if (event.get("stage") != last["stage"] or pose != last["pose"]
             or event.get("progress_m") != last["progress_m"]):

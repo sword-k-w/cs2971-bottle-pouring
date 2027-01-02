@@ -14,12 +14,13 @@ from time import monotonic, sleep
 
 from grab_and_move.routes import BaseGoal, ROUTES, Stage, angle, load_standard_route
 from grab_and_move.test.chassis_console import ChassisConsole
-from grab_and_move.test.route_recovery import (MAX_RECOVERY_ATTEMPTS, RouteRecovery, read_checkpoint,
+from grab_and_move.test.route_recovery import (MAX_RECOVERY_ATTEMPTS, READ_RECOVERY_S, RouteRecovery, read_checkpoint,
                                                 recover_feedback, remaining_motion, resume_position)
 from grab_and_move.tools import RUNS
 from grab_and_move.tools.move_log import read_ground_error
-from grab_and_move.route_execution import (Checkpoint, ZeroAckLost, follow_stages, point, request_zero,
-                                           transport_error_name, verify_start, wait_period)
+from grab_and_move.route_execution import (MAX_GAP, Checkpoint, ZeroAckLost, as_goal, follow_stages, point, request_zero,
+                                           stable_pose, transport_error_name, verify_start, wait_period,
+                                           within_stop_tolerance)
 from robot.base_velocity import SdkVelocityBase, VelocityGuard, _parse_pose
 from robot.errors import MapStreamUnavailable, RobotError, StopUnconfirmed, TransientReadError
 
@@ -376,6 +377,58 @@ class Guard(VelocityGuard):
             self.heartbeat()
         return self.console.motion_flags()
 
+    def wait_resume(self, base, index, anchor, observed, moving, *, log):
+        """已应答零速后，原地等待地图和里程计共同稳定。全程沿用原租约。"""
+        start = monotonic()
+        event = dict(stage=index, t=start-log["start"], anchor=point(anchor),
+                     observed=point(observed), moving=moving, verified=False, reads=0)
+        log.setdefault("resume_waits", []).append(event)
+        report_at = start
+        count = 0
+        reason = "底盘报告移动" if moving else "停稳后地图位姿跳变"
+        while True:
+            t = monotonic()
+            self.check()
+            if t >= report_at:
+                self.console.report(f"阶段 {index} 恢复前{reason}，保持零速等待地图和里程计停稳。"
+                                    "复核通过后自动续跑，按 Ctrl+C 中止。")
+                report_at = t + READ_RECOVERY_S
+            if t >= self.next_heartbeat:
+                self.heartbeat()
+            event["reads"] += 1
+            try:
+                base.verify_velocity_mode()
+                stamp, odom, (moving, navigating) = self.console.feedback()
+                if navigating is not False or type(moving) is not bool:
+                    raise RobotError("运动状态未知或底盘已有导航任务")
+                frame = base.get_map_pose()
+            except (TransientReadError, MapStreamUnavailable) as exc:
+                count = 0
+                reason = "反馈中断"
+                event["last_error"] = str(exc)
+                wait_period(t)
+                continue
+            self.check()
+            pose = as_goal(frame)
+            now = monotonic()
+            if moving or not within_stop_tolerance(pose, anchor):
+                count = 0
+                reason = "底盘报告移动" if moving else "停稳后地图位姿跳变"
+            else:
+                if (not count or not 0 < frame.stamp_ns-last_ns <= MAX_GAP*1e9
+                        or not 0 < stamp-last_stamp < 1 or not stable_pose(pose, first_pose)
+                        or not stable_pose(odom, first_odom)):
+                    first_pose, first_odom, since = pose, odom, now
+                    count = 0
+                count += 1
+                last_ns, last_stamp = frame.stamp_ns, stamp
+                reason = "停稳尚未确认"
+                if count >= 4 and now-since >= .35:
+                    event.update(verified=True, stopped_pose=point(pose), pause_s=now-start)
+                    self.console.report(f"阶段 {index} 地图和里程计连续停稳，重新核对发车条件。")
+                    return
+            wait_period(t)
+
 
 def stages_for(trial, origin):
     x, y, a = point(origin)
@@ -527,6 +580,7 @@ def _drive_once(console, server, log, resume, auto_localize, recovery, *, manual
                             plan_for = (lambda _: route.stages) if route else partial(stages_for, log["trial"])
                             follow_stages(base, guard, plan_for,
                                           log=log, recover=recover, resume=resume,
+                                          wait_resume=partial(guard.wait_resume, log=log),
                                           recover_watchdog=recover if auto_localize else None)
                     except (MapStreamUnavailable, TransientReadError) as exc:
                         if not auto_localize:
